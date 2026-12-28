@@ -494,7 +494,7 @@ MATLAB uses a consistent shape convention across the binding:
 - profile outputs such as `a`, `b`, `t_s`, and `s_t` are `N x 1` double columns;
 - per-axis limit vectors have length `dim`;
 - per-axis station-varying limit matrices are `dim x N`, passed as `copp.Bound.per_station(M)`;
-- raw constraint matrices are `R x N`;
+- raw constraints accept row or column vectors for one inequality per station and `R x N` matrices for multiple inequalities per station. To add several inequalities at one station, pass scalars in separate calls with the same `start_idx_s`.
 - public MATLAB station indices are 1-based.
 
 Boundary values are path-domain variables:

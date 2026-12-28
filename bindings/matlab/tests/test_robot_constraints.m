@@ -535,6 +535,37 @@ classdef test_robot_constraints < matlab.unittest.TestCase
             clear cleaner
         end
 
+        function raw_first_order_vectors_follow_stations(testCase)
+            rows = copp.Constraints();
+            cleaner = onCleanup(@() rows.release());
+            rows.append_s(0:4);
+
+            rows.add_raw_constraint_1st([4; 1; 9], start_idx_s=2);
+            testCase.verifyEqual(rows.amax_values(), [Inf; 4; 1; 9; Inf]);
+            rows.add_raw_constraint_1st([3, 2, 7], start_idx_s=2);
+            testCase.verifyEqual(rows.amax_values(), [Inf; 3; 1; 7; Inf]);
+            rows.add_raw_constraint_1st([5, 4, 6; 2, 3, 8], start_idx_s=2);
+            testCase.verifyEqual(rows.amax_values(), [Inf; 2; 1; 6; Inf]);
+            testCase.verifyError(@() rows.add_raw_constraint_1st([1; 2], start_idx_s=5), ...
+                'copp:ConstraintError');
+            testCase.verifyEqual(rows.amax_values(), [Inf; 2; 1; 6; Inf]);
+            clear cleaner
+        end
+
+        function raw_higher_order_vectors_follow_stations(testCase)
+            rows = copp.Constraints();
+            cleaner = onCleanup(@() rows.release());
+            rows.append_s(0:4);
+            z = zeros(3, 1);
+            rows.add_raw_constraint_2nd([1; 3; 1], z, [2; 2; 2], start_idx_s=2);
+            rows.add_raw_constraint_3rd(z, z, z, [1; 4; 1], [2, 2, 2], start_idx_s=2);
+
+            % Only station 3 violates either bound. Exclude station 2 from the check.
+            [~, e2, e3] = rows.exceed_topp3(ones(3, 1), z, idx_s_start=3);
+            testCase.verifyEqual([e2, e3], [1, 2]);
+            clear cleaner
+        end
+
         function constraints_raw_rows_pop_and_clear(testCase)
             n = 6;
             rows = copp.Constraints(n);

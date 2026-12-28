@@ -24,8 +24,10 @@ classdef Constraints < handle
     % rows alone, it reads only the rows.
     %
     % Matrix convention:
-    %   Row matrices have shape R-by-N: R inequality rows per station and one
-    %   column per station. A vector gives one row per station.
+    %   A row or column vector gives one inequality per station. In an
+    %   R-by-N matrix, each column gives R inequalities for one station.
+    %   To add several rows at a single station, call the method once per
+    %   row with scalar inputs and the same start_idx_s.
     %
     % Indexing convention:
     %   Stations have 1-based global indices. idx_s_range is the closed range
@@ -336,10 +338,10 @@ classdef Constraints < handle
         function obj = add_raw_constraint_1st(obj, amax, opts)
             %ADD_RAW_CONSTRAINT_1ST Add rows a <= amax over stored stations.
             %
-            % AMAX is a vector with one value per station, or an R-by-N
-            % matrix for R rows per station. Column k bounds station
-            % start_idx_s + k - 1; the rows of a station reduce to their
-            % minimum, and Inf leaves a station unbounded.
+            % A row or column vector AMAX supplies one bound per station.
+            % Element k bounds station start_idx_s + k - 1. For an R-by-N
+            % matrix, the minimum of column k bounds that station.
+            % Inf adds no bound.
             %
             % Name-value options:
             %   start_idx_s:
@@ -356,15 +358,16 @@ classdef Constraints < handle
                 'constraints_add_raw_1st', ...
                 obj.native_id_for_mex(), ...
                 double(start_idx_s - 1), ...
-                double(amax));
+                raw_rows(amax));
         end
 
         function obj = add_raw_constraint_2nd(obj, acc_a, acc_b, acc_max, opts)
             %ADD_RAW_CONSTRAINT_2ND Add rows acc_a*a + acc_b*b <= acc_max.
             %
-            % ACC_A, ACC_B, and ACC_MAX must have the same shape: a vector
-            % with one row per station, or an R-by-N matrix for R rows per
-            % station. Column k holds station start_idx_s + k - 1.
+            % ACC_A, ACC_B, and ACC_MAX must have the same shape after
+            % converting column vectors to row vectors. Both orientations
+            % give one row per station. Column k of an R-by-N matrix gives
+            % R rows for station start_idx_s + k - 1.
             %
             % Name-value options:
             %   start_idx_s:
@@ -383,18 +386,18 @@ classdef Constraints < handle
                 'constraints_add_raw_2nd', ...
                 obj.native_id_for_mex(), ...
                 double(start_idx_s - 1), ...
-                double(acc_a), ...
-                double(acc_b), ...
-                double(acc_max));
+                raw_rows(acc_a), ...
+                raw_rows(acc_b), ...
+                raw_rows(acc_max));
         end
 
         function obj = add_raw_constraint_3rd(obj, jerk_a, jerk_b, jerk_c, jerk_d, jerk_max, opts)
             %ADD_RAW_CONSTRAINT_3RD Add rows sqrt(a)*(jerk_a*a + jerk_b*b + jerk_c*c + jerk_d) <= jerk_max.
             %
             % JERK_A, JERK_B, JERK_C, JERK_D, and JERK_MAX must have the same
-            % shape: a vector with one row per station, or an R-by-N matrix
-            % for R rows per station. Column k holds station
-            % start_idx_s + k - 1.
+            % shape after converting column vectors to row vectors. Both
+            % orientations give one row per station. Column k of an R-by-N
+            % matrix gives R rows for station start_idx_s + k - 1.
             %
             % Name-value options:
             %   start_idx_s:
@@ -415,11 +418,11 @@ classdef Constraints < handle
                 'constraints_add_raw_3rd', ...
                 obj.native_id_for_mex(), ...
                 double(start_idx_s - 1), ...
-                double(jerk_a), ...
-                double(jerk_b), ...
-                double(jerk_c), ...
-                double(jerk_d), ...
-                double(jerk_max));
+                raw_rows(jerk_a), ...
+                raw_rows(jerk_b), ...
+                raw_rows(jerk_c), ...
+                raw_rows(jerk_d), ...
+                raw_rows(jerk_max));
         end
 
         function obj = clear(obj, opts)
@@ -542,4 +545,11 @@ classdef Constraints < handle
             obj.adopt_native_id(native_id);
         end
     end
+end
+
+function values = raw_rows(values)
+values = double(values);
+if iscolumn(values) && numel(values) > 1
+    values = values.';
+end
 end

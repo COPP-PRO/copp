@@ -263,13 +263,15 @@ fprintf("The path is regular on stations %d to %d.\n", first, last);
 % $$ \sqrt{a}\,(A a + B b + C c + D) \le h. $$
 %
 % Negate a row to write a lower bound. Append stations with |append_s|, then add
-% rows over stored stations. Each array below is \(R \times N\); the
-% second-order call adds the two rows \(b \le 1\) and \(-b \le 1\) at every
-% station. Pass the object to a problem in place of |{instance, constraints}|.
+% rows over stored stations. A row or column vector gives one value per
+% station. Each column of an \(R \times N\) matrix gives the values for one
+% station. The second-order call adds the two rows \(b \le 1\) and
+% \(-b \le 1\) at every station. Pass the object to a problem in place of
+% |{instance, constraints}|.
 
 rows = copp.Constraints();
 rows.append_s(s);
-rows.add_raw_constraint_1st(ones(1, n));
+rows.add_raw_constraint_1st(ones(n, 1));
 rows.add_raw_constraint_2nd(zeros(2, n), [ones(1, n); -ones(1, n)], ones(2, n));
 
 a_rows = copp.solver.topp2_ra.solve(copp.solver.topp2_ra.Problem(rows));

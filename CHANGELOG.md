@@ -40,7 +40,9 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - [All languages] Improved the numerical robustness of TOPP2-RA near zero velocity.
 - [All languages] Fixed edge cases in Clarabel status handling, time sampling, and station indexing.
 - [All languages] Fixed the thermal energy objective of COPP2-SOCP for constant torques such as gravity.
+- [All languages] Fixed a sign error in the `TotalVariationTorque` objective of COPP2-SOCP.
 - [C / C++ / Python / MATLAB] Fixed the thermal energy value reported by COPP3-SOCP.
+- [MATLAB] Fixed raw constraints passed as column vectors so each element applies to its own station.
 - [C / C++ / Python / MATLAB] Improved error messages and error handling in the bindings.
 
 ## [0.2.3]
