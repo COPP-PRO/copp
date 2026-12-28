@@ -315,6 +315,7 @@ if(COPP_BUILD_CPP_TESTS)
     add_copp_cpp_test(test_robot_constraints tests/test_robot_constraints.cpp)
     add_copp_cpp_test(test_constraints_exceed tests/test_constraints_exceed.cpp)
     add_copp_cpp_test(test_robot_inverse_dynamics tests/test_robot_inverse_dynamics.cpp)
+    target_link_libraries(test_robot_inverse_dynamics PRIVATE Threads::Threads)
     add_copp_cpp_test(test_path_instance tests/test_path_instance.cpp)
 endif()
 
