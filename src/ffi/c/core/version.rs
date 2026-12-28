@@ -1,7 +1,7 @@
 //! Exported C ABI functions.
 
 use crate::ffi::c::CoppStatus;
-use std::ffi::c_char;
+use std::{ffi::c_char, panic::catch_unwind};
 
 const COPP_VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -18,5 +18,5 @@ pub extern "C" fn copp_version() -> *const c_char {
 /// The returned pointer is a static null-terminated string owned by the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn copp_status_message(status: CoppStatus) -> *const c_char {
-    status.message_ptr()
+    catch_unwind(|| status.message_ptr()).unwrap_or_else(|_| c"unknown status".as_ptr())
 }

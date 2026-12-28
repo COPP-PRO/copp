@@ -13,7 +13,7 @@
 //!   - `a.len() == b.len() == s.len() == n`
 //!   - `b[k] = b(s_k)` is node-based.
 
-use crate::diag::CoppError;
+use crate::diag::{CoppError, check_input_slice_not_nan_infinite};
 
 /// Objective terms for COPP optimization.
 ///
@@ -66,11 +66,14 @@ pub enum CoppObjective<'a> {
     /// Thermal-energy objective.
     /// + Continuous: $J_{\mathrm{th}} = w_e\int_{0}^{t_f} \sum_i(\tau_i(s)\nu_i)^2\mathrm{d}t = w_e\int_{s_0}^{s_f} \sum_i(\tau_i(s)\nu_i)^2\frac{1}{\sqrt{a(s)}}\mathrm{d}s$ where `nu_i = normalize[i]`.
     /// + Discrete (COPP2): `J_th = 2*w_e*sum_{k=0}^{n-2} (s[k+1]-s[k])/(sqrt(a[k])+sqrt(a[k+1])) * sum_i (tau[i][k]*normalize[i])^2`.
-    /// + Discrete (COPP3): `J_th = w_e*sum_k weight_a_torque[k] * sum_i (tau[i][k]*normalize[i])^2`.
+    /// + In COPP3, sum `w_e * weight_a_torque[k] / sqrt(a[k]) * sum_i (tau[i][k]*normalize[i])^2`
+    ///   over the interior stations, skipping those strictly inside a stationary end segment.
+    ///   Each stationary end segment adds one term using the endpoint weight,
+    ///   the mean torque at the endpoint and its anchor, and the anchor's parameter speed.
     ThermalEnergy(f64, &'a [f64]),
     /// Total-variation of torque objective.
-    /// + Continuous: $J_{\mathrm{tv}} = w_v\sum_i \int_{0}^{t_f} \left|\frac{d\tau_i}{\mathrm{d}s}(s)\right|\nu_i\mathrm{d}t = w_v\sum_i \int_{s_0}^{s_f} \left|\frac{d\tau_i}{\mathrm{d}s}(s)\right|\nu_i\mathrm{d}s$.
-    /// + Discrete:  `J_tv = w_v*sum_i sum_k |tau[i][k+1]-tau[i][k]|*normalize[i]`
+    /// + Continuous: $J_{\mathrm{tv}} = w_v\sum_i \int_{0}^{t_f} \left|\frac{d\tau_i}{\mathrm{d}t}(t)\right|\nu_i\mathrm{d}t = w_v\sum_i \int_{s_0}^{s_f} \left|\frac{d\tau_i}{\mathrm{d}s}(s)\right|\nu_i\mathrm{d}s$.
+    /// + Discrete (SOCP): `J_tv = w_v*sum_i sum_k |tau[i][k+1]-tau[i][k]|*normalize[i]`.
     TotalVariationTorque(f64, &'a [f64]),
     /// Linear objective over `a` and `b`.
     /// + Continuous: $J_{\mathrm{lin}} = w_l\int_{s_0}^{s_f}(\alpha(s)a(s)+\beta(s)b(s))\mathrm{d}s$.
@@ -165,6 +168,8 @@ pub(crate) fn validate_copp2_objectives(
                         ),
                     ));
                 }
+                check_input_slice_not_nan_infinite(function_name, "alpha", alpha)?;
+                check_input_slice_not_nan_infinite(function_name, "beta", beta)?;
             }
         }
     }
@@ -179,7 +184,7 @@ pub(crate) fn validate_copp2_objectives(
 /// - all weights must be non-negative and finite.
 /// - for [`ThermalEnergy`](CoppObjective::ThermalEnergy) / [`TotalVariationTorque`](CoppObjective::TotalVariationTorque), `normalize.len() == dim`.
 /// - all normalize entries must be non-negative and finite.
-/// - for [`Linear`](CoppObjective::Linear), `alpha.len() == s_len` and `beta.len() == s_len`.
+/// - for [`Linear`](CoppObjective::Linear), `alpha` and `beta` each have `s_len` finite coefficients.
 #[inline]
 pub(crate) fn validate_copp3_objectives(
     function_name: &str,
@@ -253,6 +258,8 @@ pub(crate) fn validate_copp3_objectives(
                         ),
                     ));
                 }
+                check_input_slice_not_nan_infinite(function_name, "alpha", alpha)?;
+                check_input_slice_not_nan_infinite(function_name, "beta", beta)?;
             }
         }
     }

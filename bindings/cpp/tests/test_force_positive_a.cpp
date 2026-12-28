@@ -110,14 +110,16 @@ int main()
         },
         0.0,
         1.0);
-    copp::Robot robot(2, grid.size());
-    robot.append_s(grid)
-        .set_q_from_path_3rd(path, 0, grid.size())
-        .add_velocity_limits(upper, lower, 0, grid.size())
-        .add_acceleration_limits(upper, lower, 0, grid.size())
-        .add_jerk_limits(upper, lower, 0, grid.size());
+    copp::Robot robot(2);
+    copp::LimitSet limits(robot);
+    limits.add_kinematic(robot.config(), copp::KinematicLimits{}
+                                             .with_component_velocity(upper, lower)
+                                             .with_component_acceleration(upper, lower)
+                                             .with_component_jerk(upper, lower));
+    const copp::PathInstance instance = robot.track(robot.config(), path, grid);
+    const copp::Constraints constraints = instance.generate_constraints(limits);
     copp::solver::topp3::Problem problem{
-        robot.constraints(),
+        {instance, constraints},
         std::vector<double>(grid.size(), 1.0),
         0,
         copp::Boundary3{0.0, 0.0, 0.0, 0.0},

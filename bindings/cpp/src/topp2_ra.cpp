@@ -2,14 +2,17 @@
 
 // TOPP2 reachable-analysis facade.
 //
-// Public C++ problem objects are non-owning descriptors over a `ConstraintsRef`.
-// This file checks that the referenced Rust handle exists, forwards interval and
-// tolerance data to Rust, then copies reachable intervals or accepted profiles
-// into STL containers.
+// Public C++ problem objects are non-owning descriptors over a `ProblemInput`.
+// This file checks that the referenced Rust handles exist, forwards interval
+// and tolerance data to Rust, then copies reachable intervals or accepted
+// profiles into STL containers.
 
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "internal_handles.hpp"
 #include "rust/cxx.h"
 #include "copp/src/ffi/cpp/mod.rs.h"
 
@@ -23,7 +26,9 @@ namespace
 
     [[noreturn]] void throw_bridge_error(const rust::Error &error)
     {
-        throw copp::Error(copp::Status::invalid_input, to_std_string(error));
+        std::string message = to_std_string(error);
+        const copp::Status status = copp::detail::status_from_bridge_message(message);
+        throw copp::Error(status, std::move(message));
     }
 
     uint8_t to_bridge(copp::Verbosity verbosity)
@@ -38,19 +43,18 @@ namespace
             return 2;
         case copp::Verbosity::Trace:
             return 3;
+        default:
+            throw copp::Error(copp::Status::invalid_input, "unsupported Verbosity");
         }
-        throw copp::Error(copp::Status::invalid_input, "unsupported Verbosity");
     }
 
-    const copp::bridge::RobotHandle *checked_handle(copp::ConstraintsRef constraints)
+    // Share the rows of a problem, with the path instance and the torque
+    // coefficients that go with them, so that they outlive the solver call.
+    copp::detail::SharedProblemInput checked_input(const copp::ProblemInput &input)
     {
-        const auto *handle = static_cast<const copp::bridge::RobotHandle *>(
-            copp::detail::constraints_handle(constraints));
-        if (handle == nullptr)
-        {
-            throw copp::Error(copp::Status::invalid_input, "TOPP2 problem received an empty ConstraintsRef");
-        }
-        return handle;
+        return copp::detail::share_problem_input(
+            input,
+            "TOPP2 problem refers to a moved-from or destroyed path instance, constraints, or torque coefficients object");
     }
 
     std::vector<double> copy_vec(const rust::Box<copp::bridge::VecF64Result> &values)
@@ -89,29 +93,39 @@ namespace copp::solver::topp2_ra
 {
 
     Problem::Problem(
-        ConstraintsRef constraints,
+        ProblemInput input,
         IndexInterval idx_s_interval,
-        Boundary2 a_boundary)
-        : constraints_(constraints), idx_s_interval_(idx_s_interval), a_boundary_(a_boundary)
+        Boundary2 a_boundary,
+        std::optional<double> path_regularity_tol)
+        : input_(input),
+          idx_s_interval_(idx_s_interval),
+          a_boundary_(a_boundary),
+          path_regularity_tol_(path_regularity_tol)
     {
-        const auto *handle = checked_handle(constraints_);
+        const auto shared = checked_input(input_);
+        const auto bridged = shared.bridge();
         s_len_ = call_bridge([&]
-                             { return handle->topp2_problem_s_len(
+                             { return bridged.topp2_problem_s_len(
                                    idx_s_interval_.idx_s_start,
                                    idx_s_interval_.idx_s_final,
                                    a_boundary_.a_start,
-                                   a_boundary_.a_final); });
+                                   a_boundary_.a_final,
+                                   path_regularity_tol_.has_value(),
+                                   path_regularity_tol_.value_or(0.0)); });
     }
 
     ReachSet reach_set_backward(const Problem &problem, const Options &options)
     {
-        const auto *handle = checked_handle(problem.constraints());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         auto reach = call_bridge([&]
-                                 { return handle->reach_set2_backward(
+                                 { return bridged.reach_set2_backward(
                                        problem.idx_s_interval().idx_s_start,
                                        problem.idx_s_interval().idx_s_final,
                                        problem.a_boundary().a_start,
                                        problem.a_boundary().a_final,
+                                       problem.path_regularity_tol().has_value(),
+                                       problem.path_regularity_tol().value_or(0.0),
                                        options.lp_feas_tol,
                                        options.a_cmp_abs_tol,
                                        options.a_cmp_rel_tol,
@@ -121,13 +135,16 @@ namespace copp::solver::topp2_ra
 
     ReachSet reach_set_bidirectional(const Problem &problem, const Options &options)
     {
-        const auto *handle = checked_handle(problem.constraints());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         auto reach = call_bridge([&]
-                                 { return handle->reach_set2_bidirectional(
+                                 { return bridged.reach_set2_bidirectional(
                                        problem.idx_s_interval().idx_s_start,
                                        problem.idx_s_interval().idx_s_final,
                                        problem.a_boundary().a_start,
                                        problem.a_boundary().a_final,
+                                       problem.path_regularity_tol().has_value(),
+                                       problem.path_regularity_tol().value_or(0.0),
                                        options.lp_feas_tol,
                                        options.a_cmp_abs_tol,
                                        options.a_cmp_rel_tol,
@@ -137,13 +154,16 @@ namespace copp::solver::topp2_ra
 
     std::vector<double> solve(const Problem &problem, const Options &options)
     {
-        const auto *handle = checked_handle(problem.constraints());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         auto a = call_bridge([&]
-                             { return handle->topp2_ra_solve(
+                             { return bridged.topp2_ra_solve(
                                    problem.idx_s_interval().idx_s_start,
                                    problem.idx_s_interval().idx_s_final,
                                    problem.a_boundary().a_start,
                                    problem.a_boundary().a_final,
+                                   problem.path_regularity_tol().has_value(),
+                                   problem.path_regularity_tol().value_or(0.0),
                                    options.lp_feas_tol,
                                    options.a_cmp_abs_tol,
                                    options.a_cmp_rel_tol,

@@ -116,23 +116,103 @@ classdef Jet3
         function y = power(a, b)
             if isa(a, 'copp.Jet3') && ~isa(b, 'copp.Jet3')
                 a = copp.Jet3.coerce(a);
-                if isscalar(b) && isfinite(b) && b == floor(b) && b >= 0
-                    y = copp.Jet3.constant(ones(size(a.value)));
-                    for k = 1:double(b)
-                        y = y .* a;
+                if isscalar(b) && isnumeric(b) && isreal(b)
+                    bd = double(b);
+                    if isfinite(bd) && bd >= 0 && bd <= flintmax && bd == floor(bd)
+                        exp_u64 = uint64(bd);
+                        y = copp.Jet3.constant(ones(size(a.value)));
+                        base = a;
+                        while exp_u64 > uint64(0)
+                            if bitand(exp_u64, uint64(1)) ~= uint64(0)
+                                y = y .* base;
+                            end
+                            exp_u64 = bitshift(exp_u64, -1);
+                            if exp_u64 > uint64(0)
+                                base = base .* base;
+                            end
+                        end
+                        return
                     end
-                    return
                 end
+                b = double(b);
                 if all(b == 0, 'all')
-                    y = copp.Jet3.constant(ones(size(a.value)));
+                    y = copp.Jet3.constant(ones(size(a.value + b)));
                     return
                 end
-                y = copp.Jet3.compose_unary( ...
-                    a, ...
-                    a.value .^ b, ...
-                    b .* a.value .^ (b - 1), ...
-                    b .* (b - 1) .* a.value .^ (b - 2), ...
-                    b .* (b - 1) .* (b - 2) .* a.value .^ (b - 3));
+                zero_pad = zeros(size(a.value)) + zeros(size(b));
+                v = a.value + zero_pad;
+                ad1 = a.d1 + zero_pad;
+                ad2 = a.d2 + zero_pad;
+                ad3 = a.d3 + zero_pad;
+                b_exp = b + zero_pad;
+
+                g0 = zeros(size(zero_pad));
+                g1 = zeros(size(zero_pad));
+                g2 = zeros(size(zero_pad));
+                g3 = zeros(size(zero_pad));
+
+                m0 = (b_exp == 0);
+                m1 = (b_exp == 1);
+                m2 = (b_exp == 2);
+                m3 = (b_exp == 3);
+                mhi = isfinite(b_exp) & (b_exp == floor(b_exp)) & (b_exp >= 4);
+                mgen = ~(m0 | m1 | m2 | m3 | mhi);
+
+                if any(m0, 'all')
+                    g0(m0) = 1;
+                end
+                if any(m1, 'all')
+                    g0(m1) = v(m1);
+                    g1(m1) = 1;
+                end
+                if any(m2, 'all')
+                    g0(m2) = v(m2) .^ 2;
+                    g1(m2) = 2 .* v(m2);
+                    g2(m2) = 2;
+                end
+                if any(m3, 'all')
+                    g0(m3) = v(m3) .^ 3;
+                    g1(m3) = 3 .* (v(m3) .^ 2);
+                    g2(m3) = 6 .* v(m3);
+                    g3(m3) = 6;
+                end
+                mhi_exact = mhi & (b_exp <= flintmax);
+                if any(mhi_exact, 'all')
+                    vg = v(mhi_exact);
+                    bg = b_exp(mhi_exact);
+                    g0(mhi_exact) = vg .^ bg;
+                    g1(mhi_exact) = bg .* (vg .^ (bg - 1));
+                    g2(mhi_exact) = bg .* (bg - 1) .* (vg .^ (bg - 2));
+                    g3(mhi_exact) = bg .* (bg - 1) .* (bg - 2) .* (vg .^ (bg - 3));
+                end
+                mhi_huge = mhi & (b_exp > flintmax);
+                if any(mhi_huge, 'all')
+                    vg = v(mhi_huge);
+                    bg = b_exp(mhi_huge);
+                    p0 = vg .^ bg;
+                    nz = vg ~= 0;
+                    p1 = zeros(size(vg));
+                    p2 = zeros(size(vg));
+                    p3 = zeros(size(vg));
+                    p1(nz) = p0(nz) ./ vg(nz);
+                    p2(nz) = p0(nz) ./ (vg(nz) .^ 2);
+                    p3(nz) = p0(nz) ./ (vg(nz) .^ 3);
+                    g0(mhi_huge) = p0;
+                    g1(mhi_huge) = bg .* p1;
+                    g2(mhi_huge) = bg .* (bg - 1) .* p2;
+                    g3(mhi_huge) = bg .* (bg - 1) .* (bg - 2) .* p3;
+                end
+                if any(mgen, 'all')
+                    vg = v(mgen);
+                    bg = b_exp(mgen);
+                    g0(mgen) = vg .^ bg;
+                    g1(mgen) = bg .* (vg .^ (bg - 1));
+                    g2(mgen) = bg .* (bg - 1) .* (vg .^ (bg - 2));
+                    g3(mgen) = bg .* (bg - 1) .* (bg - 2) .* (vg .^ (bg - 3));
+                end
+
+                x_expanded = copp.Jet3(v, ad1, ad2, ad3);
+                y = copp.Jet3.compose_unary(x_expanded, g0, g1, g2, g3);
                 return
             end
 

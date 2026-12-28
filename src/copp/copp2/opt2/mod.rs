@@ -6,7 +6,7 @@
 //! - **Convex-Objective Path Parameterization (COPP2)**.
 //!
 //! # Contents
-//! - `clarabel_constraints`: shared standard TOPP2 constraint assembly.
+//! - [`clarabel_constraints`]: shared standard TOPP2 constraint assembly.
 //! - [`copp2_socp`](crate::solver::copp2_socp::copp2_socp): COPP2 backend via **Second-Order Cone Programming (SOCP)**
 //!   with normal/expert/core layering.
 
@@ -19,11 +19,10 @@ pub(crate) mod copp2_socp;
 ///
 /// This extends the public expert tuple `(Option<Vec<f64>>, DefaultSolution<f64>)`
 /// with solver-side metadata that Clarabel stores outside [`DefaultSolution`](clarabel::solver::DefaultSolution).
-/// The high-level `result` field is `Some(a)` only when the solver status is
+/// The high-level [`result`](Self::result) field is `Some(a)` only when the solution is
 /// accepted by the provided [`ClarabelOptions`](crate::solver::copp2_socp::ClarabelOptions).
 pub struct ClarabelExpertInfor2nd {
-    /// Accepted second-order profile `a = ds/dt ^ 2`, or `None` when the solver
-    /// status is not accepted.
+    /// Accepted second-order profile `a = ds/dt ^ 2`, or `None` when the solution is rejected.
     pub result: Option<Vec<f64>>,
     /// Raw Clarabel solution, including primal/dual/slack vectors and status.
     pub solution: DefaultSolution<f64>,

@@ -4,14 +4,14 @@ classdef test_copp3_socp < matlab.unittest.TestCase
     methods (Test)
         function copp3_problem_constructs_with_objectives(testCase)
             n = 7;
-            [robot, cleaner] = simple_topp3_robot_for_copp3_socp(n);
+            [instance, constraints, cleaner] = simple_topp3_instance_for_copp3_socp(n);
             objectives = {
                 copp.objective.time(1.0)
-                copp.objective.thermal_energy(0.1, ones(robot.dim, 1))
+                copp.objective.thermal_energy(0.1, ones(instance.dim, 1))
             };
 
             problem = copp.solver.copp3_socp.Problem( ...
-                robot, objectives, ones(n, 1), ...
+                {instance, constraints}, objectives, ones(n, 1), ...
                 idx_s_start=1, ...
                 a_boundary=[0, 0], ...
                 b_boundary=[0, 0], ...
@@ -28,13 +28,13 @@ classdef test_copp3_socp < matlab.unittest.TestCase
 
         function copp3_socp_solves_and_expert_reports_terms(testCase)
             n = 7;
-            [robot, cleaner, s] = simple_topp3_robot_for_copp3_socp(n);
+            [instance, constraints, cleaner, s] = simple_topp3_instance_for_copp3_socp(n);
             objectives = {
                 copp.objective.time(1.0)
-                copp.objective.thermal_energy(0.1, ones(robot.dim, 1))
+                copp.objective.thermal_energy(0.1, ones(instance.dim, 1))
             };
             problem = copp.solver.copp3_socp.Problem( ...
-                robot, objectives, ones(n, 1), ...
+                {instance, constraints}, objectives, ones(n, 1), ...
                 idx_s_start=1, ...
                 a_boundary=[0, 0], ...
                 b_boundary=[0, 0], ...
@@ -57,14 +57,14 @@ classdef test_copp3_socp < matlab.unittest.TestCase
 
         function copp3_linear_objective_uses_node_length_beta(testCase)
             n = 7;
-            [robot, cleaner] = simple_topp3_robot_for_copp3_socp(n);
+            [instance, constraints, cleaner] = simple_topp3_instance_for_copp3_socp(n);
             objectives = {
                 copp.objective.time(1.0)
                 copp.objective.linear(0.01, zeros(n, 1), zeros(n, 1))
             };
 
             problem = copp.solver.copp3_socp.Problem( ...
-                robot, objectives, ones(n, 1), ...
+                {instance, constraints}, objectives, ones(n, 1), ...
                 idx_s_start=1, ...
                 a_boundary=[0, 0], ...
                 b_boundary=[0, 0], ...
@@ -80,17 +80,17 @@ classdef test_copp3_socp < matlab.unittest.TestCase
         function copp3_socp_accepts_b_linearization(testCase)
             % COPP3 descriptors forward b_linearization with the objectives.
             n = 7;
-            [robot, cleaner] = simple_topp3_robot_for_copp3_socp(n);
+            [instance, constraints, cleaner] = simple_topp3_instance_for_copp3_socp(n);
             objectives = {
                 copp.objective.time(1.0)
-                copp.objective.thermal_energy(0.1, ones(robot.dim, 1))
+                copp.objective.thermal_energy(0.1, ones(instance.dim, 1))
             };
             problem = copp.solver.copp3_socp.Problem( ...
-                robot, objectives, ones(n, 1), num_stationary_max=1);
+                {instance, constraints}, objectives, ones(n, 1), num_stationary_max=1);
             profile = copp.solver.copp3_socp.solve(problem);
 
             refined_problem = copp.solver.copp3_socp.Problem( ...
-                robot, objectives, max(profile.a, 0), ...
+                {instance, constraints}, objectives, max(profile.a, 0), ...
                 num_stationary_max=1, ...
                 b_linearization=profile.b);
             refined = copp.solver.copp3_socp.solve(refined_problem);
@@ -101,7 +101,7 @@ classdef test_copp3_socp < matlab.unittest.TestCase
             testCase.verifyTrue(result.has_profile);
             % The native solver rejects a length mismatch at solve time.
             mismatched = copp.solver.copp3_socp.Problem( ...
-                robot, objectives, ones(n, 1), b_linearization=ones(n + 1, 1));
+                {instance, constraints}, objectives, ones(n, 1), b_linearization=ones(n + 1, 1));
             testCase.verifyError( ...
                 @() copp.solver.copp3_socp.solve(mismatched), ...
                 'copp:SolverError');
@@ -111,23 +111,28 @@ classdef test_copp3_socp < matlab.unittest.TestCase
     end
 end
 
-function [robot, cleaner, s] = simple_topp3_robot_for_copp3_socp(n)
-robot = copp.Robot(2, n);
-cleaner = onCleanup(@() robot.release());
+function [instance, constraints, cleaner, s] = simple_topp3_instance_for_copp3_socp(n)
+%SIMPLE_TOPP3_INSTANCE_FOR_COPP3_SOCP Track a 2D affine path with
+%-100 <= dq_i/dt <= 100, -100 <= d2q_i/dt2 <= 100, and -100 <= d3q_i/dt3 <= 100.
+%Each joint is a unit point mass, tau_i = d2q_i/dt2.
+robot = copp.Robot(2, InverseDynamics=copp.PointMass(2));
+upper = 100.0 * ones(robot.dim, 1);
+limits = copp.LimitSet(robot);
+limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    .with_component_velocity(upper, -upper) ...
+    .with_component_acceleration(upper, -upper) ...
+    .with_component_jerk(upper, -upper));
 
 s = linspace(0.0, 1.0, n).';
 scales = [1; 2];
-q = scales .* s.';
-dq = repmat(scales, 1, n);
-ddq = zeros(2, n);
-dddq = zeros(2, n);
-
-robot.append_s(s);
-robot.set_q_3rd(q, dq, ddq, dddq);
-upper = 100.0 * ones(robot.dim, 1);
-robot.add_velocity_limits(upper, -upper);
-robot.add_acceleration_limits(upper, -upper);
-robot.add_jerk_limits(upper, -upper);
+derivatives = struct( ...
+    'q', scales .* s.', ...
+    'dq', repmat(scales, 1, n), ...
+    'ddq', zeros(2, n), ...
+    'dddq', zeros(2, n));
+instance = robot.track(robot.config(), derivatives, s);
+constraints = instance.generate_constraints(limits);
+cleaner = onCleanup(@() instance.release());
 end
 
 function verify_copp3_profile(testCase, profile, n)

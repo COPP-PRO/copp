@@ -1,0 +1,844 @@
+html {
+    --font-family: system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    --page-font-size: 16px;
+    --content-line-height: 1.8;
+    --content-maxwidth: 960px;
+    --spacing-xlarge: clamp(16px, 2.5vw, 36px);
+    --side-nav-arrow-opacity: 0.7;
+}
+
+/* Embedded SVGs use the page's color scheme, including manual theme changes. */
+div.contents img.machine-diagram {
+    display: block;
+    margin: 1em auto;
+    height: auto;
+    background: transparent;
+}
+
+/* A manual light theme must override a dark OS for both Markdown images
+   and the separate SVG documents produced by Doxygen's @image command. */
+html.light-mode div.contents img[src$=".svg"],
+html.light-mode div.contents object[type="image/svg+xml"] {
+    color-scheme: light;
+}
+
+/* Darken the logo green for text on light backgrounds. */
+body {
+    --copp-green: #2ff0d8;
+    --link-color: light-dark(#006e61, var(--copp-green));
+}
+
+#top, #side-nav, #page-nav, #copp-outline, #copp-links {
+    --primary-color: var(--link-color);
+    --primary-light-color: var(--primary-color);
+}
+
+/* The header already links to the project. Keep the root's child list visible. */
+#nav-tree-contents > ul > li:first-child > .item {
+    display: none;
+}
+
+/* Keep the Doxygen node indices intact for search and deep links. */
+#nav-tree li:has(> .item .label a[href*="#"]),
+#nav-tree li[hidden],
+#nav-tree .item.page-only + ul.children_ul {
+    display: none !important;
+}
+
+#nav-tree .page-only > a:has(.arrow) {
+    visibility: hidden;
+}
+
+/* Doxygen's delayed slide callbacks can hide a branch after it has reopened.
+   Use the current arrow state and let nested lists take their full height. */
+#nav-tree .item:has(.arrowhead.closed) + ul.children_ul {
+    display: none !important;
+}
+
+#nav-tree .item:not(.page-only):has(.arrowhead.opened) + ul.children_ul {
+    display: block !important;
+    height: auto !important;
+    transition: none !important;
+}
+
+#nav-tree .item:has(.label a.nolink) {
+    cursor: pointer;
+}
+
+#nav-tree .copp-api-root[data-caption]::before {
+    content: attr(data-caption);
+    display: block;
+    margin: 14px 20px 4px;
+    padding-top: 12px;
+    border-top: 1px solid var(--separator-color);
+    color: var(--page-secondary-foreground-color);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 24px;
+}
+
+#nav-tree .copp-api-root > .item a.nolink {
+    font-weight: 600;
+}
+
+#nav-tree .selected::after {
+    background: var(--copp-green);
+}
+
+.copp-member-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .3rem 1.25rem;
+    margin: .25rem 0 .5rem;
+    border-bottom: 1px solid var(--separator-color);
+}
+
+.copp-member-filters a {
+    padding-block: .45rem;
+    border-bottom: 2px solid transparent;
+    white-space: nowrap;
+}
+
+.copp-member-filters a:not(:is([aria-current], :hover, :focus-visible)),
+#page-nav-contents.copp-api a:not(:is([aria-current], :hover, :focus-visible)) {
+    --link-color: var(--page-foreground-color);
+}
+
+.copp-member-filters a:is([aria-current], :hover, :focus-visible) {
+    border-bottom-color: currentColor;
+    color: var(--link-color);
+}
+
+.copp-member-filters a[aria-current] {
+    font-weight: 600;
+}
+
+.copp-alphabet {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding-block: 0.5rem;
+    background: var(--page-background-color);
+    border-bottom: 1px solid var(--separator-color);
+}
+
+.copp-alphabet a {
+    min-width: 1.75rem;
+    line-height: 1.85rem;
+    text-align: center;
+    font-weight: 600;
+}
+
+div.contents .copp-letter {
+    scroll-margin-top: calc(var(--index-offset, 4rem) + 0.5rem);
+    margin: 1.25rem 0 0.4rem;
+    font-size: 1.15rem;
+    font-weight: 600;
+}
+
+div.contents ul.copp-members {
+    container-type: inline-size;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+div.contents .copp-members li {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: 1.25rem;
+    padding-block: 0.4rem;
+    border-bottom: 1px solid var(--separator-color);
+    font: 0.93rem/1.55 var(--font-family-monospace);
+    overflow-wrap: anywhere;
+}
+
+div.contents .copp-members a.el:last-child {
+    font-weight: 400;
+}
+
+div.contents .copp-members a.el:last-child:not(:is(:hover, :focus-visible)) {
+    --link-color: var(--page-foreground-color);
+}
+
+@container (max-width: 34rem) {
+    div.contents .copp-members li {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 0;
+    }
+}
+
+/* Keep Doxygen's alphabetical order in one list at every viewport width. */
+div.classindex dl {
+    column-count: 1;
+    container-type: inline-size;
+    padding: 0.75rem 1rem;
+}
+
+div.classindex dd {
+    display: block;
+    width: auto;
+    margin: 0;
+    padding-block: 0.25lh;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+
+/* Align the parenthesized namespace when the content pane has room. */
+@container (min-width: 35em) {
+    div.classindex dd > a:first-child {
+        display: inline-block;
+        min-width: 15em;
+    }
+}
+
+/* Add space between entries, leaving wrapped lines and the overview diagram alone. */
+div.contents :is(ul, ol):not([class]) > li + li {
+    margin-block-start: 0.5lh;
+}
+
+div.contents :is(table.params, table.tparams, table.exception, table.directory) td {
+    padding-block: 0.25lh;
+}
+
+div.contents :is(table.markdownTable, table.fieldtable) :is(th, td) {
+    padding-block: 0.3lh;
+}
+
+/* Keep a short introduction closer to its example than to the next paragraph. */
+div.contents .textblock > p:has(+ .fragment, + table.markdownTable, + p > img.machine-diagram:only-child) {
+    margin-bottom: 0.6rem;
+}
+
+div.contents .textblock > p + .fragment {
+    margin-block: 0.6rem 1.4rem;
+}
+
+div.contents .textblock > table.markdownTable {
+    vertical-align: top;
+}
+
+div.contents .textblock > table.markdownTable > tbody {
+    margin-block: 0.25rem 0.5rem;
+}
+
+div.contents .textblock > p:has(> img.machine-diagram:only-child) {
+    margin-block: 0.6rem 1.4rem;
+}
+
+div.contents .textblock > p > img.machine-diagram:only-child {
+    margin-block: 0;
+    max-width: 100%;
+}
+
+/* Match headers to their columns. Use Markdown's right alignment for
+   quantities and center alignment for short, discrete settings. */
+div.contents table.markdownTable :is(td, th) {
+    text-wrap: pretty;
+    text-align: start;
+    vertical-align: top;
+}
+
+div.contents table.markdownTable :is(.markdownTableHeadRight, .markdownTableBodyRight) {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+div.contents table.markdownTable :is(.markdownTableHeadCenter, .markdownTableBodyCenter) {
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+
+div.contents table.markdownTable:lang(zh) th:is(.markdownTableHeadNone, .markdownTableHeadLeft) {
+    min-width: 7em;
+}
+
+div.contents table.markdownTable:lang(zh) th:last-child:is(.markdownTableHeadNone, .markdownTableHeadLeft) {
+    min-width: 10em;
+}
+
+div.contents .textblock a.el > span.tt {
+    color: inherit;
+}
+
+div.contents .textblock:lang(zh) :is(p, li, td, th) {
+    line-break: strict;
+}
+
+div.contents .textblock :is(.tt, a.el) {
+    white-space: normal;
+    overflow-wrap: break-word;
+}
+
+/* An inline MathJax SVG is a replaced element. Keep closing punctuation
+   with it, even when the browser allows a break at the edge of the SVG.
+   The word joiner is generated by CSS so it stays out of copied text. */
+div.contents:lang(zh) mjx-container:not([display="true"]) {
+    white-space: nowrap;
+}
+
+div.contents:lang(zh) mjx-container:not([display="true"])::after {
+    content: "\2060";
+}
+
+div.contents mjx-container[display="true"] {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-block: 0.25em;
+}
+
+/* Separate a description from the next declaration, keeping bare overloads compact. */
+table.memberdecls tr[class^="memdesc:"]:has(+ tr[class^="memitem:"]) > td {
+    padding-bottom: 1lh;
+}
+
+table.directory.copp-tree tr.even {
+    background: transparent;
+}
+
+/* Adjacent entries are 1.75 lines apart, including multiline descriptions. */
+div.contents table.directory.copp-tree td {
+    padding-block: 0.375lh;
+}
+
+table.directory.copp-tree td.entry {
+    position: relative;
+    isolation: isolate;
+}
+
+table.directory.copp-tree td.entry .icon {
+    outline: 5px solid var(--page-background-color);
+}
+
+/* Align to the spacer horizontally and to the full cell height vertically. */
+.copp-tree :is(.guide-up, .guide-down, .guide-through)::before,
+.copp-tree .guide-parent::after {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    margin-left: calc(16px + var(--spacing-small) + 13px);
+    width: 1px;
+    background: light-dark(#00000030, #ffffff30);
+    pointer-events: none;
+    z-index: -1;
+}
+
+.copp-tree .guide-parent::after {
+    top: 0.875lh;
+    width: 16px;
+    border: solid light-dark(#00000030, #ffffff30);
+    border-width: 0 0 1px 1px;
+    border-bottom-left-radius: 3px;
+    background: none;
+    box-sizing: content-box;
+}
+
+.copp-tree .guide-up:not(.guide-down)::before {
+    bottom: auto;
+    height: 0.875lh;
+}
+
+.copp-tree .guide-down:not(.guide-up)::before {
+    top: 0.875lh;
+}
+
+/* Mark the current section with text alone beside the document scrollbar. */
+#page-nav ul.page-outline .vis::after {
+    content: none;
+}
+
+#page-nav ul.page-outline li .item > a:not([aria-current]):not(:hover) {
+    color: var(--page-secondary-foreground-color) !important;
+    font-weight: normal;
+}
+
+#page-nav ul.page-outline li a {
+    font-size: var(--navigation-font-size) !important;
+    line-height: 1.8;
+}
+
+#page-nav ul.page-outline li .item > a[aria-current="location"],
+#copp-outline ul.page-outline li .item > a[aria-current="location"],
+#page-nav ul.page-outline li a:hover {
+    color: var(--primary-color) !important;
+    font-weight: 600;
+}
+
+#side-nav::before, #page-nav::before {
+    content: attr(data-caption);
+    display: block;
+    flex: none;
+    padding: 0 20px;
+    line-height: 32px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--page-secondary-foreground-color);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#page-nav::before {
+    position: absolute;
+    inset: var(--top-height) 0 auto;
+}
+
+#page-nav #page-nav-tree #page-nav-contents {
+    top: calc(var(--top-height) + 32px);
+    height: calc(100% - var(--top-height) - 32px);
+}
+
+#container:has(#page-nav:is(.compact, [hidden])) {
+    grid-template-columns: 100% !important;
+}
+
+#page-nav:is(.compact, [hidden]) {
+    display: none;
+}
+
+#copp-outline {
+    margin: 0 var(--spacing-xlarge);
+    padding: 10px 0;
+    border-bottom: 1px solid var(--separator-color);
+}
+
+#copp-outline summary {
+    color: var(--primary-color);
+    font-size: var(--navigation-font-size);
+    cursor: pointer;
+}
+
+#copp-outline #page-nav-contents {
+    position: static;
+    height: auto;
+}
+
+#copp-outline ul.page-outline li.vis {
+    background: none;
+}
+
+#copp-outline ul.page-outline :is(.anchor, .anchorlink, .arrowhead) {
+    display: none;
+}
+
+#copp-outline ul.page-outline .item > a {
+    font-size: var(--navigation-font-size);
+    line-height: var(--tree-item-height);
+}
+
+/* API declarations have their own local index. Keep long C++ names readable
+   in the resizable panel and in the compact in-page outline. */
+#page-nav-contents.copp-api {
+    padding: 6px 12px 20px;
+    box-sizing: border-box;
+    font-size: var(--navigation-font-size);
+}
+
+#page-nav-contents.copp-api :is(summary, a) {
+    padding: 4px 8px;
+    line-height: 1.55;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+}
+
+#page-nav-contents.copp-api summary {
+    color: var(--page-foreground-color);
+    font-weight: 600;
+}
+
+#page-nav-contents.copp-api summary[data-count]::after {
+    content: attr(data-count);
+    float: right;
+    margin-left: .5em;
+    font-size: .85em;
+    line-height: 1.8;
+    font-weight: normal;
+    font-variant-numeric: tabular-nums;
+    color: var(--page-secondary-foreground-color);
+}
+
+#page-nav-contents.copp-api a {
+    display: block;
+}
+
+#page-nav-contents.copp-api details a {
+    padding-left: 24px;
+}
+
+#page-nav-contents.copp-api details details summary {
+    padding-left: 24px;
+    font-weight: normal;
+}
+
+#page-nav-contents.copp-api details summary a {
+    display: inline;
+    padding: 0;
+    color: inherit;
+}
+
+#page-nav-contents.copp-api details details > a {
+    padding-left: 42px;
+}
+
+#copp-outline #page-nav-contents.copp-api {
+    max-height: 50vh;
+    overflow-y: auto;
+}
+
+#page-nav-contents.copp-api :is(a[aria-current], a:hover, summary:hover, details[open] > summary) {
+    color: var(--primary-color);
+}
+
+#page-nav-contents.copp-api a[aria-current] {
+    font-weight: 600;
+}
+
+#page-nav-contents.copp-api .copp-overload-count,
+.memtitle .overload a {
+    display: inline-block;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+#page-nav-contents.copp-api .copp-overload-count {
+    margin-left: .5em;
+    font-size: .86em;
+}
+
+.memtitle .overload a {
+    padding: 0 .25em;
+    color: var(--link-color);
+}
+
+.memtitle .overload a:is(:hover, :focus-visible) {
+    text-decoration: underline;
+}
+
+#nav-tree a:focus:not(:focus-visible) {
+    outline: none;
+}
+
+#copp-links {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    padding: 0 20px;
+    height: 52px;
+    border-top: 1px solid var(--separator-color);
+}
+
+#copp-links a {
+    --link-color: var(--page-foreground-color);
+    font-size: 14px;
+    white-space: nowrap;
+}
+
+#copp-links a::after {
+    content: "↗";
+    margin-left: 5px;
+    color: var(--primary-color);
+}
+
+#copp-links a:hover {
+    --link-color: var(--primary-color);
+    text-decoration: none;
+}
+
+#titlearea {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 18px 16px 10px;
+}
+
+#projectname {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 20px;
+    font-weight: 400;
+    text-decoration: none;
+}
+
+#theme-toggle {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    cursor: pointer;
+    color: var(--page-foreground-color);
+    background: transparent;
+    border: 1px solid var(--separator-color);
+    border-radius: 50%;
+}
+
+#theme-toggle:hover {
+    color: var(--primary-color);
+    background: var(--page-background-color);
+}
+
+#theme-toggle[aria-pressed="true"] .moon,
+#theme-toggle[aria-pressed="false"] .sun {
+    display: none;
+}
+
+#projectnumber {
+    color: var(--page-secondary-foreground-color);
+}
+
+#nav-path:not(:has(li)) {
+    display: none;
+}
+
+div.header .title {
+    font-size: 1.8rem;
+}
+
+div.header .title.copp-example-heading,
+div.contents h1.copp-example-heading {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    row-gap: 0.5rem;
+}
+
+.copp-copy-example {
+    margin-left: auto;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    padding: 0.35rem 0.65rem;
+    border: 1px solid var(--separator-color);
+    border-radius: var(--border-radius-small);
+    background: transparent;
+    color: var(--link-color);
+    font: 500 0.85rem/1.45 var(--font-family);
+    cursor: pointer;
+}
+
+.copp-copy-example:hover,
+.copp-copy-example:focus-visible {
+    border-color: currentColor;
+    background: var(--odd-color);
+}
+
+div.contents .doxsection {
+    line-height: 1.4;
+    margin: 1.5em 0 0.55em;
+    font-weight: 600;
+}
+
+/* Inline code in headings and their outline labels follows the heading size. */
+:is(.doxsection, .page-outline) :is(code, span.tt) {
+    --code-font-size: 1em;
+    background: none;
+    color: inherit;
+    padding: 0;
+    border: 0;
+}
+
+div.contents h1.doxsection {
+    font-size: 1.45rem;
+    padding-bottom: 0.35em;
+    border-bottom: 1px solid var(--separator-color);
+}
+
+div.contents h2.doxsection {
+    font-size: 1.16rem;
+}
+
+div.contents h3.doxsection {
+    font-size: 1rem;
+}
+
+div.contents details > summary {
+    cursor: pointer;
+    color: var(--link-color);
+    font-weight: 600;
+    padding-block: 8px;
+}
+
+div.contents .textblock details {
+    --example-padding: clamp(10px, 2vw, 18px);
+    margin-block: 0.7rem;
+    padding-inline: var(--example-padding);
+    border: 1px solid var(--separator-color);
+    border-radius: var(--border-radius-medium);
+    min-width: 0;
+}
+
+div.contents .textblock details > summary {
+    scroll-margin-block-start: 1rem;
+    overflow-wrap: anywhere;
+}
+
+div.contents .textblock details[open] > summary {
+    border-bottom: 1px solid var(--separator-color);
+    margin-bottom: 0.85rem;
+}
+
+.copp-collapse-example {
+    display: block;
+    width: 100%;
+    margin-top: 1rem;
+    padding-block: 0.65rem;
+    background: transparent;
+    color: var(--link-color);
+    font: 500 0.9rem/1.5 var(--font-family);
+    border: 0;
+    border-top: 1px solid var(--separator-color);
+    cursor: pointer;
+}
+
+.copp-collapse-example::before {
+    content: "▴";
+    margin-inline-end: 0.45em;
+}
+
+.copp-collapse-example:is(:hover, :focus-visible) {
+    background: var(--odd-color);
+}
+
+/* Keep the overview sequence readable beside the documentation sidebars. */
+div.contents ol.copp-workflow {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    list-style: none;
+    margin: 1.5rem 0;
+    padding: 0;
+    line-height: 1.5;
+    text-align: center;
+}
+
+.copp-workflow li {
+    position: relative;
+    padding: 0 0.5rem;
+}
+
+.copp-workflow li::before {
+    content: "";
+    display: block;
+    width: 8px;
+    height: 8px;
+    margin: 0 auto 0.6rem;
+    background: var(--link-color);
+    border-radius: 50%;
+}
+
+.copp-workflow li + li::after {
+    content: "";
+    position: absolute;
+    top: 4px;
+    right: calc(50% + 8px);
+    width: calc(100% - 16px);
+    height: 1px;
+    background: var(--separator-color);
+}
+
+.copp-workflow span {
+    display: block;
+    color: var(--page-secondary-foreground-color);
+    font-size: 0.9em;
+}
+
+@media (max-width: 767px) {
+    div.contents ol.copp-workflow {
+        grid-template-columns: 1fr;
+        gap: 0.65rem;
+        text-align: left;
+    }
+
+    .copp-workflow li {
+        display: flex;
+        gap: 0.8rem;
+        align-items: baseline;
+        padding: 0;
+    }
+
+    .copp-workflow li::before {
+        flex: none;
+        margin: 0;
+    }
+
+    .copp-workflow li + li::after {
+        display: none;
+    }
+}
+
+@media screen and (min-width: 768px) {
+    html {
+        --top-height: 136px;
+    }
+
+    #titlearea {
+        padding: 30px 20px 18px;
+    }
+
+    #doc-content {
+        padding-top: 0;
+    }
+
+    #side-nav {
+        display: flex;
+        flex-direction: column;
+        background: var(--side-nav-background);
+    }
+
+    #nav-tree {
+        flex: 1;
+        min-height: 0;
+    }
+
+    #nav-sync {
+        bottom: 16px;
+    }
+}
+
+/* The outer document owns the sidebar, search and color mode. */
+iframe[name="copp-content"] {
+    position: fixed;
+    top: 0;
+    right: 0;
+    width: calc(100% - var(--side-nav-fixed-width));
+    height: 100%;
+    border: 0;
+    background: var(--page-background-color);
+}
+
+iframe[name="copp-content"]:not(.active-page),
+body:has(iframe.active-page) > :is(#container, #nav-path) {
+    visibility: hidden;
+}
+
+#MSearchResultsWindow, #MSearchSelectWindow {
+    visibility: visible;
+}
+
+html.content-only :is(#top, #side-nav) {
+    display: none;
+}
+
+html.content-only #doc-content {
+    margin-left: 0 !important;
+}
+
+html.content-only #nav-path {
+    left: 0;
+}
+
+@media screen and (min-width: 768px) {
+    body:not(:has(#nav-path li)) #doc-content {
+        height: 100vh !important;
+    }
+}
+
+@media screen and (max-width: 767px) {
+    iframe[name="copp-content"] {
+        top: var(--top-height);
+        width: 100%;
+        height: calc(100% - var(--top-height));
+    }
+}

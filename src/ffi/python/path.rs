@@ -1,12 +1,18 @@
 //! Python object wrappers for path construction and path evaluation.
 //!
 //! The Rust path API uses [`DMatrix`] in `(dim, n_samples)` layout. This module
-//! exposes a Python-friendly facade with explicit [`PyMatrixLayout`] conversion,
-//! [`PySplineConfig`] ownership, and [`PyPathDerivatives`] result objects.
+//! exposes a Python-friendly facade with explicit `MatrixLayout` conversion,
+//! `SplineConfig` ownership, and `PathDerivatives` result objects.
+
+#![allow(clippy::clone_on_copy)]
 
 use crate::diag::PathError;
-use crate::ffi::python::array::{array_like_to_vec_f64, array_like_to_vec2_f64};
+use crate::ffi::python::array::{
+    array_like_to_vec_f64, array_like_to_vec2_f64, as_real_ndarray, ndarray_to_vec_f64,
+    require_contiguous_aligned_float64, try_row_major_to_dmatrix,
+};
 use crate::ffi::python::error::to_py_err;
+use crate::ffi::python::robot::{callback_scope, record_callback_failure};
 use crate::path::{
     OutOfRangeMode as RustOutOfRangeMode, Parametrization as RustParametrization, Path as RustPath,
     PathEvaluator2nd, PathEvaluator3rd, SmoothingConfig as RustSmoothingConfig,
@@ -16,10 +22,24 @@ use crate::path::{
 use nalgebra::DMatrix;
 use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::Borrowed;
-use pyo3::exceptions::{PyAttributeError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyBaseException, PyKeyboardInterrupt, PyMemoryError, PyRuntimeError,
+    PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyFloat, PyTuple, PyTupleMethods};
-use std::sync::{Arc, Mutex};
+use pyo3::{PyTraverseError, PyVisit};
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::ThreadId;
+
+// The docstring of the Python module `copp_py.path`, which takes it from
+// `_native._doc_path`.
+/// Path construction and evaluation namespace.
+#[pymodule(submodule, name = "_doc_path")]
+mod path_doc {}
 
 /// Register path-related classes on the native [`PyModule`].
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -31,10 +51,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySmoothingReport>()?;
     m.add_class::<PyPathDerivatives>()?;
     m.add_class::<PyPath>()?;
+    m.add_wrapped(pyo3::wrap_pymodule!(path_doc))?;
     Ok(())
 }
 
-/// Python enum mirroring [`RustOutOfRangeMode`].
+/// Behavior when evaluating a path parameter outside ``[s_min, s_max]``.
 #[pyclass(
     name = "OutOfRangeMode",
     module = "copp_py._native",
@@ -43,16 +64,24 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     rename_all = "SCREAMING_SNAKE_CASE",
     from_py_object
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PyOutOfRangeMode {
-    /// Reject out-of-range path parameters with a core [`crate::diag::PathError`].
+    /// Reject out-of-range path parameters with ``PathError``.
     Error,
     /// Clamp out-of-range path parameters into the configured path range.
     Clamp,
 }
 
 impl PyOutOfRangeMode {
-    /// Convert the Python wrapper enum into [`RustOutOfRangeMode`].
+    /// Return the Python-facing enum representation string.
+    fn repr_name(self) -> &'static str {
+        match self {
+            Self::Error => "OutOfRangeMode.ERROR",
+            Self::Clamp => "OutOfRangeMode.CLAMP",
+        }
+    }
+
+    /// Convert the Python wrapper enum into the core enum.
     fn to_rust(self) -> RustOutOfRangeMode {
         match self {
             Self::Error => RustOutOfRangeMode::Error,
@@ -61,7 +90,7 @@ impl PyOutOfRangeMode {
     }
 }
 
-/// Python enum mirroring [`RustParametrization`].
+/// Waypoint parameter assignment policy for spline construction.
 #[pyclass(
     name = "Parametrization",
     module = "copp_py._native",
@@ -70,14 +99,21 @@ impl PyOutOfRangeMode {
     rename_all = "SCREAMING_SNAKE_CASE",
     from_py_object
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PyParametrization {
     /// Uniformly distribute waypoints over the configured path range.
     Uniform,
 }
 
 impl PyParametrization {
-    /// Convert the Python wrapper enum into [`RustParametrization`].
+    /// Return the Python-facing enum representation string.
+    fn repr_name(self) -> &'static str {
+        match self {
+            Self::Uniform => "Parametrization.UNIFORM",
+        }
+    }
+
+    /// Convert the Python wrapper enum into the core enum.
     fn to_rust(self) -> RustParametrization {
         match self {
             Self::Uniform => RustParametrization::Uniform,
@@ -94,7 +130,7 @@ impl PyParametrization {
     rename_all = "SCREAMING_SNAKE_CASE",
     from_py_object
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PyMatrixLayout {
     /// Python-style layout: rows are samples/waypoints, columns are dimensions.
     SampleMajor,
@@ -177,9 +213,9 @@ impl FromPyObject<'_, '_> for ParametrizationArg {
 
 /// Internal parser for `MatrixLayout | str | None` Python arguments.
 #[derive(Clone, Copy)]
-struct MatrixLayoutArg(
+pub(crate) struct MatrixLayoutArg(
     /// Parsed matrix layout used by [`pyo3`] method arguments.
-    PyMatrixLayout,
+    pub(crate) PyMatrixLayout,
 );
 
 impl FromPyObject<'_, '_> for MatrixLayoutArg {
@@ -212,7 +248,38 @@ impl FromPyObject<'_, '_> for MatrixLayoutArg {
     }
 }
 
-/// Python-owned waypoint spline configuration backed by [`RustSplineConfig`].
+/// Waypoint spline configuration for ``Path.from_waypoints``.
+///
+/// The defaults build a quintic spline over ``s`` in ``[0, 1]`` with uniform
+/// waypoint spacing, zero endpoint derivatives, and errors for queries
+/// outside the range.
+///
+/// Parameters
+/// ----------
+/// order : int, default=5
+///     Odd spline order, at least 3. Common values are 3, 5, and 7.
+/// s_min : float, default=0.0
+///     Lower endpoint of the path parameter range.
+/// s_max : float, default=1.0
+///     Upper endpoint of the path parameter range. Must be greater than
+///     ``s_min`` when building a path.
+/// out_of_range : OutOfRangeMode | str, default=OutOfRangeMode.ERROR
+///     Behavior when evaluating outside ``[s_min, s_max]``. Strings
+///     ``"error"`` and ``"clamp"`` are accepted for convenience.
+/// parametrization : Parametrization | str, default=Parametrization.UNIFORM
+///     Waypoint parameter assignment policy. Only uniform spacing is
+///     currently supported.
+/// start_state, end_state : ArrayLike | None
+///     Optional boundary derivative matrices convertible to float64 with shape
+///     ``(dim, (order - 1) // 2)``, scaled as described in
+///     ``SplineConfig.start_state``. ``None`` means zero endpoint
+///     derivatives.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If an option or the format of a boundary-state array is invalid.
+///     Checks that need the waypoints run when the path is built.
 #[pyclass(name = "SplineConfig", module = "copp_py._native")]
 pub(crate) struct PySplineConfig {
     /// Odd spline order, at least 3 when passed to the Rust core.
@@ -233,27 +300,9 @@ pub(crate) struct PySplineConfig {
 
 #[pymethods]
 impl PySplineConfig {
-    /// Configuration for waypoint-spline path construction.
-    ///
-    /// Parameters
-    /// ----------
-    /// order : int, default=5
-    ///     Odd spline order, at least 3. Common values are 3, 5, and 7.
-    /// s_min : float, default=0.0
-    ///     Lower endpoint of the path parameter range.
-    /// s_max : float, default=1.0
-    ///     Upper endpoint of the path parameter range. Must be greater than
-    ///     ``s_min`` when building a path.
-    /// out_of_range : OutOfRangeMode | str, default=OutOfRangeMode.ERROR
-    ///     Behavior when evaluating outside ``[s_min, s_max]``. Strings
-    ///     ``"error"`` and ``"clamp"`` are accepted for convenience.
-    /// parametrization : Parametrization | str, default=Parametrization.UNIFORM
-    ///     Waypoint parameter assignment policy. Only uniform spacing is
-    ///     currently supported.
-    /// start_state, end_state : ArrayLike | None
-    ///     Optional boundary derivative matrices convertible to float64 with shape
-    ///     ``(dim, (order - 1) // 2)``. ``None`` means zero endpoint
-    ///     derivatives.
+    /// Create the configuration from keyword arguments.
+    // The arguments are documented on the class, because Python does not show
+    // the text written on a constructor.
     #[new]
     #[pyo3(
         signature = (*, order = 5, s_min = 0.0, s_max = 1.0, out_of_range = OutOfRangeArg(PyOutOfRangeMode::Error), parametrization = ParametrizationArg(PyParametrization::Uniform), start_state = None, end_state = None),
@@ -287,8 +336,8 @@ impl PySplineConfig {
 
     /// Set the spline order without validating core-level spline constraints.
     ///
-    /// The Rust core validates oddness and minimum order when a [`RustPath`] is
-    /// constructed, keeping setter behavior lightweight and Pythonic.
+    /// Oddness and minimum order are validated when a ``Path`` is constructed,
+    /// keeping setter behavior lightweight and Pythonic.
     #[setter]
     fn set_order(&mut self, order: usize) {
         self.order = order;
@@ -345,6 +394,12 @@ impl PySplineConfig {
     }
 
     /// Return a copy of the start boundary derivative matrix, if present.
+    ///
+    /// The shape is ``(dim, (order - 1) // 2)``. Column ``r - 1`` stores the
+    /// ``r``-th derivative with respect to ``s`` at ``s_min``, multiplied by
+    /// ``h^r / r!``, where ``h = (s_max - s_min) / (n_points - 1)`` is the
+    /// parameter step between adjacent waypoints. For ``order=5`` the columns
+    /// are ``h * dq/ds`` and ``h^2 / 2 * d2q/ds2``.
     #[getter]
     fn start_state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         optional_boundary_matrix_to_pyarray2(py, self.start_state.as_ref())
@@ -358,6 +413,9 @@ impl PySplineConfig {
     }
 
     /// Return a copy of the end boundary derivative matrix, if present.
+    ///
+    /// It holds the derivatives at ``s_max``, with the same shape and scaling
+    /// as ``start_state``.
     #[getter]
     fn end_state<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         optional_boundary_matrix_to_pyarray2(py, self.end_state.as_ref())
@@ -373,14 +431,18 @@ impl PySplineConfig {
     /// Return a compact representation for interactive Python sessions.
     fn __repr__(&self) -> String {
         format!(
-            "SplineConfig(order={}, s_min={}, s_max={}, out_of_range={:?}, parametrization={:?})",
-            self.order, self.s_min, self.s_max, self.out_of_range, self.parametrization
+            "SplineConfig(order={}, s_min={}, s_max={}, out_of_range={}, parametrization={})",
+            self.order,
+            self.s_min,
+            self.s_max,
+            self.out_of_range.repr_name(),
+            self.parametrization.repr_name()
         )
     }
 }
 
 impl PySplineConfig {
-    /// Convert the owned Python configuration into [`RustSplineConfig`].
+    /// Convert the owned Python configuration into the core spline config.
     fn to_rust(&self) -> RustSplineConfig {
         RustSplineConfig {
             order: self.order,
@@ -410,7 +472,42 @@ impl FromPyObject<'_, '_> for SmoothingToleranceArg {
     }
 }
 
-/// Python-owned tolerance-bounded fitting configuration backed by [`RustSmoothingConfig`].
+/// Tolerance-bounded waypoint fitting configuration for ``Path.from_waypoints_fitting``.
+///
+/// This API is unstable: names, signatures, and configuration types may
+/// change as more waypoint algorithms are added.
+///
+/// Parameters
+/// ----------
+/// tolerance : float | ArrayLike, default=0.001
+///     Maximum absolute deviation of each selected axis from the
+///     piecewise-linear reference polyline through the waypoints, in that
+///     axis's input units. A scalar applies to every selected axis. A
+///     one-dimensional array gives one finite, positive value per selected
+///     axis and follows the order of ``axes`` (natural dimension order
+///     when ``axes`` is ``None``).
+/// axes : list[int] | None, default=None
+///     Distinct 0-based path dimensions allowed to deviate from the
+///     waypoints. ``None`` selects every dimension. The other dimensions
+///     pass through every waypoint.
+/// parameters : ArrayLike | None, default=None
+///     Finite, strictly increasing path parameter for each waypoint. The
+///     first and last values become the path range. ``None`` assigns
+///     waypoints uniformly on ``[0, 1]``.
+/// max_refinements : int, default=20
+///     Maximum number of adaptive knot-refinement passes.
+/// max_segments : int, default=20000
+///     Maximum number of polynomial spans used by the selected axes.
+/// out_of_range : OutOfRangeMode | str, default=OutOfRangeMode.ERROR
+///     Behavior when evaluating outside the path range. Strings
+///     ``"error"`` and ``"clamp"`` are accepted for convenience.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If an option or an array format is invalid. Checks such as positive
+///     tolerances or distinct in-range axes run when the path is built and
+///     raise ``PathError``.
 #[pyclass(name = "SmoothingConfig", module = "copp_py._native")]
 pub(crate) struct PySmoothingConfig {
     /// Absolute deviation limits for the selected axes.
@@ -429,36 +526,9 @@ pub(crate) struct PySmoothingConfig {
 
 #[pymethods]
 impl PySmoothingConfig {
-    /// Configuration for tolerance-bounded waypoint fitting.
-    ///
-    /// Used by ``Path.from_waypoints_fitting``. This API is unstable: names,
-    /// signatures, and configuration types may change as more waypoint
-    /// algorithms are added.
-    ///
-    /// Parameters
-    /// ----------
-    /// tolerance : float | ArrayLike, default=0.001
-    ///     Maximum absolute deviation of each selected axis from the
-    ///     piecewise-linear reference polyline through the waypoints, in that
-    ///     axis's input units. A scalar applies to every selected axis. A
-    ///     one-dimensional array gives one finite, positive value per selected
-    ///     axis and follows the order of ``axes`` (natural dimension order
-    ///     when ``axes`` is ``None``).
-    /// axes : list[int] | None, default=None
-    ///     Distinct 0-based path dimensions allowed to deviate from the
-    ///     waypoints. ``None`` selects every dimension. Unselected dimensions
-    ///     keep quintic C4 interpolation through every waypoint.
-    /// parameters : ArrayLike | None, default=None
-    ///     Finite, strictly increasing path parameter for each waypoint. The
-    ///     first and last values become the path range. ``None`` assigns
-    ///     waypoints uniformly on ``[0, 1]``.
-    /// max_refinements : int, default=20
-    ///     Maximum number of adaptive knot-refinement passes.
-    /// max_segments : int, default=20000
-    ///     Maximum number of polynomial spans used by the selected axes.
-    /// out_of_range : OutOfRangeMode | str, default=OutOfRangeMode.ERROR
-    ///     Behavior when evaluating outside the path range. Strings
-    ///     ``"error"`` and ``"clamp"`` are accepted for convenience.
+    /// Create the configuration from keyword arguments.
+    // The arguments are documented on the class, because Python does not show
+    // the text written on a constructor.
     #[new]
     #[pyo3(
         signature = (*, tolerance = SmoothingToleranceArg(RustSmoothingTolerance::Uniform(0.001)), axes = None, parameters = None, max_refinements = 20, max_segments = 20000, out_of_range = OutOfRangeArg(PyOutOfRangeMode::Error)),
@@ -580,14 +650,19 @@ impl PySmoothingConfig {
             None => "None".to_owned(),
         };
         format!(
-            "SmoothingConfig(tolerance={}, axes={}, parameters={}, max_refinements={}, max_segments={}, out_of_range={:?})",
-            tolerance, axes, parameters, self.max_refinements, self.max_segments, self.out_of_range
+            "SmoothingConfig(tolerance={}, axes={}, parameters={}, max_refinements={}, max_segments={}, out_of_range={})",
+            tolerance,
+            axes,
+            parameters,
+            self.max_refinements,
+            self.max_segments,
+            self.out_of_range.repr_name()
         )
     }
 }
 
 impl PySmoothingConfig {
-    /// Convert the owned Python configuration into [`RustSmoothingConfig`].
+    /// Convert the owned Python configuration into the core smoothing config.
     fn to_rust(&self) -> RustSmoothingConfig {
         RustSmoothingConfig {
             tolerance: self.tolerance.clone(),
@@ -600,7 +675,13 @@ impl PySmoothingConfig {
     }
 }
 
-/// Python-visible construction diagnostics of a tolerance-fitted waypoint path.
+/// Construction diagnostics of a tolerance-fitted waypoint path.
+///
+/// ``Path.smoothing_report`` returns it. ``axes``, ``segments``, and
+/// ``interpolated_segments`` describe the final representation;
+/// ``refinements``, ``fitting_rows``, and ``checked_intervals`` are
+/// cumulative work counters. None of these values is an optimality or
+/// run-time guarantee. This API is unstable.
 #[pyclass(name = "SmoothingReport", module = "copp_py._native")]
 pub(crate) struct PySmoothingReport {
     /// Rust core report copied from the fitted path.
@@ -668,19 +749,25 @@ impl PySmoothingReport {
     }
 }
 
-/// Python-visible path evaluation result container.
+/// Batch path-evaluation result.
+///
+/// Fields that the evaluation method did not compute are ``None``. The array
+/// shape follows the ``layout`` of the path:
+///
+/// - ``MatrixLayout.SAMPLE_MAJOR``: ``(n_samples, dim)``;
+/// - ``MatrixLayout.DIM_MAJOR``: ``(dim, n_samples)``.
 #[pyclass(name = "PathDerivatives", module = "copp_py._native")]
 pub(crate) struct PyPathDerivatives {
-    /// Position samples as a [`PyArray2`] in the path's selected output layout.
+    /// Position samples as a 2D NumPy ``float64`` array in the selected layout.
     #[pyo3(get)]
     q: Py<PyArray2<f64>>,
-    /// First derivative samples, or `None` when not requested.
+    /// First derivative samples, or ``None`` when not requested.
     #[pyo3(get)]
     dq: Option<Py<PyArray2<f64>>>,
-    /// Second derivative samples, or `None` when not requested.
+    /// Second derivative samples, or ``None`` when not requested.
     #[pyo3(get)]
     ddq: Option<Py<PyArray2<f64>>>,
-    /// Third derivative samples, or `None` when not requested.
+    /// Third derivative samples, or ``None`` when not requested.
     #[pyo3(get)]
     dddq: Option<Py<PyArray2<f64>>>,
 }
@@ -693,11 +780,12 @@ impl PyPathDerivatives {
     }
 }
 
-/// Python-owned wrapper around the Rust [`RustPath`] object.
+/// Geometric path supporting waypoint splines, tolerance-bounded fitting, and custom evaluators.
 #[pyclass(name = "Path", module = "copp_py._native")]
 pub(crate) struct PyPath {
-    /// The core [`RustPath`] object that owns spline/evaluator data.
-    inner: RustPath,
+    /// Core path object owning geometry state, shared with the path instances
+    /// that track it.
+    inner: Arc<RustPath>,
     /// Preferred Python matrix layout for inputs and derivative outputs.
     layout: PyMatrixLayout,
     /// Shared Python callback state for evaluator-backed paths.
@@ -720,7 +808,8 @@ impl PyPath {
     ///     Waypoint matrix convertible to float64. With the default
     ///     ``MatrixLayout.SAMPLE_MAJOR``, shape is ``(n_points, dim)`` and
     ///     each row is one waypoint. With ``MatrixLayout.DIM_MAJOR``, shape is
-    ///     ``(dim, n_points)`` and each column is one waypoint.
+    ///     ``(dim, n_points)`` and each column is one waypoint. Consecutive
+    ///     waypoints must differ.
     /// config : SplineConfig | None, default=None
     ///     Spline construction options. When omitted, keyword arguments build
     ///     an equivalent temporary ``SplineConfig``.
@@ -733,7 +822,8 @@ impl PyPath {
     /// parametrization : Parametrization | str, default=Parametrization.UNIFORM
     ///     Waypoint parameter assignment used only when ``config`` is omitted.
     /// start_state, end_state : ArrayLike | None
-    ///     Boundary derivative matrices used only when ``config`` is omitted.
+    ///     Boundary derivative matrices, scaled as described in
+    ///     ``SplineConfig.start_state``. Used only when ``config`` is omitted.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout for both input waypoints and returned derivative
     ///     arrays. Strings ``"sample_major"`` and ``"dim_major"`` are
@@ -742,7 +832,7 @@ impl PyPath {
     /// Returns
     /// -------
     /// Path
-    ///     A Python-owned wrapper around the Rust path object.
+    ///     The new path.
     ///
     /// Raises
     /// ------
@@ -750,7 +840,7 @@ impl PyPath {
     ///     If array layout, dtype, wrapper-level options, or mixed
     ///     ``config``/keyword options are invalid.
     /// CoppError
-    ///     If the Rust COPP core rejects the path data or spline options.
+    ///     If the COPP core rejects the path data or spline options.
     #[staticmethod]
     #[pyo3(
         signature = (waypoints, config = None, *, order = 5, s_min = 0.0, s_max = 1.0, out_of_range = OutOfRangeArg(PyOutOfRangeMode::Error), parametrization = ParametrizationArg(PyParametrization::Uniform), start_state = None, end_state = None, layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
@@ -758,6 +848,7 @@ impl PyPath {
     )]
     #[allow(clippy::too_many_arguments)]
     fn from_waypoints_interpolating<'py>(
+        py: Python<'py>,
         waypoints: &Bound<'py, PyAny>,
         config: Option<PyRef<'py, PySplineConfig>>,
         order: usize,
@@ -770,6 +861,7 @@ impl PyPath {
         layout: MatrixLayoutArg,
     ) -> PyResult<Self> {
         Self::from_waypoints(
+            py,
             waypoints,
             config,
             order,
@@ -794,7 +886,8 @@ impl PyPath {
     ///     Waypoint matrix convertible to float64. With the default
     ///     ``MatrixLayout.SAMPLE_MAJOR``, shape is ``(n_points, dim)`` and
     ///     each row is one waypoint. With ``MatrixLayout.DIM_MAJOR``, shape is
-    ///     ``(dim, n_points)`` and each column is one waypoint.
+    ///     ``(dim, n_points)`` and each column is one waypoint. Consecutive
+    ///     waypoints must differ.
     /// config : SplineConfig | None, default=None
     ///     Spline construction options. When omitted, keyword arguments build
     ///     an equivalent temporary ``SplineConfig``.
@@ -807,7 +900,8 @@ impl PyPath {
     /// parametrization : Parametrization | str, default=Parametrization.UNIFORM
     ///     Waypoint parameter assignment used only when ``config`` is omitted.
     /// start_state, end_state : ArrayLike | None
-    ///     Boundary derivative matrices used only when ``config`` is omitted.
+    ///     Boundary derivative matrices, scaled as described in
+    ///     ``SplineConfig.start_state``. Used only when ``config`` is omitted.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout for both input waypoints and returned derivative
     ///     arrays. Strings ``"sample_major"`` and ``"dim_major"`` are
@@ -816,7 +910,7 @@ impl PyPath {
     /// Returns
     /// -------
     /// Path
-    ///     A Python-owned wrapper around the Rust path object.
+    ///     The new path.
     ///
     /// Raises
     /// ------
@@ -824,7 +918,7 @@ impl PyPath {
     ///     If array layout, dtype, wrapper-level options, or mixed
     ///     ``config``/keyword options are invalid.
     /// CoppError
-    ///     If the Rust COPP core rejects the path data or spline options.
+    ///     If the COPP core rejects the path data or spline options.
     #[staticmethod]
     #[pyo3(
         signature = (waypoints, config = None, *, order = 5, s_min = 0.0, s_max = 1.0, out_of_range = OutOfRangeArg(PyOutOfRangeMode::Error), parametrization = ParametrizationArg(PyParametrization::Uniform), start_state = None, end_state = None, layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
@@ -832,6 +926,7 @@ impl PyPath {
     )]
     #[allow(clippy::too_many_arguments)]
     fn from_waypoints<'py>(
+        py: Python<'py>,
         waypoints: &Bound<'py, PyAny>,
         config: Option<PyRef<'py, PySplineConfig>>,
         order: usize,
@@ -857,33 +952,26 @@ impl PyPath {
         let config = match config {
             Some(config) => {
                 ensure_default_direct_config(&direct_config)?;
-                config.to_rust()
+                let rust_config = config.to_rust();
+                drop(config);
+                rust_config
             }
             None => direct_config.to_rust(),
         };
-        let inner = RustPath::from_waypoints_interpolating(&waypoints, config)
+        let inner = py
+            .detach(move || RustPath::from_waypoints_interpolating(&waypoints, config))
             .map_err(|error| to_py_err(error.into()))?;
-        Ok(Self {
-            inner,
-            layout,
-            callback_state: None,
-        })
+        Ok(Self::wrap(inner, layout, None))
     }
 
     /// Build a tolerance-bounded fitted waypoint path.
     ///
-    /// The path is an adaptive nonuniform quintic B-spline with C4
-    /// continuity. Unlike ``Path.from_waypoints_interpolating``, it does not
-    /// pass through interior waypoints: each selected axis may deviate from
-    /// the piecewise-linear reference polyline through the waypoints by at
-    /// most its tolerance. The absolute error is audited at the same path
-    /// parameter over every complete reference interval, not only at the
-    /// waypoints. Endpoints are retained. Unselected axes keep quintic C4
-    /// interpolation through every waypoint. Construction diagnostics are
-    /// available from ``Path.smoothing_report``.
-    ///
-    /// This constructor family is unstable: names, signatures, and
-    /// configuration types may change as more waypoint algorithms are added.
+    /// Unlike ``Path.from_waypoints_interpolating``, the path does not pass
+    /// through the interior waypoints: each selected axis stays within its
+    /// tolerance of the polyline through the waypoints, over the whole path
+    /// and not only at the waypoints. The endpoints are kept, and the axes
+    /// that are not selected pass through every waypoint. Construction
+    /// diagnostics are available from ``Path.smoothing_report``.
     ///
     /// Parameters
     /// ----------
@@ -891,41 +979,56 @@ impl PyPath {
     ///     Waypoint matrix convertible to float64. With the default
     ///     ``MatrixLayout.SAMPLE_MAJOR``, shape is ``(n_points, dim)`` and
     ///     each row is one waypoint. With ``MatrixLayout.DIM_MAJOR``, shape is
-    ///     ``(dim, n_points)`` and each column is one waypoint.
+    ///     ``(dim, n_points)`` and each column is one waypoint. Consecutive
+    ///     waypoints must differ.
     /// config : SmoothingConfig | None, default=None
-    ///     Fitting options. When omitted, keyword arguments build an
-    ///     equivalent temporary ``SmoothingConfig``.
+    ///     Fitting options. When omitted, the keyword arguments below build
+    ///     them. Pass either ``config`` or those keyword arguments, not both.
     /// tolerance : float | ArrayLike, default=0.001
-    ///     Absolute per-axis tolerance used only when ``config`` is omitted.
+    ///     Absolute per-axis tolerance, used only when ``config`` is omitted.
     /// axes : list[int] | None, default=None
-    ///     Selected 0-based path dimensions used only when ``config`` is
+    ///     Selected 0-based path dimensions, used only when ``config`` is
     ///     omitted.
     /// parameters : ArrayLike | None, default=None
-    ///     Waypoint parameters used only when ``config`` is omitted.
+    ///     Waypoint parameters, used only when ``config`` is omitted.
     /// max_refinements : int, default=20
-    ///     Refinement-pass budget used only when ``config`` is omitted.
+    ///     Maximum number of adaptive knot-refinement passes, used only when
+    ///     ``config`` is omitted.
     /// max_segments : int, default=20000
-    ///     Selected-axis span budget used only when ``config`` is omitted.
+    ///     Maximum number of polynomial spans used by the selected axes, used
+    ///     only when ``config`` is omitted.
     /// out_of_range : OutOfRangeMode | str, default=OutOfRangeMode.ERROR
-    ///     Out-of-range policy used only when ``config`` is omitted.
+    ///     Out-of-range policy, used only when ``config`` is omitted.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
-    ///     Matrix layout for both input waypoints and returned derivative
-    ///     arrays. Strings ``"sample_major"`` and ``"dim_major"`` are
-    ///     accepted for convenience.
+    ///     Matrix layout for both the input waypoints and the returned
+    ///     derivative arrays. Strings ``"sample_major"`` and ``"dim_major"``
+    ///     are accepted for convenience.
     ///
     /// Returns
     /// -------
     /// Path
-    ///     A Python-owned wrapper around the Rust path object.
+    ///     The new path.
     ///
     /// Raises
     /// ------
     /// ValueError
-    ///     If array layout, dtype, wrapper-level options, or mixed
-    ///     ``config``/keyword options are invalid.
+    ///     If array layout, dtype, or options are invalid, or if ``config`` is
+    ///     passed together with a keyword argument other than its default.
     /// PathError
-    ///     If the Rust COPP core rejects the waypoints or options, or cannot
-    ///     satisfy the tolerance within the configured budgets.
+    ///     If path data cannot satisfy the requested options.
+    ///
+    /// Examples
+    /// --------
+    /// Fit dimensions 0 and 3 to different tolerances; the tolerances follow
+    /// the order of ``axes``::
+    ///
+    ///     path = copp.Path.from_waypoints_fitting(
+    ///         waypoints,
+    ///         tolerance=[1e-3, 1e-2],
+    ///         axes=[0, 3],
+    ///     )
+    ///     report = path.smoothing_report
+    ///     assert (report.max_errors <= [1e-3, 1e-2]).all()
     #[staticmethod]
     #[pyo3(
         signature = (waypoints, config = None, *, tolerance = SmoothingToleranceArg(RustSmoothingTolerance::Uniform(0.001)), axes = None, parameters = None, max_refinements = 20, max_segments = 20000, out_of_range = OutOfRangeArg(PyOutOfRangeMode::Error), layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
@@ -933,6 +1036,7 @@ impl PyPath {
     )]
     #[allow(clippy::too_many_arguments)]
     fn from_waypoints_fitting<'py>(
+        py: Python<'py>,
         waypoints: &Bound<'py, PyAny>,
         config: Option<PyRef<'py, PySmoothingConfig>>,
         tolerance: SmoothingToleranceArg,
@@ -956,20 +1060,138 @@ impl PyPath {
         let config = match config {
             Some(config) => {
                 ensure_default_direct_smoothing_config(&direct_config)?;
-                config.to_rust()
+                let rust_config = config.to_rust();
+                drop(config);
+                rust_config
             }
             None => direct_config.to_rust(),
         };
-        let inner = RustPath::from_waypoints_fitting(&waypoints, config)
+        let inner = py
+            .detach(move || RustPath::from_waypoints_fitting(&waypoints, config))
             .map_err(|error| to_py_err(error.into()))?;
-        Ok(Self {
-            inner,
-            layout,
-            callback_state: None,
-        })
+        Ok(Self::wrap(inner, layout, None))
     }
 
+    /// Build an exact straight-line path between two points.
+    ///
+    /// On ``[s_min, s_max]`` the position goes linearly from ``start`` to
+    /// ``end``: the first derivative is the constant
+    /// ``(end - start) / (s_max - s_min)``, and the second and third
+    /// derivatives are zero. Use it, or ``Path.from_polyline_legs``, for the
+    /// legs of a polyline when the motion stops at every corner. Each leg is
+    /// then planned as its own path, and corners and reversals stay exact.
+    ///
+    /// Parameters
+    /// ----------
+    /// start, end : ArrayLike
+    ///     The two end points, each with ``dim`` finite values. They must
+    ///     differ.
+    /// s_min, s_max : float, default=0.0, 1.0
+    ///     Path-parameter range, with ``s_min < s_max``.
+    /// out_of_range : OutOfRangeMode | str, default=OutOfRangeMode.ERROR
+    ///     Policy for parameters outside ``[s_min, s_max]``.
+    /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
+    ///     Matrix layout of the derivative arrays that the path returns.
+    ///     Strings ``"sample_major"`` and ``"dim_major"`` are accepted for
+    ///     convenience.
+    ///
+    /// Returns
+    /// -------
+    /// Path
+    ///     The straight-line path, with third derivatives.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``start`` or ``end`` does not convert to a one-dimensional
+    ///     float64 array, or an option is invalid.
+    /// PathError
+    ///     If ``start`` is empty, the two points differ in length or are
+    ///     equal, a value is not finite, or the range is invalid.
+    #[staticmethod]
+    #[pyo3(
+        signature = (start, end, *, s_min = 0.0, s_max = 1.0, out_of_range = OutOfRangeArg(PyOutOfRangeMode::Error), layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
+        text_signature = "(start, end, *, s_min=0.0, s_max=1.0, out_of_range='error', layout='sample_major')"
+    )]
+    fn from_line_segment(
+        start: &Bound<'_, PyAny>,
+        end: &Bound<'_, PyAny>,
+        s_min: f64,
+        s_max: f64,
+        out_of_range: OutOfRangeArg,
+        layout: MatrixLayoutArg,
+    ) -> PyResult<Self> {
+        let start = array_like_to_vec_f64("start", start)?;
+        let end = array_like_to_vec_f64("end", end)?;
+        let inner =
+            RustPath::from_line_segment(&start, &end, s_min, s_max, out_of_range.0.to_rust())
+                .map_err(|error| to_py_err(error.into()))?;
+        Ok(Self::wrap(inner, layout.0, None))
+    }
+
+    /// Split a polyline into exact straight-line paths, one per leg.
+    ///
+    /// Each pair of consecutive waypoints ``(p_k, p_{k+1})`` becomes one
+    /// ``Path`` on the arc-length interval ``[s_k, s_{k+1}]``, with
+    /// ``s_0 = 0`` and ``s_{k+1} = s_k + ||p_{k+1} - p_k||``. On every leg the
+    /// first derivative has unit norm, and the second and third derivatives
+    /// are zero. Plan each leg as its own path, from rest to rest: corners
+    /// and reversals of the polyline then stay exact.
+    ///
+    /// Parameters
+    /// ----------
+    /// waypoints : ArrayLike
+    ///     Waypoint matrix convertible to float64. With the default
+    ///     ``MatrixLayout.SAMPLE_MAJOR``, shape is ``(n_points, dim)`` and
+    ///     each row is one waypoint. With ``MatrixLayout.DIM_MAJOR``, shape is
+    ///     ``(dim, n_points)`` and each column is one waypoint.
+    /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
+    ///     Matrix layout for both input waypoints and the derivative arrays
+    ///     that the paths return. Strings ``"sample_major"`` and
+    ///     ``"dim_major"`` are accepted for convenience.
+    ///
+    /// Returns
+    /// -------
+    /// list[Path]
+    ///     One path per leg, in the order of the waypoints:
+    ///     ``n_points - 1`` paths.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``waypoints`` is not a two-dimensional float64 array, a value
+    ///     is not finite, or ``layout`` is invalid.
+    /// PathError
+    ///     If the matrix has no coordinates or fewer than two waypoints, or
+    ///     two consecutive waypoints are equal.
+    #[staticmethod]
+    #[pyo3(
+        signature = (waypoints, *, layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
+        text_signature = "(waypoints, *, layout='sample_major')"
+    )]
+    fn from_polyline_legs(
+        waypoints: &Bound<'_, PyAny>,
+        layout: MatrixLayoutArg,
+    ) -> PyResult<Vec<Self>> {
+        let layout = layout.0;
+        let waypoints = waypoints_to_dmatrix("waypoints", waypoints, layout)?;
+        let legs = RustPath::from_polyline_legs(&waypoints)
+            .map_err(|error| to_py_err(error.into()))?;
+        Ok(legs
+            .into_iter()
+            .map(|inner| Self::wrap(inner, layout, None))
+            .collect())
+    }
+
+
     /// Build a path from a Python evaluator object with derivatives up to second order.
+    ///
+    /// The evaluator receives ``s`` as a one-dimensional contiguous float64
+    /// array. Its return values may be any ArrayLike convertible to
+    /// two-dimensional float64 arrays, with the shape that ``layout`` gives:
+    ///
+    /// - ``MatrixLayout.SAMPLE_MAJOR``: ``(n_samples, dim)``;
+    /// - ``MatrixLayout.DIM_MAJOR``: ``(dim, n_samples)``.
     ///
     /// Parameters
     /// ----------
@@ -979,18 +1201,22 @@ impl PyPath {
     ///     ``evaluate_up_to_2nd(s) -> (q, dq, ddq)``. ``evaluate_q(s) -> q``
     ///     is optional and is used when available.
     /// s_min, s_max : float
-    ///     Valid path-parameter range. Evaluator-backed paths currently match
-    ///     the Rust API and reject out-of-range queries.
+    ///     Valid path-parameter range. Queries outside it raise an error.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout expected from callback return arrays and used for
     ///     returned derivative arrays.
+    ///
+    /// Returns
+    /// -------
+    /// Path
+    ///     The new path.
     ///
     /// Raises
     /// ------
     /// ValueError
     ///     If the evaluator protocol or callback return arrays are invalid.
     /// CoppError
-    ///     If the Rust COPP core rejects the path range or evaluator dimension.
+    ///     If the COPP core rejects the path range or the evaluator dimension.
     /// Exception
     ///     Any exception raised by the Python evaluator callback is propagated
     ///     unchanged.
@@ -1031,11 +1257,7 @@ impl PyPath {
         )
         .map_err(|error| to_py_err(error.into()))?;
 
-        Ok(Self {
-            inner,
-            layout: layout.0,
-            callback_state: Some(state),
-        })
+        Ok(Self::wrap(inner, layout.0, Some(state)))
     }
 
     /// Build a path from a Python evaluator object with derivatives up to third order.
@@ -1049,20 +1271,25 @@ impl PyPath {
     ///     ``evaluate_up_to_2nd`` are optional. If ``evaluate_up_to_2nd`` is
     ///     omitted, second-order evaluation calls ``evaluate_up_to_3rd`` and
     ///     discards ``dddq``; this is supported for convenience but not
-    ///     recommended for performance-sensitive code.
+    ///     recommended for performance-sensitive code. The arrays follow the
+    ///     rules of ``Path.from_evaluator_2nd``.
     /// s_min, s_max : float
-    ///     Valid path-parameter range. Evaluator-backed paths currently match
-    ///     the Rust API and reject out-of-range queries.
+    ///     Valid path-parameter range. Queries outside it raise an error.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout expected from callback return arrays and used for
     ///     returned derivative arrays.
+    ///
+    /// Returns
+    /// -------
+    /// Path
+    ///     The new path.
     ///
     /// Raises
     /// ------
     /// ValueError
     ///     If the evaluator protocol or callback return arrays are invalid.
     /// CoppError
-    ///     If the Rust COPP core rejects the path range or evaluator dimension.
+    ///     If the COPP core rejects the path range or evaluator dimension.
     /// Exception
     ///     Any exception raised by the Python evaluator callback is propagated
     ///     unchanged.
@@ -1104,11 +1331,7 @@ impl PyPath {
         )
         .map_err(|error| to_py_err(error.into()))?;
 
-        Ok(Self {
-            inner,
-            layout: layout.0,
-            callback_state: Some(state),
-        })
+        Ok(Self::wrap(inner, layout.0, Some(state)))
     }
 
     /// Compatibility alias for ``Path.from_evaluator_3rd``.
@@ -1132,20 +1355,16 @@ impl PyPath {
 
     /// Build a path from a scalar-parametric Python callable using JAX.
     ///
-    /// This convenience constructor lives in the Python facade layer. It lazily
-    /// imports `copp_py._parametric`, builds a JAX-backed Python evaluator
-    /// object, and delegates to [`Self::from_evaluator_3rd`]. The Rust core
-    /// still receives the same [`PathEvaluator3rd`] protocol as explicit
-    /// evaluator-backed paths.
+    /// JAX differentiates ``q_fn(s)`` up to the third order. The derivatives are
+    /// wrapped as a Python evaluator and passed to ``Path.from_evaluator_3rd``.
     ///
     /// Parameters
     /// ----------
     /// q_fn : callable
-    ///     Scalar-parametric function `q_fn(s)` returning one path vector.
-    ///     The function should use `jax.numpy` operations so JAX can trace it.
+    ///     Scalar-parametric function ``q_fn(s)`` returning one path vector.
+    ///     The function should use ``jax.numpy`` operations so JAX can trace it.
     /// s_min, s_max : float
-    ///     Valid path-parameter range. Parametric paths currently match the
-    ///     Rust evaluator API and reject out-of-range queries.
+    ///     Valid path-parameter range. Queries outside it raise an error.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout used for returned derivative arrays.
     /// jit : bool, default=True
@@ -1153,12 +1372,38 @@ impl PyPath {
     /// require_x64 : bool, default=True
     ///     Require JAX 64-bit mode before constructing the path.
     ///
+    /// Returns
+    /// -------
+    /// Path
+    ///     The new path.
+    ///
     /// Raises
     /// ------
     /// ImportError
-    ///     If the selected optional dependency is not installed.
+    ///     If JAX is not installed. Install it with
+    ///     ``pip install "copp-py[jax]"``.
     /// ValueError
-    ///     If the callback output or JAX configuration is invalid.
+    ///     If the callback output or the JAX configuration is invalid.
+    /// CoppError
+    ///     If the COPP core rejects the path range or the dimension.
+    ///
+    /// Examples
+    /// --------
+    /// Enable 64-bit mode before constructing the path when using the default
+    /// ``require_x64=True``::
+    ///
+    ///     import numpy as np
+    ///     import jax
+    ///     import jax.numpy as jnp
+    ///     import copp_py as copp
+    ///
+    ///     jax.config.update("jax_enable_x64", True)
+    ///
+    ///     def q_fn(s):
+    ///         return jnp.array([jnp.sin(s), jnp.cos(s), s + 0.1 * s**2])
+    ///
+    ///     path = copp.Path.from_jax(q_fn, 0.0, 1.0)
+    ///     out = path.evaluate_up_to_3rd(np.array([0.0, 0.5, 1.0]))
     #[staticmethod]
     #[pyo3(
         signature = (q_fn, s_min, s_max, *, layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor), jit = true, require_x64 = true),
@@ -1181,28 +1426,50 @@ impl PyPath {
 
     /// Build a path from a scalar-parametric Python callable using Autograd.
     ///
-    /// This is the lightweight Python AD alternative to [`Self::from_jax`].
-    /// The Autograd dependency is imported lazily only when this constructor is
-    /// called.
+    /// This is the lightweight alternative to ``Path.from_jax``: Autograd
+    /// differentiates ``q_fn(s)`` up to the third order, and the derivatives are
+    /// passed to ``Path.from_evaluator_3rd``.
     ///
     /// Parameters
     /// ----------
     /// q_fn : callable
-    ///     Scalar-parametric function `q_fn(s)` returning one path vector.
-    ///     The function should use `autograd.numpy` operations so Autograd can
+    ///     Scalar-parametric function ``q_fn(s)`` returning one path vector.
+    ///     The function should use ``autograd.numpy`` operations so Autograd can
     ///     trace it.
     /// s_min, s_max : float
-    ///     Valid path-parameter range. Autograd-backed paths currently match
-    ///     the Rust evaluator API and reject out-of-range queries.
+    ///     Valid path-parameter range. Queries outside it raise an error.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout used for returned derivative arrays.
+    ///
+    /// Returns
+    /// -------
+    /// Path
+    ///     The new path.
     ///
     /// Raises
     /// ------
     /// ImportError
-    ///     If Autograd is not installed.
+    ///     If Autograd is not installed. Install it with
+    ///     ``pip install "copp-py[autograd]"``.
     /// ValueError
     ///     If the callback output is invalid.
+    /// CoppError
+    ///     If the COPP core rejects the path range or the dimension.
+    ///
+    /// Examples
+    /// --------
+    /// Use ``autograd.numpy`` rather than ordinary ``numpy`` so Autograd can
+    /// trace the function::
+    ///
+    ///     import numpy as np
+    ///     import autograd.numpy as anp
+    ///     import copp_py as copp
+    ///
+    ///     def q_fn(s):
+    ///         return anp.array([anp.sin(s), anp.cos(s), s + 0.1 * s**2])
+    ///
+    ///     path = copp.Path.from_autograd(q_fn, 0.0, 1.0)
+    ///     out = path.evaluate_up_to_3rd(np.array([0.0, 0.5, 1.0]))
     #[staticmethod]
     #[pyo3(
         signature = (q_fn, s_min, s_max, *, layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
@@ -1215,7 +1482,9 @@ impl PyPath {
         s_max: f64,
         layout: MatrixLayoutArg,
     ) -> PyResult<Py<PyAny>> {
-        let helper = py.import("copp_py._parametric")?.getattr("_from_autograd")?;
+        let helper = py
+            .import("copp_py._parametric")?
+            .getattr("_from_autograd")?;
         Ok(helper
             .call1((q_fn, s_min, s_max, layout_token(layout.0)))?
             .unbind())
@@ -1223,20 +1492,47 @@ impl PyPath {
 
     /// Build a path from a scalar-parameter CasADi expression.
     ///
-    /// The expression is converted to a Python evaluator by
-    /// `copp_py._parametric` and then delegated to [`Self::from_evaluator_3rd`].
-    /// This keeps CasADi optional and outside the Rust dependency graph.
+    /// CasADi differentiates the expression up to the third order, and the
+    /// derivatives are passed to ``Path.from_evaluator_3rd``.
     ///
     /// Parameters
     /// ----------
     /// q_expr : casadi.SX | casadi.MX | sequence
-    ///     Vector expression for the path position.
+    ///     Vector expression, or sequence of expressions, for ``q(s)``.
     /// symbol : casadi.SX | casadi.MX
-    ///     Scalar path parameter used to differentiate `q_expr`.
+    ///     Scalar path parameter used to differentiate ``q_expr``.
     /// s_min, s_max : float, default=0.0, 1.0
     ///     Valid path-parameter range.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout used for returned derivative arrays.
+    ///
+    /// Returns
+    /// -------
+    /// Path
+    ///     The new path.
+    ///
+    /// Raises
+    /// ------
+    /// ImportError
+    ///     If CasADi is not installed. Install it with
+    ///     ``pip install "copp-py[casadi]"``.
+    /// ValueError
+    ///     If ``symbol`` is not scalar or ``q_expr`` is empty.
+    /// CoppError
+    ///     If the COPP core rejects the path range or the dimension.
+    ///
+    /// Examples
+    /// --------
+    /// Use a scalar ``SX`` or ``MX`` symbol as the path parameter::
+    ///
+    ///     import numpy as np
+    ///     import casadi as ca
+    ///     import copp_py as copp
+    ///
+    ///     s = ca.SX.sym("s")
+    ///     q_expr = ca.vertcat(ca.sin(s), ca.cos(s), s + 0.1 * s**2)
+    ///     path = copp.Path.from_casadi(q_expr, symbol=s, s_min=0.0, s_max=1.0)
+    ///     out = path.evaluate_up_to_3rd(np.array([0.0, 0.5, 1.0]))
     #[staticmethod]
     #[pyo3(
         signature = (q_expr, *, symbol, s_min = 0.0, s_max = 1.0, layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
@@ -1258,19 +1554,47 @@ impl PyPath {
 
     /// Build a path from scalar-parameter SymPy expressions.
     ///
-    /// The SymPy expressions are differentiated in Python and wrapped as a
-    /// [`PathEvaluator3rd`] object before entering the Rust core.
+    /// SymPy differentiates the expressions symbolically, NumPy evaluates them,
+    /// and the derivatives are passed to ``Path.from_evaluator_3rd``.
     ///
     /// Parameters
     /// ----------
     /// q_exprs : sympy.Expr | sequence | sympy.Matrix
-    ///     Position expression or vector of position expressions.
+    ///     Position expression or vector of position expressions for ``q(s)``.
     /// symbol : sympy.Symbol
-    ///     Scalar path parameter used to differentiate `q_exprs`.
+    ///     Scalar path parameter used to differentiate ``q_exprs``.
     /// s_min, s_max : float, default=0.0, 1.0
     ///     Valid path-parameter range.
     /// layout : MatrixLayout | str, default=MatrixLayout.SAMPLE_MAJOR
     ///     Matrix layout used for returned derivative arrays.
+    ///
+    /// Returns
+    /// -------
+    /// Path
+    ///     The new path.
+    ///
+    /// Raises
+    /// ------
+    /// ImportError
+    ///     If SymPy is not installed. Install it with
+    ///     ``pip install "copp-py[sympy]"``.
+    /// ValueError
+    ///     If ``q_exprs`` is empty or evaluates to an unexpected shape.
+    /// CoppError
+    ///     If the COPP core rejects the path range or the dimension.
+    ///
+    /// Examples
+    /// --------
+    /// Pass a SymPy symbol and one expression per path dimension::
+    ///
+    ///     import numpy as np
+    ///     import sympy as sp
+    ///     import copp_py as copp
+    ///
+    ///     s = sp.symbols("s")
+    ///     q_exprs = [sp.sin(s), sp.cos(s), s + sp.Rational(1, 10) * s**2]
+    ///     path = copp.Path.from_sympy(q_exprs, symbol=s, s_min=0.0, s_max=1.0)
+    ///     out = path.evaluate_up_to_3rd(np.array([0.0, 0.5, 1.0]))
     #[staticmethod]
     #[pyo3(
         signature = (q_exprs, *, symbol, s_min = 0.0, s_max = 1.0, layout = MatrixLayoutArg(PyMatrixLayout::SampleMajor)),
@@ -1325,8 +1649,8 @@ impl PyPath {
         s: &Bound<'py, PyAny>,
     ) -> PyResult<PyPathDerivatives> {
         let s = array_like_to_vec_f64("s", s)?;
-        self.clear_callback_error();
-        let out = self.map_path_error(self.inner.evaluate_q(&s))?;
+        let (result, failure) = py.detach(|| callback_scope(|| self.inner.evaluate_q(&s)));
+        let out = self.map_path_error(py, result, failure)?;
         path_derivatives_to_python(py, out, self.layout)
     }
 
@@ -1340,8 +1664,8 @@ impl PyPath {
         s: &Bound<'py, PyAny>,
     ) -> PyResult<PyPathDerivatives> {
         let s = array_like_to_vec_f64("s", s)?;
-        self.clear_callback_error();
-        let out = self.map_path_error(self.inner.evaluate_up_to_2nd(&s))?;
+        let (result, failure) = py.detach(|| callback_scope(|| self.inner.evaluate_up_to_2nd(&s)));
+        let out = self.map_path_error(py, result, failure)?;
         path_derivatives_to_python(py, out, self.layout)
     }
 
@@ -1355,52 +1679,61 @@ impl PyPath {
         s: &Bound<'py, PyAny>,
     ) -> PyResult<PyPathDerivatives> {
         let s = array_like_to_vec_f64("s", s)?;
-        self.clear_callback_error();
-        let out = self.map_path_error(self.inner.evaluate_up_to_3rd(&s))?;
+        let (result, failure) = py.detach(|| callback_scope(|| self.inner.evaluate_up_to_3rd(&s)));
+        let out = self.map_path_error(py, result, failure)?;
         path_derivatives_to_python(py, out, self.layout)
+    }
+
+    /// Expose stored evaluator callbacks and pending exceptions to Python GC.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(state) = &self.callback_state {
+            state.try_visit(&visit)?;
+        }
+        Ok(())
+    }
+
+    /// Clear stored evaluator callbacks and pending exceptions during GC teardown.
+    fn __clear__(&mut self) {
+        if let Some(state) = &self.callback_state {
+            state.try_clear();
+        }
     }
 }
 
 impl PyPath {
-    /// Evaluate up to second order for sibling Python FFI modules.
-    ///
-    /// This preserves pending Python callback exceptions from evaluator-backed
-    /// paths while returning the Rust-owned derivative matrices needed by
-    /// robot/constraint wrappers.
-    pub(crate) fn evaluate_up_to_2nd_rust(
-        &self,
-        s: &[f64],
-    ) -> PyResult<crate::path::PathDerivatives> {
-        self.clear_callback_error();
-        self.map_path_error(self.inner.evaluate_up_to_2nd(s))
-    }
-
-    /// Evaluate up to third order for sibling Python FFI modules.
-    ///
-    /// See [`Self::evaluate_up_to_2nd_rust`] for the callback-error handling
-    /// contract.
-    pub(crate) fn evaluate_up_to_3rd_rust(
-        &self,
-        s: &[f64],
-    ) -> PyResult<crate::path::PathDerivatives> {
-        self.clear_callback_error();
-        self.map_path_error(self.inner.evaluate_up_to_3rd(s))
-    }
-
-    /// Clear stale Python callback errors before a new Rust core evaluation.
-    fn clear_callback_error(&self) {
-        if let Some(state) = &self.callback_state {
-            state.clear_pending_error();
+    /// Wrap a core path built by one of the constructors.
+    fn wrap(
+        inner: RustPath,
+        layout: PyMatrixLayout,
+        callback_state: Option<Arc<PyCallbackState>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            layout,
+            callback_state,
         }
     }
 
-    /// Prefer a stored Python callback exception over the sentinel [`PathError`].
-    fn map_path_error<T>(&self, result: Result<T, PathError>) -> PyResult<T> {
+    /// Share the core path with a path instance that tracks it.
+    pub(crate) fn shared_path(&self) -> Arc<RustPath> {
+        Arc::clone(&self.inner)
+    }
+
+    /// Prefer the exception of a failed Python callback over the sentinel error.
+    fn map_path_error<T>(
+        &self,
+        py: Python<'_>,
+        result: Result<T, PathError>,
+        failure: Option<PyErr>,
+    ) -> PyResult<T> {
         result.map_err(|error| {
+            if let Some(failure) = failure {
+                return failure;
+            }
             if let Some(state) = &self.callback_state
-                && let Some(py_err) = state.take_pending_error()
+                && let Some(exc) = state.take_pending_error()
             {
-                return py_err;
+                return PyErr::from_value(exc.into_bound(py).into_any());
             }
 
             to_py_err(error.into())
@@ -1408,10 +1741,10 @@ impl PyPath {
     }
 }
 
-/// Shared state for Python object evaluators stored inside [`RustPath`].
+/// Shared state for Python object evaluators stored inside a path wrapper.
 struct PyCallbackState {
     /// Python evaluator object implementing the path callback protocol.
-    evaluator: Py<PyAny>,
+    evaluator: RwLock<Option<Py<PyAny>>>,
     /// Stable evaluator dimension captured at construction time.
     dim: usize,
     /// Matrix layout expected from Python callback return arrays.
@@ -1420,8 +1753,19 @@ struct PyCallbackState {
     has_evaluate_q: bool,
     /// Whether the object provides a second-order callback.
     has_evaluate_up_to_2nd: bool,
-    /// Pending Python exception raised from inside a trait callback.
-    pending_error: Mutex<Option<PyErr>>,
+    /// Pending normalized Python exceptions indexed by the id of the calling
+    /// thread.
+    pending_error: Mutex<Vec<(ThreadId, Py<PyBaseException>)>>,
+    /// Guard preventing reentrant or concurrent invocations on this evaluator.
+    active: AtomicBool,
+}
+
+struct PyCallbackActiveGuard<'a>(&'a AtomicBool);
+
+impl Drop for PyCallbackActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl PyCallbackState {
@@ -1434,38 +1778,124 @@ impl PyCallbackState {
         has_evaluate_up_to_2nd: bool,
     ) -> Self {
         Self {
-            evaluator,
+            evaluator: RwLock::new(Some(evaluator)),
             dim,
             layout,
             has_evaluate_q,
             has_evaluate_up_to_2nd,
-            pending_error: Mutex::new(None),
+            pending_error: Mutex::new(Vec::new()),
+            active: AtomicBool::new(false),
         }
     }
 
-    /// Store a Python exception and return the sentinel [`PathError`] for the Rust trait.
-    fn store_error(&self, error: PyErr) -> PathError {
-        *self
+    /// Clone the Python evaluator handle under a short read lock while holding the GIL.
+    fn clone_evaluator(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let guard = self
+            .evaluator
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map(|evaluator| evaluator.clone_ref(py))
+            .ok_or_else(|| PyRuntimeError::new_err("path evaluator was cleared"))
+    }
+
+    /// Acquire non-blocking reentrancy guard for a Python evaluator call.
+    fn try_enter(&self) -> Result<PyCallbackActiveGuard<'_>, PathError> {
+        if self
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(PathError::EvaluatorError {
+                message: "reentrant or concurrent path callback invocation".to_string(),
+            });
+        }
+        let guard = PyCallbackActiveGuard(&self.active);
+        let tid = std::thread::current().id();
+        let stale = {
+            let mut errs = self
+                .pending_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            errs.iter()
+                .position(|(id, _)| *id == tid)
+                .map(|pos| errs.swap_remove(pos).1)
+        };
+        if let Some(exc) = stale {
+            Python::attach(|_| drop(exc));
+        }
+        Ok(guard)
+    }
+
+    /// Store a normalized Python exception and return the sentinel error for the trait.
+    ///
+    /// A call that runs the evaluator in a callback scope, such as tracking the
+    /// path, raises the exception itself; otherwise it waits here for
+    /// `map_path_error`.
+    fn store_error(&self, py: Python<'_>, error: PyErr) -> PathError {
+        let message = error.to_string();
+        let Err(error) = record_callback_failure(error) else {
+            return PathError::EvaluatorError { message };
+        };
+        let exc = error.into_value(py);
+        let tid = std::thread::current().id();
+        let prev = {
+            let mut guard = self
+                .pending_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.iter_mut().find(|(id, _)| *id == tid) {
+                Some(std::mem::replace(&mut entry.1, exc))
+            } else {
+                guard.push((tid, exc));
+                None
+            }
+        };
+        drop(prev);
+        PathError::EvaluatorError { message }
+    }
+
+    /// Take the normalized Python exception raised on the calling thread, if any.
+    fn take_pending_error(&self) -> Option<Py<PyBaseException>> {
+        let tid = std::thread::current().id();
+        let mut guard = self
             .pending_error
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
-        PathError::DimensionMismatch
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .position(|(id, _)| *id == tid)
+            .map(|pos| guard.swap_remove(pos).1)
     }
 
-    /// Remove any pending Python exception from an earlier callback.
-    fn clear_pending_error(&self) {
-        self.pending_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+    /// Non-blockingly visit stored Python references during GC traversal.
+    fn try_visit(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(guard) = self.evaluator.try_read() {
+            visit.call(guard.as_ref())?;
+        }
+        if let Ok(guard) = self.pending_error.try_lock() {
+            for (_, exc) in guard.iter() {
+                visit.call(exc)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Take the Python exception raised by the most recent callback, if any.
-    fn take_pending_error(&self) -> Option<PyErr> {
-        self.pending_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+    /// Non-blockingly clear stored Python references during GC teardown.
+    fn try_clear(&self) {
+        let cleared_eval = if let Ok(mut guard) = self.evaluator.try_write() {
+            guard.take()
+        } else {
+            None
+        };
+        let cleared_errs = if let Ok(mut guard) = self.pending_error.try_lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
+        };
+        drop(cleared_eval);
+        drop(cleared_errs);
     }
 
     /// Call a Python method returning only `q` and copy it into the Rust buffer.
@@ -1475,16 +1905,17 @@ impl PyCallbackState {
         s: &[f64],
         q: &mut [f64],
     ) -> Result<(), PathError> {
-        Python::attach(|py| -> PyResult<()> {
-            let s_array = PyArray1::from_slice(py, s);
-            let result = self
-                .evaluator
-                .bind(py)
-                .call_method1(method_name, (&s_array,))?;
-            let q_array = callback_array(method_name, "q", &result)?;
-            copy_callback_matrix_to_buffer(method_name, "q", q_array, self, s.len(), q)
+        let _active_guard = self.try_enter()?;
+        Python::attach(|py| -> Result<(), PathError> {
+            let result = (|| -> PyResult<()> {
+                let evaluator = self.clone_evaluator(py)?;
+                let s_array = PyArray1::from_slice(py, s);
+                let result = evaluator.bind(py).call_method1(method_name, (&s_array,))?;
+                let q_array = callback_array(method_name, "q", &result)?;
+                copy_callback_matrix_to_buffer(method_name, "q", q_array, self, s.len(), q)
+            })();
+            result.map_err(|error| self.store_error(py, error))
         })
-        .map_err(|error| self.store_error(error))
     }
 
     /// Call a Python method returning `q`, `dq`, and `ddq`.
@@ -1496,27 +1927,28 @@ impl PyCallbackState {
         dq: &mut [f64],
         ddq: &mut [f64],
     ) -> Result<(), PathError> {
-        Python::attach(|py| -> PyResult<()> {
-            let s_array = PyArray1::from_slice(py, s);
-            let result = self
-                .evaluator
-                .bind(py)
-                .call_method1(method_name, (&s_array,))?;
-            let tuple = callback_tuple(method_name, &result, 3)?;
+        let _active_guard = self.try_enter()?;
+        Python::attach(|py| -> Result<(), PathError> {
+            let result = (|| -> PyResult<()> {
+                let evaluator = self.clone_evaluator(py)?;
+                let s_array = PyArray1::from_slice(py, s);
+                let result = evaluator.bind(py).call_method1(method_name, (&s_array,))?;
+                let tuple = callback_tuple(method_name, &result, 3)?;
 
-            let q_item = tuple.get_item(0)?;
-            let q_array = callback_array(method_name, "q", &q_item)?;
-            copy_callback_matrix_to_buffer(method_name, "q", q_array, self, s.len(), q)?;
+                let q_item = tuple.get_item(0)?;
+                let q_array = callback_array(method_name, "q", &q_item)?;
+                copy_callback_matrix_to_buffer(method_name, "q", q_array, self, s.len(), q)?;
 
-            let dq_item = tuple.get_item(1)?;
-            let dq_array = callback_array(method_name, "dq", &dq_item)?;
-            copy_callback_matrix_to_buffer(method_name, "dq", dq_array, self, s.len(), dq)?;
+                let dq_item = tuple.get_item(1)?;
+                let dq_array = callback_array(method_name, "dq", &dq_item)?;
+                copy_callback_matrix_to_buffer(method_name, "dq", dq_array, self, s.len(), dq)?;
 
-            let ddq_item = tuple.get_item(2)?;
-            let ddq_array = callback_array(method_name, "ddq", &ddq_item)?;
-            copy_callback_matrix_to_buffer(method_name, "ddq", ddq_array, self, s.len(), ddq)
+                let ddq_item = tuple.get_item(2)?;
+                let ddq_array = callback_array(method_name, "ddq", &ddq_item)?;
+                copy_callback_matrix_to_buffer(method_name, "ddq", ddq_array, self, s.len(), ddq)
+            })();
+            result.map_err(|error| self.store_error(py, error))
         })
-        .map_err(|error| self.store_error(error))
     }
 
     /// Call a Python method returning `q`, `dq`, `ddq`, and `dddq`.
@@ -1529,31 +1961,39 @@ impl PyCallbackState {
         ddq: &mut [f64],
         dddq: &mut [f64],
     ) -> Result<(), PathError> {
-        Python::attach(|py| -> PyResult<()> {
-            let s_array = PyArray1::from_slice(py, s);
-            let result = self
-                .evaluator
-                .bind(py)
-                .call_method1(method_name, (&s_array,))?;
-            let tuple = callback_tuple(method_name, &result, 4)?;
+        let _active_guard = self.try_enter()?;
+        Python::attach(|py| -> Result<(), PathError> {
+            let result = (|| -> PyResult<()> {
+                let evaluator = self.clone_evaluator(py)?;
+                let s_array = PyArray1::from_slice(py, s);
+                let result = evaluator.bind(py).call_method1(method_name, (&s_array,))?;
+                let tuple = callback_tuple(method_name, &result, 4)?;
 
-            let q_item = tuple.get_item(0)?;
-            let q_array = callback_array(method_name, "q", &q_item)?;
-            copy_callback_matrix_to_buffer(method_name, "q", q_array, self, s.len(), q)?;
+                let q_item = tuple.get_item(0)?;
+                let q_array = callback_array(method_name, "q", &q_item)?;
+                copy_callback_matrix_to_buffer(method_name, "q", q_array, self, s.len(), q)?;
 
-            let dq_item = tuple.get_item(1)?;
-            let dq_array = callback_array(method_name, "dq", &dq_item)?;
-            copy_callback_matrix_to_buffer(method_name, "dq", dq_array, self, s.len(), dq)?;
+                let dq_item = tuple.get_item(1)?;
+                let dq_array = callback_array(method_name, "dq", &dq_item)?;
+                copy_callback_matrix_to_buffer(method_name, "dq", dq_array, self, s.len(), dq)?;
 
-            let ddq_item = tuple.get_item(2)?;
-            let ddq_array = callback_array(method_name, "ddq", &ddq_item)?;
-            copy_callback_matrix_to_buffer(method_name, "ddq", ddq_array, self, s.len(), ddq)?;
+                let ddq_item = tuple.get_item(2)?;
+                let ddq_array = callback_array(method_name, "ddq", &ddq_item)?;
+                copy_callback_matrix_to_buffer(method_name, "ddq", ddq_array, self, s.len(), ddq)?;
 
-            let dddq_item = tuple.get_item(3)?;
-            let dddq_array = callback_array(method_name, "dddq", &dddq_item)?;
-            copy_callback_matrix_to_buffer(method_name, "dddq", dddq_array, self, s.len(), dddq)
+                let dddq_item = tuple.get_item(3)?;
+                let dddq_array = callback_array(method_name, "dddq", &dddq_item)?;
+                copy_callback_matrix_to_buffer(
+                    method_name,
+                    "dddq",
+                    dddq_array,
+                    self,
+                    s.len(),
+                    dddq,
+                )
+            })();
+            result.map_err(|error| self.store_error(py, error))
         })
-        .map_err(|error| self.store_error(error))
     }
 }
 
@@ -1566,7 +2006,9 @@ struct PyCallbackPathEvaluator2nd {
 impl PyCallbackPathEvaluator2nd {
     /// Check that Rust core output buffers match the stored evaluator dimension.
     fn check_output_len(&self, s: &[f64], buffers: &[&[f64]]) -> Result<(), PathError> {
-        let expected = self.state.dim * s.len();
+        let Some(expected) = self.state.dim.checked_mul(s.len()) else {
+            return Err(PathError::DimensionMismatch);
+        };
         if buffers.iter().any(|buffer| buffer.len() != expected) {
             return Err(PathError::DimensionMismatch);
         }
@@ -1586,8 +2028,8 @@ impl PathEvaluator2nd for PyCallbackPathEvaluator2nd {
         if self.state.has_evaluate_q {
             self.state.call_evaluate_q("evaluate_q", s, q)
         } else {
-            let mut dq = vec![0.0; q.len()];
-            let mut ddq = vec![0.0; q.len()];
+            let mut dq = try_alloc_zeroed_vec(q.len())?;
+            let mut ddq = try_alloc_zeroed_vec(q.len())?;
             self.evaluate_up_to_2nd(s, q, &mut dq, &mut ddq)
         }
     }
@@ -1615,7 +2057,9 @@ struct PyCallbackPathEvaluator3rd {
 impl PyCallbackPathEvaluator3rd {
     /// Check that Rust core output buffers match the stored evaluator dimension.
     fn check_output_len(&self, s: &[f64], buffers: &[&[f64]]) -> Result<(), PathError> {
-        let expected = self.state.dim * s.len();
+        let Some(expected) = self.state.dim.checked_mul(s.len()) else {
+            return Err(PathError::DimensionMismatch);
+        };
         if buffers.iter().any(|buffer| buffer.len() != expected) {
             return Err(PathError::DimensionMismatch);
         }
@@ -1635,13 +2079,13 @@ impl PathEvaluator2nd for PyCallbackPathEvaluator3rd {
         if self.state.has_evaluate_q {
             self.state.call_evaluate_q("evaluate_q", s, q)
         } else if self.state.has_evaluate_up_to_2nd {
-            let mut dq = vec![0.0; q.len()];
-            let mut ddq = vec![0.0; q.len()];
+            let mut dq = try_alloc_zeroed_vec(q.len())?;
+            let mut ddq = try_alloc_zeroed_vec(q.len())?;
             self.evaluate_up_to_2nd(s, q, &mut dq, &mut ddq)
         } else {
-            let mut dq = vec![0.0; q.len()];
-            let mut ddq = vec![0.0; q.len()];
-            let mut dddq = vec![0.0; q.len()];
+            let mut dq = try_alloc_zeroed_vec(q.len())?;
+            let mut ddq = try_alloc_zeroed_vec(q.len())?;
+            let mut dddq = try_alloc_zeroed_vec(q.len())?;
             self.evaluate_up_to_3rd(s, q, &mut dq, &mut ddq, &mut dddq)
         }
     }
@@ -1659,10 +2103,21 @@ impl PathEvaluator2nd for PyCallbackPathEvaluator3rd {
             self.state
                 .call_evaluate_up_to_2nd("evaluate_up_to_2nd", s, q, dq, ddq)
         } else {
-            let mut dddq = vec![0.0; q.len()];
+            let mut dddq = try_alloc_zeroed_vec(q.len())?;
             self.evaluate_up_to_3rd(s, q, dq, ddq, &mut dddq)
         }
     }
+}
+
+/// Fallibly allocate a zero-filled scratch buffer for higher-order fallback evaluation.
+fn try_alloc_zeroed_vec(len: usize) -> Result<Vec<f64>, PathError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| PathError::EvaluatorError {
+            message: format!("failed to allocate evaluation buffer of {len} elements"),
+        })?;
+    out.resize(len, 0.0);
+    Ok(out)
 }
 
 impl PathEvaluator3rd for PyCallbackPathEvaluator3rd {
@@ -1785,14 +2240,20 @@ fn copy_callback_matrix_to_buffer(
             "`{method_name}` returned `{field_name}` with shape ({rows}, {cols}); expected shape ({expected_rows}, {expected_cols})"
         )));
     }
+    if output.len() != data.len() {
+        return Err(PyValueError::new_err(format!(
+            "`{method_name}` output buffer length mismatch for `{field_name}`"
+        )));
+    }
+    if !data.iter().all(|value| value.is_finite()) {
+        return Err(PyValueError::new_err(format!(
+            "`{method_name}` returned non-finite values in `{field_name}`"
+        )));
+    }
 
     match state.layout {
         PyMatrixLayout::SampleMajor => {
-            for sample in 0..n_samples {
-                for dim in 0..state.dim {
-                    output[dim + sample * state.dim] = data[sample * state.dim + dim];
-                }
-            }
+            output.copy_from_slice(&data);
         }
         PyMatrixLayout::DimMajor => {
             for dim in 0..state.dim {
@@ -1814,7 +2275,7 @@ fn callback_expected_shape(layout: PyMatrixLayout, dim: usize, n_samples: usize)
     }
 }
 
-/// Return the canonical Python token for a [`PyMatrixLayout`] value.
+/// Return the canonical Python token for a `MatrixLayout` value.
 fn layout_token(layout: PyMatrixLayout) -> &'static str {
     match layout {
         PyMatrixLayout::SampleMajor => "sample_major",
@@ -1928,29 +2389,49 @@ fn parse_smoothing_tolerance(value: &Bound<'_, PyAny>) -> PyResult<RustSmoothing
     }
 
     let message = "`tolerance` must be a float or a one-dimensional float64 array";
-    let numpy = value.py().import("numpy")?;
-    let array = numpy
-        .getattr("asarray")?
-        .call1((value, numpy.getattr("float64")?))
-        .map_err(|_| PyValueError::new_err(message))?;
-    match array.getattr("ndim")?.extract::<usize>()? {
-        0 => Ok(RustSmoothingTolerance::Uniform(
-            array.call_method0("item")?.extract::<f64>()?,
-        )),
-        1 => Ok(RustSmoothingTolerance::PerAxis(array_like_to_vec_f64(
+    let (raw, ndim) = as_real_ndarray("tolerance", value)?;
+    match ndim {
+        0 => {
+            let scalar_obj = require_contiguous_aligned_float64("tolerance", &raw)
+                .map_err(|error| map_nonfatal_array_err(value.py(), error, message))?;
+            let val = scalar_obj
+                .call_method0("item")?
+                .extract::<f64>()
+                .map_err(|error| map_nonfatal_array_err(value.py(), error, message))?;
+            Ok(RustSmoothingTolerance::Uniform(val))
+        }
+        1 => Ok(RustSmoothingTolerance::PerAxis(ndarray_to_vec_f64(
             "tolerance",
-            &array,
+            &raw,
+            ndim,
         )?)),
         _ => Err(PyValueError::new_err(message)),
+    }
+}
+
+/// Convert ordinary Python conversion errors while preserving interrupts and allocation failures.
+fn map_nonfatal_array_err(py: Python<'_>, error: PyErr, message: &str) -> PyErr {
+    if error.is_instance_of::<PyKeyboardInterrupt>(py) || error.is_instance_of::<PyMemoryError>(py)
+    {
+        error
+    } else {
+        PyValueError::new_err(message.to_owned())
     }
 }
 
 /// Convert an optional Python axis sequence into 0-based axis indices.
 fn optional_smoothing_axes(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<usize>>> {
     match value {
-        Some(value) if !value.is_none() => value.extract::<Vec<usize>>().map(Some).map_err(|_| {
-            PyValueError::new_err("`axes` must be None or a sequence of nonnegative integers")
-        }),
+        Some(value) if !value.is_none() => value
+            .extract::<Vec<usize>>()
+            .map(Some)
+            .map_err(|error| {
+                map_nonfatal_array_err(
+                    value.py(),
+                    error,
+                    "`axes` must be None or a sequence of nonnegative integers",
+                )
+            }),
         _ => Ok(None),
     }
 }
@@ -1994,7 +2475,12 @@ fn parse_optional_boundary_value(
 /// matrices, whose Python and Rust layouts are both documented as `(dim, m)`.
 fn c_contiguous_matrix_to_dmatrix(name: &str, value: &Bound<'_, PyAny>) -> PyResult<DMatrix<f64>> {
     let (rows, cols, data) = array_like_to_vec2_f64(name, value)?;
-    Ok(DMatrix::from_row_slice(rows, cols, &data))
+    if !data.iter().all(|v| v.is_finite()) {
+        return Err(PyValueError::new_err(format!(
+            "`{name}` entries must be finite"
+        )));
+    }
+    try_row_major_to_dmatrix(rows, cols, &data)
 }
 
 /// Convert Python waypoint arrays into the Rust core `(dim, n_points)` layout.
@@ -2008,24 +2494,19 @@ fn waypoints_to_dmatrix(
     layout: PyMatrixLayout,
 ) -> PyResult<DMatrix<f64>> {
     let (rows, cols, data) = array_like_to_vec2_f64(name, value)?;
+    if !data.iter().all(|v| v.is_finite()) {
+        return Err(PyValueError::new_err(format!(
+            "`{name}` entries must be finite"
+        )));
+    }
 
     match layout {
-        PyMatrixLayout::SampleMajor => {
-            let n_points = rows;
-            let dim = cols;
-            let mut matrix = DMatrix::<f64>::zeros(dim, n_points);
-            for point in 0..n_points {
-                for d in 0..dim {
-                    matrix[(d, point)] = data[point * dim + d];
-                }
-            }
-            Ok(matrix)
-        }
-        PyMatrixLayout::DimMajor => Ok(DMatrix::from_row_slice(rows, cols, &data)),
+        PyMatrixLayout::SampleMajor => Ok(DMatrix::from_vec(cols, rows, data)),
+        PyMatrixLayout::DimMajor => try_row_major_to_dmatrix(rows, cols, &data),
     }
 }
 
-/// Convert Rust [`crate::path::PathDerivatives`] into [`PyPathDerivatives`].
+/// Convert Rust [`crate::path::PathDerivatives`] into Python `PathDerivatives`.
 fn path_derivatives_to_python(
     py: Python<'_>,
     out: crate::path::PathDerivatives,
@@ -2067,7 +2548,7 @@ fn optional_matrix_to_pyarray2<'py>(
 ///
 /// Rust matrices arrive as `(dim, n_samples)`. `SampleMajor` produces
 /// `(n_samples, dim)` for Python users; `DimMajor` preserves `(dim, n_samples)`.
-fn matrix_to_pyarray2<'py>(
+pub(crate) fn matrix_to_pyarray2<'py>(
     py: Python<'py>,
     matrix: &DMatrix<f64>,
     layout: PyMatrixLayout,

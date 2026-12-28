@@ -1,5 +1,3 @@
-r"""Profile interpolation and time-parameter conversion utilities."""
-
 from ._native import (
     Profile3rd,
     a_to_b_topp2,
@@ -12,6 +10,10 @@ from ._native import (
     t_to_s_topp3_samples,
     t_to_s_topp3_uniform,
 )
+from . import _native
+
+# The docstring is written in the extension module, with its Chinese translation.
+__doc__ = _native._doc_interpolation.__doc__
 
 __all__ = [
     "Profile3rd",

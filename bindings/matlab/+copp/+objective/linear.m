@@ -9,7 +9,7 @@ function objective = linear(weight, alpha, beta)
 % For a COPP2 problem covering S_LEN stations, ALPHA must contain S_LEN values
 % and BETA must contain S_LEN - 1 values. For COPP3, both ALPHA and BETA must
 % contain S_LEN values. Problem construction validates the active length
-% contract against the chosen robot interval.
+% contract against the chosen station interval.
 arguments
     weight (1,1) double {mustBeReal, mustBeFinite, mustBeNonnegative}
     alpha {mustBeNumeric, mustBeReal, mustBeFinite}

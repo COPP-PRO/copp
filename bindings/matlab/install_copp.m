@@ -12,11 +12,11 @@ function info = install_copp(opts)
 %
 % Run this from a folder that does not itself contain a +copp package. The
 % post-install check resolves copp.version() from the current folder first, so
-% running it inside a clone of TOPP-THU/copp-matlab (which ships +copp without
+% running it inside a clone of COPP-PRO/copp-matlab (which ships +copp without
 % a MEX gateway) reports a failure even though the toolbox installed fine.
 arguments
     opts.Version (1,1) string = "latest"
-    opts.Repository (1,1) string = "TOPP-THU/copp"
+    opts.Repository (1,1) string = "COPP-PRO/copp"
     opts.AssetRoot (1,1) string = ""
     opts.Package (1,1) string {mustBeMember(opts.Package, ["auto", "copp"])} = "auto"
     opts.AgreeToLicense (1,1) logical = true
@@ -46,25 +46,48 @@ if opts.DryRun
 end
 
 toolboxFile = string(tempname) + ".mltbx";
-cleanup = onCleanup(@() deleteIfRequested(toolboxFile, opts.KeepDownload));
+sha256File = toolboxFile + ".sha256";
+cleanup = onCleanup(@() cleanupTempFiles(toolboxFile, sha256File, opts.KeepDownload));
 
 sourceLocation = "";
 lastError = [];
 httpOptions = weboptions(Timeout=opts.Timeout);
 for i = 1:numel(locations)
+    if isInsecureHttpLocation(locations(i))
+        error("copp:InstallError", ...
+            "Insecure HTTP toolbox URL is not permitted (use https://): %s", locations(i));
+    end
     try
         if isfile(locations(i))
             fprintf("Copying %s\n", locations(i));
             copyfile(locations(i), toolboxFile);
+            localSha256 = locations(i) + ".sha256";
+            if isfile(localSha256)
+                copyfile(localSha256, sha256File);
+                verifyToolboxSha256(toolboxFile, sha256File, locations(i));
+            end
         elseif isRemoteLocation(locations(i))
             fprintf("Downloading %s\n", locations(i));
             websave(toolboxFile, locations(i), httpOptions);
+            sha256Location = locations(i) + ".sha256";
+            fprintf("Downloading %s\n", sha256Location);
+            websave(sha256File, sha256Location, httpOptions);
+            verifyToolboxSha256(toolboxFile, sha256File, locations(i));
         else
             error("copp:InstallError", "Candidate toolbox file does not exist: %s", locations(i));
         end
         sourceLocation = locations(i);
         break
     catch err
+        if isfile(toolboxFile)
+            delete(toolboxFile);
+        end
+        if isfile(sha256File)
+            delete(sha256File);
+        end
+        if strcmp(err.identifier, "copp:Sha256Error")
+            error("copp:InstallError", "%s", err.message);
+        end
         lastError = err;
     end
 end
@@ -82,7 +105,7 @@ fprintf("Installing %s\n", toolboxFile);
 info = matlab.addons.toolbox.installToolbox(toolboxFile, opts.AgreeToLicense);
 rehash toolboxcache
 
-versionText = verifyInstalledPackage(opts.Package);
+versionText = verifyInstalledPackage(opts.Package, opts.Version, info);
 fprintf("Installed COPP MATLAB package version: %s\n", versionText);
 end
 
@@ -113,38 +136,48 @@ locations = strings(0, 1);
 
 if strlength(assetRoot) > 0
     if isfolder(assetRoot)
-        locations(end + 1, 1) = fullfile(assetRoot, assetStable);
+        resolvedRoot = canonicalLocalDir(assetRoot);
         if version ~= "latest"
             tag = normalizeReleaseTag(version);
-            locations(end + 1, 1) = fullfile(assetRoot, "copp-matlab-" + tag + ".mltbx");
-        end
-        localAssets = dir(fullfile(assetRoot, "copp-matlab*.mltbx"));
-        for i = 1:numel(localAssets)
-            locations(end + 1, 1) = fullfile(localAssets(i).folder, localAssets(i).name); %#ok<AGROW>
+            locations(end + 1, 1) = fullfile(resolvedRoot, "copp-matlab-" + tag + ".mltbx");
+        else
+            locations(end + 1, 1) = fullfile(resolvedRoot, assetStable);
+            localAssets = dir(fullfile(resolvedRoot, "copp-matlab*.mltbx"));
+            for i = 1:numel(localAssets)
+                locations(end + 1, 1) = fullfile(canonicalLocalDir(localAssets(i).folder), localAssets(i).name); %#ok<AGROW>
+            end
         end
         locations = unique(locations, "stable");
     else
-        locations(end + 1, 1) = joinUrl(assetRoot, assetStable);
+        if isInsecureHttpLocation(assetRoot)
+            error("copp:InstallError", ...
+                "Insecure HTTP AssetRoot URL is not permitted (use https://): %s", assetRoot);
+        end
         if version ~= "latest"
             tag = normalizeReleaseTag(version);
             locations(end + 1, 1) = joinUrl(assetRoot, "copp-matlab-" + tag + ".mltbx");
+        else
+            locations(end + 1, 1) = joinUrl(assetRoot, assetStable);
         end
     end
     return
 end
 
-repoBase = "https://github.com/" + repository;
-if version == "latest"
-    locations(end + 1, 1) = repoBase + "/releases/latest/download/" + assetStable;
-    tag = latestReleaseTag(repository);
-    if strlength(tag) > 0
-        locations(end + 1, 1) = repoBase + "/releases/download/" + tag + "/" + assetStable;
-        locations(end + 1, 1) = repoBase + "/releases/download/" + tag + "/copp-matlab-" + tag + ".mltbx";
+if strlength(repository) > 0
+    repoBase = "https://github.com/" + repository;
+    if version == "latest"
+        locations(end + 1, 1) = repoBase + "/releases/latest/download/" + assetStable;
+        tag = latestReleaseTag(repository);
+        includeTaggedAssets = strlength(tag) > 0;
+    else
+        tag = normalizeReleaseTag(version);
+        includeTaggedAssets = true;
     end
-else
-    tag = normalizeReleaseTag(version);
-    locations(end + 1, 1) = repoBase + "/releases/download/" + tag + "/" + assetStable;
-    locations(end + 1, 1) = repoBase + "/releases/download/" + tag + "/copp-matlab-" + tag + ".mltbx";
+    if includeTaggedAssets
+        releaseBase = repoBase + "/releases/download/" + tag + "/";
+        locations(end + 1, 1) = releaseBase + assetStable;
+        locations(end + 1, 1) = releaseBase + "copp-matlab-" + tag + ".mltbx";
+    end
 end
 end
 
@@ -181,37 +214,117 @@ end
 
 function result = isRemoteLocation(location)
 location = lower(string(location));
-result = startsWith(location, "https://") || startsWith(location, "http://");
+result = startsWith(location, "https://");
 end
 
-function versionText = verifyInstalledPackage(packageName)
-if packageName == "auto"
-    packages = "copp";
-else
-    packages = packageName;
+function result = isInsecureHttpLocation(location)
+location = lower(strtrim(string(location)));
+result = startsWith(location, "http://");
 end
 
-lastError = [];
-for package = packages
+function verifyToolboxSha256(toolboxFile, sha256File, sourceLocation)
+expectedText = strtrim(string(fileread(char(sha256File))));
+tokens = regexp(char(expectedText), '^([0-9a-fA-F]{64})(?:\s|$)', 'tokens', 'once');
+if isempty(tokens)
+    error("copp:Sha256Error", ...
+        "Invalid SHA-256 checksum file format for %s.", sourceLocation);
+end
+expectedHex = lower(string(tokens{1}));
+actualHex = computeFileSha256(toolboxFile);
+if actualHex ~= expectedHex
+    error("copp:Sha256Error", ...
+        "SHA-256 checksum mismatch for %s (expected %s, got %s).", ...
+        sourceLocation, expectedHex, actualHex);
+end
+end
+
+function resolved = canonicalLocalDir(folderPath)
+resolved = string(folderPath);
+if usejava('jvm')
     try
-        versionText = string(eval(package + ".version()"));
+        resolved = string(java.io.File(char(folderPath)).getCanonicalPath());
         return
-    catch err
-        lastError = err;
+    catch
     end
 end
-
-if isempty(lastError)
-    error("copp:InstallError", "Could not verify the installed COPP MATLAB package.");
+entries = dir(char(folderPath));
+if ~isempty(entries)
+    resolved = string(entries(1).folder);
 end
-error("copp:InstallError", ...
-    "Installed toolbox was not found on the MATLAB path. Last error: %s", ...
-    lastError.message);
 end
 
-function deleteIfRequested(fileName, keepDownload)
-if keepDownload || ~isfile(fileName)
+function digestHex = computeFileSha256(filePath)
+if usejava('jvm')
+    fid = fopen(char(filePath), 'rb');
+    if fid < 0
+        error("copp:Sha256Error", "Could not open downloaded toolbox for SHA-256 verification: %s", filePath);
+    end
+    fileCleanup = onCleanup(@() fclose(fid));
+
+    md = java.security.MessageDigest.getInstance('SHA-256');
+    chunkSize = 65536;
+    while true
+        chunk = fread(fid, chunkSize, '*uint8');
+        if isempty(chunk)
+            break
+        end
+        md.update(chunk);
+    end
+    rawBytes = typecast(md.digest(), 'uint8');
+    digestHex = lower(string(reshape(dec2hex(rawBytes, 2).', 1, [])));
     return
 end
-delete(fileName);
+
+if ispc
+    [status, output] = system(sprintf('certutil -hashfile "%s" SHA256', strrep(char(filePath), '"', '""')));
+elseif ismac
+    [status, output] = system(['shasum -a 256 ', '''', strrep(char(filePath), '''', '''\'''''), '''']);
+else
+    [status, output] = system(['sha256sum ', '''', strrep(char(filePath), '''', '''\'''''), '''']);
+end
+if status ~= 0
+    error("copp:Sha256Error", "Failed to compute SHA-256 checksum: %s", strtrim(output));
+end
+tokens = regexp(output, '([0-9a-fA-F]{64})', 'tokens', 'once');
+if isempty(tokens)
+    error("copp:Sha256Error", "Could not parse SHA-256 output: %s", strtrim(output));
+end
+digestHex = lower(string(tokens{1}));
+end
+
+function versionText = verifyInstalledPackage(packageName, expectedVersion, info)
+if packageName == "auto", targetPackage = "copp"; else, targetPackage = string(packageName); end
+
+if targetPackage == "copp"
+    mexPath = which("copp.internal.copp_mex");
+    if isempty(mexPath)
+        error("copp:InstallError", "Installed copp MEX gateway was not found on the MATLAB path.");
+    end
+    versionText = string(feval("copp.version"));
+else
+    error("copp:InstallError", "Unsupported package name: %s", targetPackage);
+end
+
+normalizedExpected = '';
+if expectedVersion ~= "latest"
+    normalizedExpected = regexprep(char(expectedVersion), '^v', '');
+elseif (isstruct(info) && isfield(info, "Version")) || (isobject(info) && isprop(info, "Version"))
+    normalizedExpected = regexprep(char(string(info.Version)), '^v', '');
+end
+if ~isempty(normalizedExpected) && ~strcmp(char(strtrim(versionText)), normalizedExpected)
+    error("copp:InstallError", ...
+        "Installed %s version (%s) does not match requested release (%s).", ...
+        targetPackage, char(versionText), normalizedExpected);
+end
+end
+
+
+function cleanupTempFiles(toolboxFile, sha256File, keepDownload)
+if isfile(sha256File)
+    delete(sha256File);
+end
+if keepDownload || ~isfile(toolboxFile)
+    return
+end
+delete(toolboxFile);
 end

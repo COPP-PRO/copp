@@ -15,11 +15,11 @@
 //! - equivalent implementation view: `A*x - b = -s`.
 
 use crate::copp::clarabel_backend::ConstraintsClarabel;
-use crate::copp::constraints::Constraints;
+use crate::copp::constraints::Rows3;
 use crate::copp::copp3::formulation::Topp3Problem;
 use crate::diag::{CoppError, Verboser, Verbosity};
+use crate::math::float::FloatMulAdd;
 use clarabel::solver::{NonnegativeConeT, SupportedConeT, ZeroConeT};
-use core::f64;
 
 /// Assemble the standard TOPP3 feasibility constraints into Clarabel triplet buffers.
 ///
@@ -53,8 +53,8 @@ pub(crate) fn clarabel_standard_constraint_topp3(
                          b: &Vec<f64>,
                          cones: &Vec<SupportedConeT<f64>>| {
         if verboser.is_enabled(Verbosity::Debug) {
-            crate::verbosity_log!(
-                crate::diag::Verbosity::Summary,
+            crate::diag::copp_log!(
+                crate::diag::Verbosity::Debug,
                 "clarabel_standard_constraint_topp3[{phase}]: row={}, col={}, val={}, b={}, cones={}",
                 row.len(),
                 col.len(),
@@ -79,7 +79,7 @@ pub(crate) fn clarabel_standard_constraint_topp3(
     report_counts("dynamic+zero_cone", row, col, val, b, cones);
     let n_b_old = b.len();
     // Step 3. first-order constraints
-    // num_val<=2*(n-1), num_b<=2*(n-1), num_cone<=1 (if packed independently)
+    // num_val<=2*(n+1), num_b<=2*(n+1), num_cone<=1 (if packed independently)
     if !clarabel_1order_constraint_topp3(
         problem,
         s,
@@ -88,8 +88,12 @@ pub(crate) fn clarabel_standard_constraint_topp3(
         false,
     ) {
         return Err(CoppError::Infeasible(
-            "clarabel_standard_constraint_topp3".into(),
-            "Failed to add first-order constraints.".into(),
+            crate::diag::copp_diag!("topp3", "clarabel_standard_constraint_topp3").into(),
+            crate::diag::copp_diag!(
+                "No feasible profile satisfies the path constraints.",
+                "Failed to add first-order constraints.",
+            )
+            .into(),
         ));
     }
     report_counts("first_order", row, col, val, b, cones);
@@ -132,7 +136,7 @@ fn clarabel_3order_constraint_topp3(
 
     for k in (num_stationary.0)..=(n - num_stationary.1) {
         let (jerk_a_linear, jerk_b, jerk_c, jerk_max_linear) = problem
-            .constraints
+            .rows()
             .jerk_linear_constraints_unchecked(problem.idx_s_start + k);
         let nrows = jerk_a_linear.nrows();
 
@@ -142,21 +146,22 @@ fn clarabel_3order_constraint_topp3(
             // jerk_a_linear * a[k] - jerk_c / ds * b[k-1] + (jerk_b + jerk_c / ds) * b[k] <= jerk_max_linear
             // A*x-b = -s = jerk_a_linear * x[k] - jerk_ds_down * x[n+k] + (jerk_b + jerk_ds_down) * b[n+k+1] - jerk_max_linear <= 0
             let ds_down = 1.0 / (s[k] - s[k - 1]);
-            row.extend(b.len()..(b.len() + nrows));
-            row.extend(b.len()..(b.len() + nrows));
-            row.extend(b.len()..(b.len() + nrows));
-            col.resize(col.len() + nrows, k);
-            col.resize(col.len() + nrows, n + k);
-            col.resize(col.len() + nrows, n + k + 1);
-            val.extend(jerk_a_linear.iter());
-            val.extend(jerk_c.iter().map(|&c_coeff| -c_coeff * ds_down));
-            val.extend(
-                jerk_b
-                    .iter()
-                    .zip(jerk_c.iter())
-                    .map(|(&b_coeff, &c_coeff)| b_coeff + c_coeff * ds_down),
-            );
-            b.extend(jerk_max_linear.iter());
+            for r in 0..nrows {
+                let rhs = jerk_max_linear[(r, 0)];
+                if rhs == f64::INFINITY {
+                    continue;
+                }
+                let row_idx = b.len();
+                let c_coeff = jerk_c[(r, 0)];
+                row.extend([row_idx, row_idx, row_idx]);
+                col.extend([k, n + k, n + k + 1]);
+                val.extend([
+                    jerk_a_linear[(r, 0)],
+                    -c_coeff * ds_down,
+                    c_coeff.madd(ds_down, jerk_b[(r, 0)]),
+                ]);
+                b.push(rhs);
+            }
         }
 
         if k < n - num_stationary.1 {
@@ -165,21 +170,22 @@ fn clarabel_3order_constraint_topp3(
             // jerk_a_linear * a[k] + (jerk_b - jerk_c / ds) * b[k] + jerk_c / ds * b[k+1] <= jerk_max_linear
             // A*x-b = -s = jerk_a_linear * x[k] + (jerk_b - jerk_c / ds) * x[n+k+1] + jerk_c / ds * x[n+k+2] - jerk_max_linear <= 0
             let ds_down = 1.0 / (s[k + 1] - s[k]);
-            row.extend(b.len()..(b.len() + nrows));
-            row.extend(b.len()..(b.len() + nrows));
-            row.extend(b.len()..(b.len() + nrows));
-            col.resize(col.len() + nrows, k);
-            col.resize(col.len() + nrows, n + k + 1);
-            col.resize(col.len() + nrows, n + k + 2);
-            val.extend(jerk_a_linear.iter());
-            val.extend(
-                jerk_b
-                    .iter()
-                    .zip(jerk_c.iter())
-                    .map(|(&b_coeff, &c_coeff)| b_coeff - c_coeff * ds_down),
-            );
-            val.extend(jerk_c.iter().map(|&c_coeff| c_coeff * ds_down));
-            b.extend(jerk_max_linear.iter());
+            for r in 0..nrows {
+                let rhs = jerk_max_linear[(r, 0)];
+                if rhs == f64::INFINITY {
+                    continue;
+                }
+                let row_idx = b.len();
+                let c_coeff = jerk_c[(r, 0)];
+                row.extend([row_idx, row_idx, row_idx]);
+                col.extend([k, n + k + 1, n + k + 2]);
+                val.extend([
+                    jerk_a_linear[(r, 0)],
+                    (-c_coeff).madd(ds_down, jerk_b[(r, 0)]),
+                    c_coeff * ds_down,
+                ]);
+                b.push(rhs);
+            }
         }
     }
 
@@ -188,10 +194,12 @@ fn clarabel_3order_constraint_topp3(
     }
 }
 
-/// Append second-order acceleration constraints on moving intervals.
+/// Append second-order acceleration constraints across non-stationary stages.
 ///
 /// Added inequalities follow
 /// `acc_a * a[k] + acc_b * b[k] <= acc_max`.
+/// Notice non-stationary boundary stations (`k=0` when `num_stationary.0 == 0` and
+/// `k=n` when `num_stationary.1 == 0`) are included so endpoint `(a, b)` bounds match the discrete path-constraint contract.
 ///
 /// Upper-bound estimate: `num_val<=2*count_acc_constraints`,
 /// `num_b<=count_acc_constraints`, `num_cone<=1`.
@@ -207,20 +215,34 @@ fn clarabel_2order_constraint_topp3(
     let (row, col, val, b, cones) = constraints;
     let n_b_old = b.len();
     let n = s.len() - 1;
-    for k in (num_stationary.0 + 1)..(n - num_stationary.1) {
+    let k_first = if num_stationary.0 > 0 {
+        num_stationary.0 + 1
+    } else {
+        0
+    };
+    let k_last_excl = if num_stationary.1 > 0 {
+        n - num_stationary.1
+    } else {
+        n + 1
+    };
+    for k in k_first..k_last_excl {
         let (acc_a, acc_b, acc_max) = problem
-            .constraints
+            .rows()
             .acc_constraints_unchecked(problem.idx_s_start + k);
         let nrows = acc_a.nrows();
         // acc_a * a[k] + acc_b * b[k] <= acc_max
         // A*x-b = -s = acc_a * a[k] + acc_b * b[k] - acc_max = acc_a * x[k] + acc_b * x[n+k+1] - acc_max <= 0
-        row.extend(b.len()..(b.len() + nrows));
-        row.extend(b.len()..(b.len() + nrows));
-        col.resize(col.len() + nrows, k);
-        col.resize(col.len() + nrows, n + k + 1);
-        val.extend(acc_a.iter());
-        val.extend(acc_b.iter());
-        b.extend(acc_max.iter());
+        for r in 0..nrows {
+            let rhs = acc_max[(r, 0)];
+            if rhs == f64::INFINITY {
+                continue;
+            }
+            let row_idx = b.len();
+            row.extend([row_idx, row_idx]);
+            col.extend([k, n + k + 1]);
+            val.extend([acc_a[(r, 0)], acc_b[(r, 0)]]);
+            b.push(rhs);
+        }
     }
     if modify_cones {
         cones.push(NonnegativeConeT(b.len() - n_b_old));
@@ -231,10 +253,10 @@ fn clarabel_2order_constraint_topp3(
 ///
 /// Added inequalities include:
 /// - stationary-endpoint bounds (when stationary segments exist at start/end),
-/// - interior lower bounds `a[k] >= 0`,
-/// - interior upper bounds `a[k] <= amax[k]` (only when `amax[k]` is finite).
+/// - moving-stage lower bounds `a[k] >= 0` across `k_first..k_last_excl` (including non-stationary boundaries),
+/// - moving-stage upper bounds `a[k] <= amax[k]` (only when `amax[k]` is finite).
 ///
-/// Upper-bound estimate: `num_val<=2*(n-1)`, `num_b<=2*(n-1)`, `num_cone<=1`.
+/// Upper-bound estimate: `num_val<=2*(n+1)`, `num_b<=2*(n+1)`, `num_cone<=1`.
 ///
 /// Returns `false` when stationary-endpoint bounds are infeasible.
 ///
@@ -252,7 +274,7 @@ fn clarabel_1order_constraint_topp3(
     // num_val<=2*num_stationary.0; num_b<=2*num_stationary.0
     if num_stationary.0 > 0 {
         let (amax_stationary, amin_stationary) =
-            problem.constraints.stationary_constraint_topp3::<false>(
+            problem.rows().stationary_constraint_topp3::<false>(
                 problem.a_linearization,
                 problem.idx_s_start,
                 num_stationary.0,
@@ -278,7 +300,7 @@ fn clarabel_1order_constraint_topp3(
     // num_val<=2*num_stationary.0; num_b<=2*num_stationary.0
     if num_stationary.1 > 0 {
         let (amax_stationary, amin_stationary) =
-            problem.constraints.stationary_constraint_topp3::<true>(
+            problem.rows().stationary_constraint_topp3::<true>(
                 problem.a_linearization,
                 problem.idx_s_start,
                 num_stationary.1,
@@ -302,20 +324,29 @@ fn clarabel_1order_constraint_topp3(
         val.push(-1.0);
         b.push(-amin_stationary);
     }
-    // 0<= a[k] <= amax[k] for k in (num_stationary.0+1) .. (n - num_stationary.1)
+    // 0<= a[k] <= amax[k] for k in k_first .. k_last_excl
     // A*x-b = -s = 1*a[k] - amax[k] = 1*x[k] - amax[k] <= 0
-    // num_val<=2*(n - num_stationary.0 - num_stationary.1 - 1)
-    // num_b<=2*(n - num_stationary.0 - num_stationary.1 - 1)
+    // num_val<=2*(n + 1), num_b<=2*(n + 1)
     // A*x-b = -s = -1*a[k] <= 0
-    let n_b_here = n - num_stationary.1 - num_stationary.0 - 1;
+    let k_first = if num_stationary.0 > 0 {
+        num_stationary.0 + 1
+    } else {
+        0
+    };
+    let k_last_excl = if num_stationary.1 > 0 {
+        n - num_stationary.1
+    } else {
+        n + 1
+    };
+    let n_b_here = k_last_excl.saturating_sub(k_first);
     row.extend(b.len()..(b.len() + n_b_here));
-    col.extend((num_stationary.0 + 1)..(n - num_stationary.1));
+    col.extend(k_first..k_last_excl);
     val.resize(val.len() + n_b_here, -1.0);
     b.resize(b.len() + n_b_here, 0.0);
     // A*x-b = -s = 1*a[k] - amax[k] <= 0
-    let amax_constraint: Vec<(usize, f64)> = ((num_stationary.0 + 1)..(n - num_stationary.1))
+    let amax_constraint: Vec<(usize, f64)> = (k_first..k_last_excl)
         .filter_map(|k| {
-            let amax_curr = problem.constraints.amax_unchecked(problem.idx_s_start + k);
+            let amax_curr = problem.rows().amax_unchecked(problem.idx_s_start + k);
             if amax_curr.is_finite() {
                 Some((k, amax_curr))
             } else {
@@ -472,6 +503,7 @@ fn clarabel_dynamic_stationary_topp3(
 ///
 /// Upper-bound estimate: `num_val==4*(n-num_stationary.0-num_stationary.1)`,
 /// `num_b==(n-num_stationary.0-num_stationary.1)`, `num_cone==0`.
+#[allow(clippy::range_plus_one)]
 fn clarabel_dynamic_moving_topp3(
     s: &[f64],
     num_stationary: (usize, usize),
@@ -518,7 +550,7 @@ fn clarabel_dynamic_moving_topp3(
 /// - `capacity_cones`: estimated cone-block count.
 #[inline]
 pub(crate) fn clarabel_standard_capacity_topp3(
-    constraints: &Constraints,
+    constraints: Rows3<'_>,
     idx_s_interval: (usize, usize),
 ) -> (usize, usize, usize) {
     let (idx_s_start, idx_s_final) = idx_s_interval;
@@ -528,7 +560,7 @@ pub(crate) fn clarabel_standard_capacity_topp3(
     // Step 1. Boundary constraints (num_val==4; num_b==4)
     // Step 2. Dynamic constraints (num_val<=4*n; num_b<=n)
     // Step 3. first-order constraints
-    // num_val<=2*(n-1), num_b<=2*(n-1)
+    // num_val<=2*(n+1), num_b<=2*(n+1)
     // Step 4. continuous-interval first-order constraints
     // num_val<=5*n, num_b<=2*n
     // Step 5. second-order constraints
@@ -537,8 +569,8 @@ pub(crate) fn clarabel_standard_capacity_topp3(
     // num_val<=6*count_jerk_constraints, num_b<=2*count_jerk_constraints
     // Step 7. cone packing
     // num_cone==2 (1 x ZeroCone for equalities + 1 x NonnegativeCone for inequalities)
-    let capacity_val = 2 + 11 * n + 2 * count_acc_constraints + 6 * count_jerk_constraints;
-    let capacity_b = 2 + 5 * n + count_acc_constraints + 2 * count_jerk_constraints;
+    let capacity_val = 6 + 11 * n + 2 * count_acc_constraints + 6 * count_jerk_constraints;
+    let capacity_b = 6 + 5 * n + count_acc_constraints + 2 * count_jerk_constraints;
     (capacity_val, capacity_b, 2)
 }
 

@@ -16,8 +16,16 @@
 % * |copp.version| - return the native COPP library version.
 % * |copp.Path| - owned native path handle with waypoint, evaluator,
 %   symbolic, CasADi, and Jet3-parametric constructors.
-% * |copp.Robot| - station-indexed native robot buffer for samples,
-%   limits, raw constraints, and inverse dynamics.
+% * |copp.Robot| - robot model: joints, inverse dynamics, and its spaces.
+% * |copp.PointMass| - inverse dynamics of a unit point mass per joint.
+% * |copp.TorqueCoefficients| - joint torque matrices for consecutive stations.
+% * |copp.Space| - a space of a robot, such as its configuration space.
+% * |copp.LimitSet| - the limits of one robot, for any number of paths.
+% * |copp.PathInstance| - a path of a robot on a station grid.
+% * |copp.Constraints| - the constraint rows that solver problems read,
+%   generated from a limit set or written by hand.
+% * |copp.KinematicLimits|, |copp.TorqueLimits|, |copp.Bound|, and
+%   |copp.SignedBound| - limit descriptions.
 % * |copp.Profile3rd| - MATLAB-owned TOPP3/COPP3 profile containing
 %   \(a\), \(b\), and stationary metadata.
 % * |copp.Jet3| - scalar third-order automatic-differentiation value used
@@ -32,6 +40,9 @@
 %% Path
 % |copp.Path| constructors:
 %
+% * |Path.from_line_segment(start, finish, ...)| - exact straight path between two points.
+% * |Path.from_polyline_legs(waypoints)| - one straight path per consecutive
+%   pair of columns, with cumulative arc length as the parameter.
 % * |Path.from_waypoints_interpolating(waypoints, ...)| - spline path through
 %   every column of a \(\mathrm{dim} \times n_\mathrm{waypoints}\) matrix;
 %   |Path.from_waypoints(waypoints, ...)| is an equivalent alias.
@@ -39,9 +50,9 @@
 %   tolerance-bounded quintic B-spline fit that keeps the end waypoints. The
 %   waypoint constructors are currently unstable.
 % * |Path.from_evaluator_2nd(evaluator, dim=..., ...)| - callback path with
-%   \(q\), \(\dot{q}\), and \(\ddot{q}\).
+%   \(q(s)\), \(q'(s)\), and \(q''(s)\).
 % * |Path.from_evaluator_3rd(evaluator, dim=..., ...)| - callback path with
-%   \(q\) through \(q^{(3)}\).
+%   \(q(s)\) through \(q'''(s)\).
 % * |Path.from_parametric(formula, ...)| - pure MATLAB formula differentiated
 %   through |Jet3|.
 % * |Path.from_symbolic(q_expr, ...)| - Symbolic Math Toolbox formula.
@@ -50,44 +61,76 @@
 % Evaluation and lifetime:
 %
 % * |evaluate_q(s)| returns \(q(s)\).
-% * |evaluate_up_to_2nd(s)| returns \(q\), \(\dot{q}\), and \(\ddot{q}\).
-% * |evaluate_up_to_3rd(s)| returns \(q\), \(\dot{q}\), \(\ddot{q}\), and \(q^{(3)}\).
+% * |evaluate_up_to_2nd(s)| returns \(q(s)\), \(q'(s)\), and \(q''(s)\).
+% * |evaluate_up_to_3rd(s)| returns \(q(s)\), \(q'(s)\), \(q''(s)\), and \(q'''(s)\).
 % * |smoothing_report()| returns the fitting diagnostics of a
 %   |from_waypoints_fitting| path, or |[]| for other paths.
 % * |release| explicitly releases the native handle; |delete| also releases
 %   it during ordinary MATLAB cleanup.
 
-%% Robot and constraints
-% |copp.Robot| stores station grids and constraints consumed by solver
-% Problem objects.
+%% Robot, limit sets, path instances, and constraints
+% |copp.Robot| is the robot model:
 %
-% Station and derivative data:
+% * |Robot(dim)| creates a robot model without joint torques. Torque limits
+%   and automatic computation of torque coefficients require inverse dynamics.
+%   |Robot(dim, InverseDynamics=PointMass(dim))| gives a unit point mass per
+%   joint, |tau = ddq|, and |Robot(dim, InverseDynamics=F)| uses the joint
+%   torques |tau = F(q, dq, ddq)|.
+% * |config()| returns the configuration space, the joint positions \(q\),
+%   as a |copp.Space|.
+% * |track(space, path, s)| returns a |PathInstance| for a |Path| or a struct
+%   of derivatives on the stations \(s\). The option |idx_s_start| numbers
+%   the first station, for a further batch of the same path, and
+%   |path_regularity_tol| sets the tolerance of the path-regularity check.
 %
-% * |append_s(s)| appends strictly increasing station samples.
-% * |set_q_2nd(q,dq,ddq, ...)| stores second-order derivatives.
-% * |set_q_3rd(q,dq,ddq,dddq, ...)| stores third-order derivatives.
-% * |set_q_from_path_2nd(path, ...)| and |set_q_from_path_3rd(path, ...)|
-%   sample a |Path| into the robot buffer.
+% |copp.LimitSet| holds the limits of one robot and serves any number of
+% paths:
 %
-% High-level constraints:
+% * |LimitSet(robot)| creates an empty limit set.
+% * |add_kinematic(space, limits)| adds |KinematicLimits| on a space, and
+%   |add_dynamic(limits)| adds |TorqueLimits|. Both check the values at once.
+% * |copy()| returns an independent copy.
 %
-% * |add_velocity_limits(upper, lower, ...)|
-% * |add_acceleration_limits(upper, lower, ...)|
-% * |add_jerk_limits(upper, lower, ...)|
-% * |add_torque_limits(upper, lower, ...)|
+% |copp.PathInstance| is a tracked path; it does not change:
 %
-% Advanced constraints and callbacks:
+% * |dim|, |len|, |s|, |idx_s_start|, and |source| describe its stations.
+% * |generate_constraints(limits)| returns the |Constraints| of a limit set
+%   on all its stations.
+% * |eval(space, s)| evaluates the path and its first three derivatives.
+% * |path_regularity_tol| is the tolerance set by |track|, and
+%   |check_path_regularity| checks a range of stations.
 %
-% * |add_raw_constraint_1st|, |add_raw_constraint_2nd|, and
-%   |add_raw_constraint_3rd| add native path-domain inequalities.
-% * |set_inverse_dynamics(callback)| installs a pointwise MATLAB inverse
-%   dynamics callback for torque constraints.
-% * |clear_inverse_dynamics| restores default point dynamics.
-% * |clear_constraints|, |pop_front_n|, and |pop_back_n| mutate the station
-%   buffer for reuse or receding-horizon workflows.
+% |copp.Constraints| holds the constraint rows that the solvers read:
 %
-% Constraint audits:
+% * |add_limits(limits, instance)| adds the rows of another limit set, or of
+%   a further batch of stations that starts right after the last one.
+% * |append_s(s)| appends strictly increasing stations, and
+%   |add_raw_constraint_1st|, |add_raw_constraint_2nd|, and
+%   |add_raw_constraint_3rd| add path-domain inequalities written by hand.
+% * |pop_front_n|, |pop_back_n|, |pop_front_until|, |pop_back_until|, and
+%   |clear| remove stations for reuse or receding-horizon workflows.
 %
+% Problems take |{instance, constraints}|. You may pass |constraints| alone
+% when no objective uses torque or when you supply |torque_coefficients|
+% to a problem that accepts them. SCP obtains torques from the instance.
+% The |path_regularity_tol| option overrides the instance tolerance for one problem.
+%
+% Limits:
+%
+% * |KinematicLimits().with_component_velocity(max, min)|, and likewise
+%   |with_component_acceleration| and |with_component_jerk|, bound
+%   \(\mathrm{min}_i \le \mathrm{d}^k q_i/\mathrm{d}t^k \le \mathrm{max}_i\)
+%   for \(k = 1, 2, 3\).
+% * |TorqueLimits().with_torque(max, min)| bounds
+%   \(\mathrm{min}_i \le \tau_i \le \mathrm{max}_i\).
+% * |Bound(v)|, |Bound.piecewise(breaks, values)|, |Bound.from_function(f)|,
+%   and |Bound.per_station(M)| give one side of a limit;
+%   |SignedBound(max, min)| and |SignedBound.symmetric(L)| give both sides.
+%
+% Station queries and constraint audits of |PathInstance| and |Constraints|:
+%
+% * |len|, |is_empty|, |idx_s_range|, |s_values|, and |amax_values| describe
+%   the stored stations.
 % * |exceed_topp2(a, ...)| returns the maximum first- and second-order
 %   violations of a TOPP2 profile.
 % * |exceed_topp3(a, b, ...)| or |exceed_topp3(profile, ...)| returns the
@@ -102,11 +145,16 @@
 % * |linear(weight, alpha, beta)| - linear profile objective.
 % * |thermal_energy(weight, normalize)| - torque-energy style objective.
 % * |total_variation_torque(weight, normalize)| - torque total-variation
-%   objective.
+%   objective for COPP2-SOCP and COPP3-SOCP.
 %
 % COPP2 linear objectives use \(\alpha\) length \(s_\mathrm{len}\) and \(\beta\) length
 % \(s_\mathrm{len}-1\). COPP3 linear objectives use node-based \(\alpha\) and \(\beta\) payloads
-% aligned with the third-order profile length.
+% aligned with the third-order profile length. For |thermal_energy| and
+% |total_variation_torque|, COPP2 and COPP3 problems use the inverse dynamics
+% of a |PathInstance| or explicit |torque_coefficients|. To obtain the latter,
+% call |instance.torque_coefficients()| for all stations,
+% |instance.torque_coefficients(first, last)| for a closed interval, or
+% |copp.TorqueCoefficients(first, A, B, G)| for user-supplied matrices.
 
 %% Clarabel options and diagnostics
 % Clarabel-backed solvers share |copp.clarabel.Options| and
@@ -145,8 +193,9 @@
 % |s_to_t|, and |t_to_s| as local aliases for the global profile/interpolation
 % helpers.
 %
-% * |copp.solver.topp3.Problem| - shared third-order descriptor accepted
-%   by TOPP3 and COPP3 facades.
+% * |copp.solver.topp3.Problem| - shared descriptor accepted by TOPP3
+%   solvers. For COPP3, construct the chosen solver's |Problem| subclass
+%   with the objective descriptors.
 % * |copp.solver.topp3_lp.Problem|, |Options|, |Result|, |solve|, and
 %   |solve_expert| - Clarabel/LP TOPP3.
 % * |copp.solver.topp3_socp.Problem|, |Options|, |Result|, |solve|, and
@@ -154,8 +203,16 @@
 % * |copp.solver.copp3_socp.Problem|, |Options|, |Result|, |solve|, and
 %   |solve_expert| - Clarabel/SOCP COPP3.
 %
+% * |copp.solver.scp.ScpSolver|, |ScpOptions|, and |ScpResult| -
+%   sequential convex programming (SCP) over a whole station interval, the
+%   recommended way to solve a third-order problem. Its methods |topp3_lp|,
+%   |topp3_socp|, and |copp3_socp| choose the algorithm of each solve.
+%
 % Third-order Problem classes accept an optional |b_linearization| for
 % adaptive linearization around a solved profile.
+% Every third-order Problem class also accepts an optional |amax_substitute|,
+% which replaces the first-order bounds \(a \le a_\mathrm{max}\) of the problem
+% with one value per station.
 
 %% Interpolation
 % Interpolation helpers convert solver profiles into time-domain samples.
@@ -174,8 +231,8 @@
 %   |Profile3rd|.
 % * |t_to_s_topp3_uniform|, |t_to_s_topp3_samples|, and |t_to_s_topp3| -
 %   third-order time-to-path sampling helpers.
-% * |Profile3rd.force_positive_a(s, ...)| - adjusted profile copy whose
-%   interpolated \(a(s)\) stays strictly positive.
+% * |Profile3rd.force_positive_a(s, ...)| - attempt local repairs of interpolated
+%   \(a(s)\) and return the adjusted profile copy and a success flag.
 
 %% Optional dependencies
 % The core MATLAB binding does not require Symbolic Math Toolbox or CasADi.
@@ -187,7 +244,8 @@
 % |Path.from_parametric| uses the bundled |Jet3| helper and does not require
 % an external automatic-differentiation package.
 
-%% See also
-% |copp.Path|, |copp.Robot|, |copp.Profile3rd|,
+%% See Also
+% |copp.Path|, |copp.Robot|, |copp.LimitSet|,
+% |copp.PathInstance|, |copp.Constraints|, |copp.Profile3rd|,
 % |copp.solver.topp2_ra.solve|, |copp.solver.copp3_socp.solve|,
 % |copp.interpolation.s_to_t_topp2|

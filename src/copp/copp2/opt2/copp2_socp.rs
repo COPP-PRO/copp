@@ -14,7 +14,8 @@
 //! 2. Estimate capacities and assemble standard TOPP2 constraints.
 //! 3. Add COPP2 objective-induced variables/cones ([`Time`](crate::prelude::CoppObjective::Time), [`ThermalEnergy`](crate::prelude::CoppObjective::ThermalEnergy), [`TotalVariationTorque`](crate::prelude::CoppObjective::TotalVariationTorque), [`Linear`](crate::prelude::CoppObjective::Linear)).
 //! 4. Build sparse matrices `A`, `P`, vector `q`, and solve by Clarabel.
-//! 5. Apply status acceptance policy ([`ClarabelOptions::is_allow`](crate::solver::copp2_socp::ClarabelOptions::is_allow)) and extract `a` when allowed.
+//! 5. Check the Clarabel solution with [`ClarabelOptions::is_allow_solution`](crate::solver::copp2_socp::ClarabelOptions::is_allow_solution)
+//!    and extract `a` only if the solution is accepted.
 //!
 //! # API layering
 //! - [`copp2_socp`](crate::solver::copp2_socp::copp2_socp): strict/normal API, returns only accepted `a`.
@@ -28,48 +29,47 @@ use crate::copp::copp2::opt2::ClarabelExpertInfor2nd;
 use crate::copp::copp2::opt2::clarabel_constraints::{
     clarabel_standard_capacity_topp2, clarabel_standard_constraint_topp2,
 };
+#[cfg(any(feature = "c", feature = "cpp", feature = "python", test))]
+use crate::copp::copp2::stable::basic::a_to_b_topp2;
 use crate::copp::{ClarabelOptions, CoppObjective, clarabel_to_copp2_solution};
 use crate::diag::{
-    CoppError, DebugVerboser, SilentVerboser, SummaryVerboser, TraceVerboser, Verboser, Verbosity,
-    format_duration_human,
+    CoppError, NonSilentVerboser, SilentVerboser, Verboser, Verbosity, format_duration_human,
 };
-use crate::robot::robot_core::{Robot, RobotBasic, RobotTorque};
+use crate::math::float::FloatMulAdd;
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::SupportedConeT::{NonnegativeConeT, SecondOrderConeT, ZeroConeT};
 use clarabel::solver::{DefaultSolution, DefaultSolver, IPSolver, SupportedConeT};
-use core::f64;
 use itertools::{Itertools, izip};
-use nalgebra::{DMatrix, DVectorView};
-
-#[cfg(any(feature = "c", feature = "cpp", feature = "python", test))]
-use crate::copp::copp2::stable::basic::a_to_b_topp2;
+use nalgebra::DMatrix;
 
 /// Strict COPP2-SOCP API for production use.
 ///
 /// # Purpose
-/// Use this entry when caller only needs a valid trajectory profile `a` and treats
-/// non-accepted solver statuses as hard failures.
+/// Use this entry point to obtain `a`.
+/// The function returns an error if the solution is rejected.
 ///
 /// # Contract
-/// - Internally calls [`copp2_socp_expert`](crate::solver::copp2_socp::copp2_socp_expert).
-/// - Returns `Ok(a)` **iff** `options.is_allow(solution.status)` is `true`.
-/// - Returns `Err(CoppError::ClarabelSolverStatus(...))` when status is not accepted.
+/// - Uses the same acceptance policy as [`copp2_socp_expert`](crate::solver::copp2_socp::copp2_socp_expert).
+/// - If [`options.is_allow_solution(&solution)`](crate::solver::copp2_socp::ClarabelOptions::is_allow_solution)
+///   returns `true`, the result is `Ok(a)`.
+/// - If the solution is rejected, the result is `Err(CoppError::ClarabelSolverStatus(...))`.
 ///
 /// # Returns
 /// Returns accepted profile `a` for production usage.
 ///
 /// # Errors
-/// Returns [`CoppError`](crate::diag::CoppError) for model/solver failures and when solver status is not accepted.
+/// Returns [`CoppError`](crate::diag::CoppError) if model construction or solving fails, or if the solution is rejected.
 ///
 /// # Notes
 /// For workflows requiring low-level diagnostics (`status`, iterate behavior, residual-related fields in
 /// Clarabel solution), prefer [`copp2_socp_expert`](crate::solver::copp2_socp::copp2_socp_expert).
-pub fn copp2_socp<'a, M: RobotTorque>(
-    problem: &Copp2Problem<'a, M>,
+pub fn copp2_socp(
+    problem: &Copp2Problem<'_>,
     options: &ClarabelOptions,
 ) -> Result<Vec<f64>, CoppError> {
-    let (a_profile, solution) = copp2_socp_expert(problem, options)?;
-    a_profile.ok_or_else(|| CoppError::ClarabelSolverStatus("copp2_socp".into(), solution.status))
+    Ok(copp2_socp_dispatch(problem, options, true)?
+        .result
+        .expect("strict Clarabel dispatch guarantees accepted result"))
 }
 
 /// Expert COPP2-SOCP API with full Clarabel solution exposure.
@@ -80,8 +80,10 @@ pub fn copp2_socp<'a, M: RobotTorque>(
 /// - raw solver result [`DefaultSolution<f64>`](clarabel::solver::DefaultSolution) for post-analysis.
 ///
 /// # Return contract
-/// - `Ok((Some(a), solution))`: status accepted by `options.is_allow(solution.status)`.
-/// - `Ok((None, solution))`: solve finished but status not accepted by policy.
+/// - `Ok((Some(a), solution))` means that
+///   [`options.is_allow_solution(&solution)`](crate::solver::copp2_socp::ClarabelOptions::is_allow_solution)
+///   returned `true`.
+/// - `Ok((None, solution))` means that the solver finished but the solution was rejected.
 /// - `Err(...)`: true runtime failures only (input validation / model build / solver construction).
 ///
 /// # Returns
@@ -91,23 +93,21 @@ pub fn copp2_socp<'a, M: RobotTorque>(
 /// Returns [`CoppError`](crate::diag::CoppError) only for real failures (input, model build, or solver runtime).
 ///
 /// # Contract
-/// - caller must handle `None` profile when status is not accepted;
-/// - acceptance policy is fully controlled by `options.is_allow`.
-///   See [`ClarabelOptions::is_allow`](crate::solver::copp2_socp::ClarabelOptions::is_allow)
-///   for a status-handling example.
+/// Check the returned `Option` to determine whether a profile is available.
+/// For an example, see [`ClarabelOptions::is_allow_solution`](crate::solver::copp2_socp::ClarabelOptions::is_allow_solution).
 ///
 /// # Verbosity behavior
-/// Logging is layered by `options.verbosity()`:
+/// Logging is layered by [`options.verbosity()`](crate::solver::copp2_socp::ClarabelOptions::verbosity):
 /// - [`Silent`](crate::diag::Verbosity::Silent): no algorithm logs;
 /// - [`Summary`](crate::diag::Verbosity::Summary): lifecycle milestones and elapsed time;
 /// - [`Debug`](crate::diag::Verbosity::Debug): assembly-level counters and stage summaries;
 /// - [`Trace`](crate::diag::Verbosity::Trace): fine-grained stage deltas and solver snapshot diagnostics.
-pub fn copp2_socp_expert<'a, M: RobotTorque>(
-    problem: &Copp2Problem<'a, M>,
+pub fn copp2_socp_expert(
+    problem: &Copp2Problem<'_>,
     options: &ClarabelOptions,
 ) -> Result<(Option<Vec<f64>>, DefaultSolution<f64>), CoppError> {
-    let result = copp2_socp_expert_with_info(problem, options)?;
-    Ok((result.result, result.solution))
+    let info = copp2_socp_dispatch(problem, options, false)?;
+    Ok((info.result, info.solution))
 }
 
 /// Expert COPP2-SOCP API with Clarabel solution and linear-solver diagnostics.
@@ -116,53 +116,75 @@ pub fn copp2_socp_expert<'a, M: RobotTorque>(
 /// [`DefaultSolution`](clarabel::solver::DefaultSolution), because Clarabel stores linear solver metadata on the
 /// solver `info` object rather than inside the returned solution.
 ///
-/// Status acceptance follows
-/// [`ClarabelOptions::is_allow`](crate::solver::copp2_socp::ClarabelOptions::is_allow);
-/// see that method for the shared status-handling pattern.
-pub fn copp2_socp_expert_with_info<'a, M: RobotTorque>(
-    problem: &Copp2Problem<'a, M>,
+/// The `result` field contains a profile if [`ClarabelOptions::is_allow_solution`](crate::solver::copp2_socp::ClarabelOptions::is_allow_solution)
+/// accepts the solution. Otherwise it is `None`.
+pub fn copp2_socp_expert_with_info(
+    problem: &Copp2Problem<'_>,
     options: &ClarabelOptions,
 ) -> Result<ClarabelExpertInfor2nd, CoppError> {
+    copp2_socp_dispatch(problem, options, false)
+}
+
+fn copp2_socp_dispatch(
+    problem: &Copp2Problem<'_>,
+    options: &ClarabelOptions,
+    strict: bool,
+) -> Result<ClarabelExpertInfor2nd, CoppError> {
     match options.verbosity() {
-        Verbosity::Silent => copp2_socp_core(problem, (options, SilentVerboser)),
-        Verbosity::Summary => copp2_socp_core(problem, (options, SummaryVerboser::new())),
-        Verbosity::Debug => copp2_socp_core(problem, (options, DebugVerboser::new())),
-        Verbosity::Trace => copp2_socp_core(problem, (options, TraceVerboser::new())),
+        Verbosity::Silent => copp2_socp_run(problem, options, SilentVerboser, strict),
+        level => copp2_socp_run(problem, options, NonSilentVerboser::new(level), strict),
     }
+}
+
+fn copp2_socp_run(
+    problem: &Copp2Problem<'_>,
+    options: &ClarabelOptions,
+    mut verboser: impl Verboser,
+    strict: bool,
+) -> Result<ClarabelExpertInfor2nd, CoppError> {
+    verboser.record_start_time();
+    let len = problem
+        .idx_s_interval
+        .1
+        .saturating_sub(problem.idx_s_interval.0)
+        .saturating_add(1);
+    crate::diag::log_solver_start(&verboser, "copp2_socp", len);
+    let res = copp2_socp_core(problem, options, &verboser);
+    crate::copp::finish_clarabel_solve("copp2_socp", &verboser, strict, res, |info| {
+        (
+            info.result.is_some(),
+            info.solution.status,
+            info.solution.obj_val,
+        )
+    })
 }
 
 /// Core implementation for COPP2-SOCP expert flow.
 ///
-/// # Internal contract
-/// `options_verboser` packs:
-/// - `options`: acceptance policy and Clarabel numerical settings;
-/// - `verboser`: concrete logger implementation chosen by external verbosity dispatch.
-///
 /// # Invariants
 /// - decision-variable layout always starts with contiguous `a[0..=n]`;
 /// - `q_object.len()` is treated as final `n_var` before solver build;
-/// - extracted `a` is produced only through [`clarabel_to_copp2_solution`](crate::solver::copp2_socp::clarabel_to_copp2_solution) when status is accepted.
-fn copp2_socp_core<'a, M: RobotTorque>(
-    problem: &Copp2Problem<'a, M>,
-    options_verboser: (&ClarabelOptions, impl Verboser),
+/// - extracted `a` is produced only through [`clarabel_to_copp2_solution`](crate::solver::copp2_socp::clarabel_to_copp2_solution) when the solution is accepted.
+fn copp2_socp_core(
+    problem: &Copp2Problem<'_>,
+    options: &ClarabelOptions,
+    verboser: &impl Verboser,
 ) -> Result<ClarabelExpertInfor2nd, CoppError> {
-    let (options, mut verboser) = options_verboser;
     let (idx_s_start, idx_s_final) = problem.idx_s_interval;
-    if verboser.is_enabled(Verbosity::Summary) {
-        verboser.record_start_time();
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "\ncopp2_socp started: {} <= idx_s <= {}, objectives = {}, s_len = {}.",
+    if verboser.is_enabled(Verbosity::Debug) {
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
+            "copp2_socp: {} <= idx_s <= {}, objectives = {}, s_len = {}.",
             idx_s_start,
             idx_s_final,
             problem.objectives.len(),
-            problem.s_len()
+            problem.s_len(),
         );
     }
     if verboser.is_enabled(Verbosity::Trace) {
         let settings = options.clarabel_settings();
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: options snapshot -> allow(almost={}, max_iter={}, max_time={}, callback_term={}, insufficient_progress={}), tol_gap_rel={}, tol_feas={}, max_iter={}, verbose={}",
             options.is_allow(clarabel::solver::SolverStatus::AlmostSolved),
             options.is_allow(clarabel::solver::SolverStatus::MaxIterations),
@@ -181,12 +203,12 @@ fn copp2_socp_core<'a, M: RobotTorque>(
     // Step 1. Deal with constraints
     // Step 1.1 Compute the number of constraints
     let (cap_val_std, cap_b_std, cap_cone_std) =
-        clarabel_standard_capacity_topp2(&problem.robot.constraints, problem.idx_s_interval);
+        clarabel_standard_capacity_topp2(problem.constraints, problem.idx_s_interval);
     let (cap_val_obj, cap_b_obj, cap_cone_obj, n_vars) =
-        clarabel_objective_capacity_copp2(n, problem.objectives, problem.robot);
+        clarabel_objective_capacity_copp2(n, problem.objectives, problem.dim());
     if verboser.is_enabled(Verbosity::Debug) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
             "copp2_socp: capacity estimate std(val={cap_val_std}, b={cap_b_std}, cone={cap_cone_std}), obj(val={cap_val_obj}, b={cap_b_obj}, cone={cap_cone_obj}), n_vars={n_vars}."
         );
     }
@@ -198,8 +220,8 @@ fn copp2_socp_core<'a, M: RobotTorque>(
     let mut b = Vec::<f64>::with_capacity(cap_b_std + cap_b_obj);
     let mut cones = Vec::<SupportedConeT<f64>>::with_capacity(cap_cone_std + cap_cone_obj);
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: allocated capacities row/col/val/b/cones <= {}/{}/{}/{}/{}",
             cap_val_std + cap_val_obj,
             cap_val_std + cap_val_obj,
@@ -217,11 +239,11 @@ fn copp2_socp_core<'a, M: RobotTorque>(
     clarabel_standard_constraint_topp2(
         &problem.as_topp2_problem(),
         (&mut row, &mut col, &mut val, &mut b, &mut cones),
-        &verboser,
+        verboser,
     );
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: standard-constraints delta row/col/val/b/cones = +{}/+{}/+{}/+{}/+{}",
             row.len() - row_before_std,
             col.len() - col_before_std,
@@ -244,8 +266,8 @@ fn copp2_socp_core<'a, M: RobotTorque>(
         (&mut row, &mut col, &mut val, &mut b, &mut cones),
     );
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: sqrt-a stage delta row/col/val/b/cones = +{}/+{}/+{}/+{}/+{}, n_var_old={}",
             row.len() - row_before_sqrt,
             col.len() - col_before_sqrt,
@@ -281,8 +303,8 @@ fn copp2_socp_core<'a, M: RobotTorque>(
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), &v| {
                 (mn.min(v), mx.max(v))
             });
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: objective stage delta row/col/val/b/cones/q = +{}/+{}/+{}/+{}/+{}/+{}, q_range=[{}, {}]",
             row.len() - row_before_obj,
             col.len() - col_before_obj,
@@ -295,20 +317,8 @@ fn copp2_socp_core<'a, M: RobotTorque>(
         );
     }
     if verboser.is_enabled(Verbosity::Debug) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "copp2_socp: after objective assembly row={}, col={}, val={}, b={}, cones={}, q={}",
-            row.len(),
-            col.len(),
-            val.len(),
-            b.len(),
-            cones.len(),
-            q_object.len()
-        );
-    }
-    if verboser.is_enabled(Verbosity::Summary) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
             "copp2_socp: ready to solve with row/col/val/b/cones = {}/{}/{}/{}/{} and n_var = {}.",
             row.len(),
             col.len(),
@@ -323,8 +333,8 @@ fn copp2_socp_core<'a, M: RobotTorque>(
     let a_csc = CscMatrix::new_from_triplets(b.len(), n_var, row, col, val);
     let p_object = CscMatrix::<f64>::zeros((n_var, n_var));
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: matrix built with m={}, n={}, A.nnz={}, P.nnz={}",
             b.len(),
             n_var,
@@ -339,33 +349,33 @@ fn copp2_socp_core<'a, M: RobotTorque>(
     solver.solve();
     let linsolver = solver.info.linsolver.clone();
     let solution = solver.solution;
-    if verboser.is_enabled(Verbosity::Summary) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "copp2_socp: solve done, status = {:?}, elapsed = {}.",
+    if verboser.is_enabled(Verbosity::Debug) {
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
+            "copp2_socp: Clarabel status = {:?}, elapsed = {}.",
             solution.status,
             format_duration_human(verboser.elapsed())
         );
     }
     if verboser.is_enabled(Verbosity::Trace) {
         let show = solution.x.len().min(3);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: solution x_len={}, head={:?}",
             solution.x.len(),
             &solution.x[0..show]
         );
     }
-    let a_profile = if options.is_allow(solution.status) {
+    let a_profile = if options.is_allow_solution(&solution) {
         Some(clarabel_to_copp2_solution(problem.s_len(), &solution))
     } else {
         None
     };
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "copp2_socp: allow(status)={}, extracted_profile={}",
-            options.is_allow(solution.status),
+            options.is_allow_solution(&solution),
             if a_profile.is_some() {
                 "Some(a)"
             } else {
@@ -381,10 +391,10 @@ fn copp2_socp_core<'a, M: RobotTorque>(
 }
 
 /// Determine the number of clarabel's capacity for the objective in COPP2.
-fn clarabel_objective_capacity_copp2<M: RobotBasic>(
+fn clarabel_objective_capacity_copp2(
     n: usize,
     objective: &[CoppObjective],
-    robot: &Robot<M>,
+    dim: usize,
 ) -> (usize, usize, usize, usize) {
     let flag_need_eta = objective.iter().any(|obj| {
         matches!(
@@ -400,7 +410,6 @@ fn clarabel_objective_capacity_copp2<M: RobotBasic>(
         (0, 0, 0, n + 1)
     };
     // Step 2. objective function
-    let dim = robot.dim();
     for obj in objective {
         match obj {
             CoppObjective::Time(_) => {
@@ -424,7 +433,7 @@ fn clarabel_objective_capacity_copp2<M: RobotBasic>(
                 capacity_cones += 1;
                 n_vars += dim * n;
             }
-            _ => {}
+            CoppObjective::Linear(..) => {}
         }
     }
     (capacity_val, capacity_b, capacity_cones, n_vars)
@@ -464,6 +473,7 @@ fn clarabel_sqrt_a_copp2(
                 // eta >= 0 on interior nodes
                 // A*x-b = -s = -1*eta[k] <= 0
                 row.extend(b.len()..b.len() + n - 1);
+                #[allow(clippy::range_plus_one)]
                 col.extend((n + 2)..(2 * n + 1));
                 val.resize(val.len() + n - 1, -1.0);
                 b.resize(b.len() + n - 1, 0.0);
@@ -544,9 +554,7 @@ fn clarabel_objective_thermal_energy_copp2(
     // minimize: 2 * weight * \sum (s[k+1]-s[k]) / (eta[k] + eta[k+1]) * (tau[i][k] * normalize[i]) ^ 2
     // Let: \sum_i (tau[i][k] * normalize[i]) ^ 2 / (eta[k] + eta[k+1]) <= 4 * t[k]
     let len = s.len();
-    let mut coeff_a_curr = coeffs_torque.0.clone();
-    let mut coeff_a_next = coeffs_torque.1.clone();
-    let mut coeff_g = coeffs_torque.2.clone();
+    let (coeff_a_curr, coeff_a_next, coeff_g) = coeffs_torque;
     // objective: minimize 8 * weight * \sum (s[k+1]-s[k]) * t[k]
     let weight = 8.0 * weight;
     let n_var_old = q_object.len();
@@ -558,20 +566,8 @@ fn clarabel_objective_thermal_energy_copp2(
     if normalize.len() != dim {
         return false;
     }
-    let normalize = DVectorView::from_slice(normalize, dim);
-    for mut col in coeff_a_curr.column_iter_mut() {
-        col.component_mul_assign(&normalize);
-    }
-    for mut col in coeff_a_next.column_iter_mut() {
-        col.component_mul_assign(&normalize);
-    }
-    for mut col in coeff_g.column_iter_mut() {
-        col.component_mul_assign(&normalize);
-    }
-    // Now: tau[i][k] * normalize[i] = coeff_a_curr[i][k] * a[k] + coeff_a_next[i][k] * a[k+1] + coeff_g[i][k]
-
     // (eta[k] + eta[k+1] - t[k])^2 + \sum_i (tau[i][k] * normalize[i]) ^ 2 <= (eta[k] + eta[k+1] + t[k])^2
-    // -A*x+b = s = [eta[k] + eta[k+1] + t[k], eta[k] + eta[k+1] - t[k], tau[0][k] * normalize[0], tau[1][k] * normalize[1], ...] \in SOC
+    // -A*x+b = s = [eta[k] + eta[k+1] + t[k], eta[k] + eta[k+1] - t[k], -tau[0][k] * normalize[0], -tau[1][k] * normalize[1], ...] \in SOC
     for (k, (col_a_curr, col_a_next, col_g)) in izip!(
         coeff_a_curr.column_iter(),
         coeff_a_next.column_iter(),
@@ -589,14 +585,17 @@ fn clarabel_objective_thermal_energy_copp2(
         col.extend([len + k, len + k + 1, n_var_old + k]);
         val.extend([-1.0, -1.0, 1.0]);
         b.push(0.0);
-        // tau[i][k] * normalize[i] = col_a_curr[i] * x[k] + col_a_next[i] * x[k+1] + col_g[i]
-        for (&v_a_curr, &v_a_next, &v_g) in
-            izip!(col_a_curr.iter(), col_a_next.iter(), col_g.iter())
-        {
+        // tau[i][k] * normalize[i] = (col_a_curr[i] * x[k] + col_a_next[i] * x[k+1] + col_g[i]) * normalize[i]
+        for (&v_a_curr, &v_a_next, &v_g, &norm_i) in izip!(
+            col_a_curr.iter(),
+            col_a_next.iter(),
+            col_g.iter(),
+            normalize.iter()
+        ) {
             row.resize(row.len() + 2, b.len());
             col.extend([k, k + 1]);
-            val.extend([v_a_curr, v_a_next]);
-            b.push(v_g);
+            val.extend([v_a_curr * norm_i, v_a_next * norm_i]);
+            b.push(-(v_g * norm_i));
         }
     }
     cones.resize(cones.len() + len - 1, SecondOrderConeT(dim + 2));
@@ -617,33 +616,13 @@ fn clarabel_objective_tv_torque_copp2(
     let (row, col, val, b, cones, q_object) = objective_constraints;
     // minimize: weight * \sum |tau[i][k+1]-tau[i][k]| * normalize[i]
     // Let: |tau[i][k+1]-tau[i][k]| * normalize[i] <= t[i][k]
-    let mut coeff_a_curr = coeffs_torque.0.clone();
-    let mut coeff_a_next = coeffs_torque.1.clone();
-    let mut coeff_g = coeffs_torque.2.clone();
+    let (coeff_a_curr, coeff_a_next, coeff_g) = coeffs_torque;
     let dim = coeff_a_curr.nrows();
     if normalize.len() != dim {
         return false;
     }
-    // tau[i][k] = coeff_a_curr[i][k] * a[k] + coeff_a_next[i][k] * a[k+1] + coeff_g[i][k]
-    let normalize = DVectorView::from_slice(normalize, dim);
-    for mut col in coeff_a_curr.column_iter_mut() {
-        col.component_mul_assign(&normalize);
-    }
-    for mut col in coeff_a_next.column_iter_mut() {
-        col.component_mul_assign(&normalize);
-    }
-    for mut col in coeff_g.column_iter_mut() {
-        col.component_mul_assign(&normalize);
-    }
-    // Now: tau[i][k] * normalize[i] = coeff_a_curr[i][k] * a[k] + coeff_a_next[i][k] * a[k+1] + coeff_g[i][k]
-    // (tau[i][k+1]-tau[i][k]) * normalize[i] = (coeff_a_curr[i][k+1] * a[k+1] + coeff_a_next[i][k+1] * a[k+2] + coeff_g[i][k+1]) - (coeff_a_curr[i][k] * a[k] + coeff_a_next[i][k] * a[k+1] + coeff_g[i][k])
-    // = -coeff_a_curr[i][k] * a[k] + (coeff_a_curr[i][k+1] - coeff_a_next[i][k]) * a[k+1] + coeff_a_next[i][k+1] * a[k+2] + (coeff_g[i][k+1] - coeff_g[i][k])
 
     let n_b_old = b.len();
-    // A*x-b = -s = -coeff_a_curr[i][k] * a[k] + (coeff_a_curr[i][k+1] - coeff_a_next[i][k]) * a[k+1] + coeff_a_next[i][k+1] * a[k+2] + (coeff_g[i][k+1] - coeff_g[i][k]) - t[i][k] <= 0
-    // A*x-b = -s = coeff_a_curr[i][k] * a[k] - (coeff_a_curr[i][k+1] - coeff_a_next[i][k]) * a[k+1] - coeff_a_next[i][k+1] * a[k+2] - (coeff_g[i][k+1] - coeff_g[i][k]) - t[i][k] <= 0
-    let mut buffer0 = vec![0.0; dim];
-    let mut buffer1 = vec![0.0; dim];
     for (k, ((col_a_curr, col_b_curr, col_g_curr), (col_a_next, col_b_next, col_g_next))) in izip!(
         coeff_a_curr.column_iter(),
         coeff_a_next.column_iter(),
@@ -652,41 +631,30 @@ fn clarabel_objective_tv_torque_copp2(
     .tuple_windows()
     .enumerate()
     {
-        // dtau[i] * normalize[i] = -col_a_curr[i] * a[k] + (col_a_next[i] - col_b_curr[i]) * a[k+1] + col_b_next[i] * a[k+2] + (col_g_next[i] - col_g_curr[i])
-        buffer0.clear();
-        buffer1.clear();
-        buffer0.extend(
-            col_a_next
-                .iter()
-                .zip(col_b_curr.iter())
-                .map(|(&v_a_next, &v_b_curr)| v_b_curr - v_a_next),
-        );
-        buffer1.extend(
-            col_g_curr
-                .iter()
-                .zip(col_g_next.iter())
-                .map(|(&v_g_curr, &v_g_next)| v_g_curr - v_g_next),
-        );
-        // dtau[i] * normalize[i] = -col_a_curr[i] * a[k] + buffer0[i] * a[k+1] + col_b_next[i] * a[k+2] + buffer1[i]
-
         let n_var_old = q_object.len();
-        for (i, (&v0, &v1, &v_a_curr, &v_b_next)) in izip!(
-            buffer0.iter(),
-            buffer1.iter(),
+        for (
+            i,
+            (&v_a_curr, &v_b_curr, &v_g_curr, &v_a_next, &v_b_next, &v_g_next, &norm_i),
+        ) in izip!(
             col_a_curr.iter(),
-            col_b_next.iter()
+            col_b_curr.iter(),
+            col_g_curr.iter(),
+            col_a_next.iter(),
+            col_b_next.iter(),
+            col_g_next.iter(),
+            normalize.iter()
         )
         .enumerate()
         {
-            // -col_a_curr[i] * a[k] + buffer0[i] * a[k+1] + col_b_next[i] * a[k+2] + buffer1[i] <= t[i][k]
-            // A*x-b = -s = -col_a_curr[i] * a[k] + buffer0[i] * a[k+1] + col_b_next[i] * a[k+2] + buffer1[i] - t[i][k] <= 0
+            let v_a_curr = v_a_curr * norm_i;
+            let v0 = v_a_next * norm_i - v_b_curr * norm_i;
+            let v_b_next = v_b_next * norm_i;
+            let v1 = v_g_curr * norm_i - v_g_next * norm_i;
             row.resize(row.len() + 4, b.len());
             col.extend([k, k + 1, k + 2, n_var_old + i]);
             val.extend([-v_a_curr, v0, v_b_next, -1.0]);
             b.push(v1);
 
-            // -(-col_a_curr[i] * a[k] + buffer0[i] * a[k+1] + col_b_next[i] * a[k+2]) <= t[i][k]
-            // A*x-b = -s = -(-col_a_curr[i] * a[k] + buffer0[i] * a[k+1] + col_b_next[i] * a[k+2]) - t[i][k] <= 0
             row.resize(row.len() + 4, b.len());
             col.extend([k, k + 1, k + 2, n_var_old + i]);
             val.extend([v_a_curr, -v0, -v_b_next, -1.0]);
@@ -715,7 +683,7 @@ fn clarabel_objective_linear_copp2(
     // weight * \sum alpha[k]*a[k] + 0.5 * beta[k]*(a[k+1]-a[k])/(s[k+1]-s[k])
     for (va, q) in alpha.iter().zip(q_object.iter_mut()) {
         // weight * \sum alpha[k]*a[k]
-        *q += weight * va;
+        *q = weight.madd(*va, *q);
     }
     for (s_pair, vb, q_curr) in izip!(s.windows(2), beta.iter(), q_object.iter_mut()) {
         // weight * \sum 0.5 * beta[k]*(a[k+1]-a[k])/(s[k+1]-s[k])
@@ -728,13 +696,12 @@ fn clarabel_objective_linear_copp2(
     true
 }
 
-fn clarable_objective_copp2<M: RobotTorque>(
-    problem: &Copp2Problem<M>,
+fn clarable_objective_copp2(
+    problem: &Copp2Problem,
     objective_constraints: ObjConsClarabel,
 ) -> Result<(), CoppError> {
     let (row, col, val, b, cones, q_object) = objective_constraints;
     let s = problem
-        .robot
         .constraints
         .s_vec(problem.idx_s_interval.0, problem.idx_s_interval.1 + 1)?;
     let coeffs_torque = if problem.objectives.iter().any(|obj| {
@@ -744,7 +711,7 @@ fn clarable_objective_copp2<M: RobotTorque>(
         )
     }) {
         // shape: (dim, n) since there are n+1 a and n b.
-        problem.robot.torque2_coeff_a(
+        problem.torque2_coeff_a(
             problem.idx_s_interval.0,
             problem.idx_s_interval.1 - problem.idx_s_interval.0,
         )?
@@ -808,36 +775,30 @@ fn clarable_objective_copp2<M: RobotTorque>(
 
 /// Compute the objective value for COPP2 optimization.
 #[cfg(any(feature = "c", feature = "cpp", feature = "python", test))]
-pub(crate) fn objective_value_copp2_opt<M: RobotTorque>(
-    robot: &Robot<M>,
+pub(crate) fn objective_value_copp2_opt(
+    problem: &Copp2Problem<'_>,
     start_idx_s: usize,
     objective: &[CoppObjective],
     a_profile: &[f64],
-) -> (f64, Vec<f64>) {
-    let Ok(s) = robot
-        .constraints
-        .s_vec(start_idx_s, start_idx_s + a_profile.len())
-    else {
-        return (f64::INFINITY, vec![0.0; objective.len()]);
-    };
+) -> Result<(f64, Vec<f64>), CoppError> {
+    let idx_s_end = start_idx_s
+        .checked_add(a_profile.len())
+        .ok_or_else(|| CoppError::InvalidInput("copp2_socp".into(), "station index overflow".into()))?;
+    let s = problem.constraints.s_vec(start_idx_s, idx_s_end)?;
     if a_profile.len() != s.len() {
-        return (f64::INFINITY, vec![0.0; objective.len()]);
+        return Err(CoppError::InvalidInput(
+            "copp2_socp".into(),
+            "profile length does not match station grid".into(),
+        ));
     }
-    let Ok(b_profile) = a_to_b_topp2(&s, a_profile) else {
-        return (f64::INFINITY, vec![0.0; objective.len()]);
-    };
+    let b_profile = a_to_b_topp2(&s, a_profile)?;
     let torque = if objective.iter().any(|obj| {
         matches!(
             obj,
             CoppObjective::ThermalEnergy(_, _) | CoppObjective::TotalVariationTorque(_, _)
         )
     }) {
-        let torque_result =
-            robot.get_torque_with_ab(&a_profile[0..a_profile.len() - 1], &b_profile, start_idx_s);
-        match torque_result {
-            Ok(torque) => torque,
-            _ => return (f64::INFINITY, vec![0.0; objective.len()]),
-        }
+        problem.torque_with_ab(&a_profile[0..a_profile.len() - 1], &b_profile, start_idx_s)?
     } else {
         DMatrix::<f64>::zeros(0, 0)
     };
@@ -858,27 +819,27 @@ pub(crate) fn objective_value_copp2_opt<M: RobotTorque>(
             CoppObjective::Time(weight) => {
                 let obj_here = objective_value_time_copp2(&s, &a_sqrt);
                 obj_val.push(obj_here);
-                obj_val_total += weight * obj_here;
+                obj_val_total = weight.madd(obj_here, obj_val_total);
             }
             CoppObjective::ThermalEnergy(weight, normalize) => {
                 let obj_here =
                     objective_value_thermal_energy_copp2(&s, &a_sqrt, &torque, normalize);
                 obj_val.push(obj_here);
-                obj_val_total += weight * obj_here;
+                obj_val_total = weight.madd(obj_here, obj_val_total);
             }
             CoppObjective::TotalVariationTorque(weight, normalize) => {
                 let obj_here = objective_value_tv_torque_copp2(&torque, normalize);
                 obj_val.push(obj_here);
-                obj_val_total += weight * obj_here;
+                obj_val_total = weight.madd(obj_here, obj_val_total);
             }
             CoppObjective::Linear(weight, alpha, beta) => {
                 let obj_here = objective_value_linear_copp2(&s, a_profile, alpha, beta);
                 obj_val.push(obj_here);
-                obj_val_total += weight * obj_here;
+                obj_val_total = weight.madd(obj_here, obj_val_total);
             }
         }
     }
-    (obj_val_total, obj_val)
+    Ok((obj_val_total, obj_val))
 }
 
 /// Compute the time value in COPP2 optimization.
@@ -910,9 +871,11 @@ fn objective_value_thermal_energy_copp2(
     {
         let mut sum = 0.0;
         for (torque, normal) in torque_col.iter().zip(normalize.iter()) {
-            sum += (torque * normal).powi(2);
+            let normalized_torque = torque * normal;
+            sum = normalized_torque.madd(normalized_torque, sum);
         }
-        objective += (s_pair[1] - s_pair[0]) / (a_sqrt_pair[0] + a_sqrt_pair[1]) * sum;
+        objective =
+            ((s_pair[1] - s_pair[0]) / (a_sqrt_pair[0] + a_sqrt_pair[1])).madd(sum, objective);
     }
     2.0 * objective
 }
@@ -929,7 +892,7 @@ fn objective_value_tv_torque_copp2(torque: &DMatrix<f64>, normalize: &[f64]) -> 
             torque_col_next.iter(),
             normalize.iter()
         ) {
-            objective += (torque_next - torque_prev).abs() * normal;
+            objective = (torque_next - torque_prev).abs().madd(*normal, objective);
         }
     }
     objective
@@ -944,7 +907,7 @@ fn objective_value_linear_copp2(s: &[f64], a_profile: &[f64], alpha: &[f64], bet
     let mut objective = 0.0;
     for (a_curr, alpha_curr) in a_profile.iter().zip(alpha.iter()) {
         // alpha[k]*a[k]
-        objective += a_curr * alpha_curr;
+        objective = a_curr.madd(*alpha_curr, objective);
     }
     for (a_pair, s_pair, beta_curr) in izip!(a_profile.windows(2), s.windows(2), beta.iter()) {
         // 0.5*beta[k]*(a[k+1]-a[k])/(s[k+1]-s[k])
@@ -956,17 +919,17 @@ fn objective_value_linear_copp2(s: &[f64], a_profile: &[f64], alpha: &[f64], bet
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::copp::constraints::Constraints;
     use crate::copp::copp2::stable::basic::{
         Copp2ProblemBuilder, Topp2ProblemBuilder, s_to_t_topp2,
     };
     use crate::copp::copp2::stable::reach_set2::{ReachSet2Options, ReachSet2OptionsBuilder};
     use crate::copp::copp2::stable::topp2_ra::topp2_ra;
     use crate::copp::{ClarabelOptions, ClarabelOptionsBuilder};
-    use crate::path::{
-        Path, SplineConfig, add_symmetric_axial_limits_for_test, lissajous_path_for_test,
-    };
-    use crate::robot::demo::Plannar2LinkEnd;
-    use crate::robot::robot_core::Robot;
+    use crate::path::{Path, SplineConfig, lissajous_path_for_test, symmetric_limits_for_test};
+    use crate::robot::test_models::Plannar2LinkEnd;
+    use crate::robot::test_models::config_rows;
+    use crate::robot::{Dynamics, KinematicLimits, LimitSet, PointMass, Robot, TorqueLimits};
     use core::panic;
     use nalgebra::DMatrix;
     use std::time::Instant;
@@ -977,8 +940,6 @@ mod tests {
         run_test_copp2_socp_only_time_repeated(1, false)
     }
 
-    /// Conditions: release, --include-ignored, CPU = Intel(R) Core(TM) Ultra 9 285K.
-    /// Average 100 experiments: tc_ra = 0.2005 ms, tc_lp = 29.7361 ms, tc_qp = 166.5122 ms, tf_ra = 4.766745, tf_lp = 4.766745, tf_qp = 4.766735
     #[test]
     #[ignore = "slow"]
     fn test_copp2_socp_only_time_robust() -> Result<(), CoppError> {
@@ -1002,16 +963,15 @@ mod tests {
         let n: usize = 6;
         let s: Vec<f64> = (0..n).map(|k| k as f64).collect();
         let amax = vec![1.0; n];
-        let mut robot = Robot::with_capacity(1usize, n);
-        robot.with_s(&s)?;
-        robot.constraints.with_constraint_1order(&amax, 0)?;
+        let mut constraints = Constraints::with_capacity(n).unwrap();
+        constraints.with_s(&s)?.with_constraint_1order(&amax, 0)?;
 
-        // Maximize sum(a) between two boundary states at full speed, a = amax = 1.
+        // Maximize sum(a) between two boundary states at full parameter speed, a = amax = 1.
         let alpha = vec![-1.0; n];
         let beta = vec![0.0; n - 1];
         let objectives = [CoppObjective::Linear(1.0, &alpha, &beta)];
         let problem =
-            Copp2ProblemBuilder::new(&robot, (0, n - 1), (1.0, 1.0), &objectives).build()?;
+            Copp2ProblemBuilder::new(&constraints, (0, n - 1), (1.0, 1.0), &objectives).build()?;
         let options = ClarabelOptionsBuilder::new()
             .allow_almost_solved(true)
             .build()?;
@@ -1060,14 +1020,21 @@ mod tests {
                 0.0,
                 1.0,
             )?;
-            let mut robot = Robot::with_capacity(DIM, n);
-            robot
-                .with_s(s.as_slice())?
-                .with_q_from_path_2nd(&path, 0, n)?
-                .with_axial_velocity((limit_max.as_slice(), n), (limit_min.as_slice(), n), 0)?
-                .with_axial_acceleration((limit_max.as_slice(), n), (limit_min.as_slice(), n), 0)?;
-            let problem =
-                Copp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0), &objectives).build()?;
+            let robot = Robot::new(DIM)?.with_dynamics(PointMass::new(DIM))?;
+            let instance = robot.track(robot.config(), path, s.as_slice())?;
+            let constraints = config_rows(
+                &instance,
+                KinematicLimits::new()
+                    .with_component_velocity(limit_max, limit_min)
+                    .with_component_acceleration(limit_max, limit_min),
+            )?;
+            let problem = Copp2ProblemBuilder::new(
+                (&instance, &constraints),
+                (0, n - 1),
+                (0.0, 0.0),
+                &objectives,
+            )
+            .build()?;
             let (a, solution) = copp2_socp_expert(&problem, &options)?;
             assert!(
                 a.is_some() && solution.r_prim <= 1e-6,
@@ -1100,14 +1067,14 @@ mod tests {
         let path = Path::from_waypoints_interpolating(&waypoints, SplineConfig::default())?;
         let s = DMatrix::<f64>::from_fn(1, n, |_, j| j as f64 / (n - 1) as f64);
 
-        let mut robot = Robot::with_capacity(dim, n);
-        robot
-            .with_s(&s.as_view())?
-            .with_q_from_path_2nd(&path, 0, n)?;
-        add_symmetric_axial_limits_for_test(&mut robot, 10.0, 50.0, None)?;
+        let robot = Robot::new(dim)?.with_dynamics(PointMass::new(dim))?;
         let torque_max = vec![1.0e6; dim];
         let torque_min = vec![-1.0e6; dim];
-        robot.with_axial_torque((torque_max.as_slice(), n), (torque_min.as_slice(), n), 0)?;
+        let instance = robot.track(robot.config(), path, s.as_slice())?;
+        let mut limits = LimitSet::new(&robot);
+        limits.add_kinematic(robot.config(), symmetric_limits_for_test(10.0, 50.0, None))?;
+        limits.add_dynamic(TorqueLimits::new().with_torque(torque_max, torque_min))?;
+        let constraints = instance.generate_constraints(&limits)?;
 
         let normalize = vec![1.0; dim];
         let options = ClarabelOptionsBuilder::new()
@@ -1118,9 +1085,13 @@ mod tests {
             CoppObjective::Time(1.0),
             CoppObjective::ThermalEnergy(1.0, &normalize),
         ];
-        let problem_thermal =
-            Copp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0), &objectives_thermal)
-                .build()?;
+        let problem_thermal = Copp2ProblemBuilder::new(
+            (&instance, &constraints),
+            (0, n - 1),
+            (0.0, 0.0),
+            &objectives_thermal,
+        )
+        .build()?;
         let a_thermal = copp2_socp(&problem_thermal, &options)?;
         let (t_final_thermal, _) = s_to_t_topp2(s.as_slice(), &a_thermal, 0.0)?;
 
@@ -1128,11 +1099,16 @@ mod tests {
             CoppObjective::Time(1.0),
             CoppObjective::TotalVariationTorque(1.0, &normalize),
         ];
-        let problem_tv =
-            Copp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0), &objectives_tv).build()?;
+        let problem_tv = Copp2ProblemBuilder::new(
+            (&instance, &constraints),
+            (0, n - 1),
+            (0.0, 0.0),
+            &objectives_tv,
+        )
+        .build()?;
         let a_tv = copp2_socp(&problem_tv, &options)?;
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "COPP2-SOCP Rust bindings parity test: t_final_thermal={:.17}, thermal.len={}, tv.len={}",
             t_final_thermal,
@@ -1143,13 +1119,6 @@ mod tests {
         Ok(())
     }
 
-    /// Conditions: release, --include-ignored, CPU = Intel(R) Core(TM) Ultra 9 285K.
-    /// Average 100 experiments:
-    //  Case 0: tc=161.691ms, obj=[4.824561313613876, 2576.8873693126284, 71.69242263342399, -1.048938713665848e-14]
-    //  Case 1: tc=200.959ms, obj=[4.830121022357044, 2576.928260526994, 66.14588916597324, -7.651101974204267e-15]
-    //  Case 2: tc=218.223ms, obj=[4.830230167437296, 2576.9529624501106, 66.12305109242398, -1.09470765785602e-14]
-    //  Case 3: tc=93.588ms, obj=[361.45110144118144, 194870.1172166501, 48.05756488144189, 9.743247875171334e-16]
-    //  Case 4: tc=164.505ms, obj=[4.824561266838617, 2576.887346690997, 71.69241993761281, 2.7478852526741092e-14]
     #[test]
     #[ignore = "slow"]
     fn test_copp2_socp_robust() -> Result<(), CoppError> {
@@ -1175,16 +1144,14 @@ mod tests {
 
         for i_exp in 0..n_exp {
             let n: usize = 1000;
-            let mut robot = Robot::with_capacity(Plannar2LinkEnd::new(1.0, 1.0, 1.0, 1.0), n);
+            let robot = Robot::new(2)?.with_dynamics(Plannar2LinkEnd::new(1.0, 1.0, 1.0, 1.0))?;
             let dim = robot.dim();
 
             let mut rng = rand::rng();
             let (s, path, omega, phi) =
                 lissajous_path_for_test(dim, n, &mut rng).expect("random range is valid");
-            robot
-                .with_s(&s.as_view())?
-                .with_q_from_path_2nd(&path, 0, n)?;
-            add_symmetric_axial_limits_for_test(&mut robot, 1.0, 1.0, None)?;
+            let instance = robot.track(robot.config(), path, s.as_slice())?;
+            let constraints = config_rows(&instance, symmetric_limits_for_test(1.0, 1.0, None))?;
 
             // Test different objectives in COPP2 optimization
             let objectives_test = [
@@ -1195,21 +1162,22 @@ mod tests {
             ];
             let a_feasible = vec![0.0; n];
 
-            // Case 0: Time only
+            // Case 0: Time only. The problem is built with every objective of
+            // the test, so it holds the torque coefficients later cases read.
             let mut copp2_problem = Copp2ProblemBuilder::new(
-                &robot,
+                (&instance, &constraints),
                 (0, n - 1),
                 (0.0, 0.0),
-                &[CoppObjective::Time(1.0)],
+                &objectives_test,
             )
             .build()?;
+            copp2_problem.objectives = &[CoppObjective::Time(1.0)];
             let start = Instant::now();
             let mut a_case0 = copp2_socp(&copp2_problem, &options_socp)?;
             let tc_copp2_case0 = start.elapsed().as_secs_f64() * 1E3;
-            robot
-                .constraints
-                .project_to_feasible_topp2(&mut a_case0, &a_feasible, 0)?;
-            let (_, obj_case0) = objective_value_copp2_opt(&robot, 0, &objectives_test, &a_case0);
+            constraints.project_to_feasible_topp2(&mut a_case0, &a_feasible, 0)?;
+            let (_, obj_case0) =
+                objective_value_copp2_opt(&copp2_problem, 0, &objectives_test, &a_case0)?;
 
             // Case 1: Time and ThermalEnergy
             let obj_case1 = [
@@ -1220,32 +1188,31 @@ mod tests {
             let start = Instant::now();
             let mut a_case1 = copp2_socp(&copp2_problem, &options_socp)?;
             let tc_copp2_case1 = start.elapsed().as_secs_f64() * 1E3;
-            robot
-                .constraints
-                .project_to_feasible_topp2(&mut a_case1, &a_feasible, 0)?;
-            let (_, obj_case1) = objective_value_copp2_opt(&robot, 0, &objectives_test, &a_case1);
+            constraints.project_to_feasible_topp2(&mut a_case1, &a_feasible, 0)?;
+            let (_, obj_case1) =
+                objective_value_copp2_opt(&copp2_problem, 0, &objectives_test, &a_case1)?;
             if obj_case1[0] < obj_case0[0] - 1E-3 || obj_case1[1] - 1E-3 > obj_case0[1] {
                 let (tf_case0, _) = s_to_t_topp2(s.as_slice(), &a_case0, 0.0)?;
                 let (tf_case1, _) = s_to_t_topp2(s.as_slice(), &a_case1, 0.0)?;
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "omega = {omega:?}\nphi = {phi:?}"
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 0: obj_time = {:.6}, obj_thermal_energy = {:.6}, tf = {:.6}",
                     obj_case0[0],
                     obj_case0[1],
                     tf_case0
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 1: obj_time = {:.6}, obj_thermal_energy = {:.6}, tf = {:.6}",
                     obj_case1[0],
                     obj_case1[1],
                     tf_case1
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Interesting... Cases 0 and 1"
                 );
@@ -1260,28 +1227,27 @@ mod tests {
             let start = Instant::now();
             let mut a_case2 = copp2_socp(&copp2_problem, &options_socp)?;
             let tc_copp2_case2 = start.elapsed().as_secs_f64() * 1E3;
-            robot
-                .constraints
-                .project_to_feasible_topp2(&mut a_case2, &a_feasible, 0)?;
-            let (_, obj_case2) = objective_value_copp2_opt(&robot, 0, &objectives_test, &a_case2);
+            constraints.project_to_feasible_topp2(&mut a_case2, &a_feasible, 0)?;
+            let (_, obj_case2) =
+                objective_value_copp2_opt(&copp2_problem, 0, &objectives_test, &a_case2)?;
             if obj_case2[0] < obj_case1[0] - 1E-3 || obj_case2[1] - 1E-3 > obj_case1[1] {
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "omega = {omega:?}\nphi = {phi:?}"
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 1: obj_time = {:.6}, obj_thermal_energy = {:.6}",
                     obj_case1[0],
                     obj_case1[1]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 2: obj_time = {:.6}, obj_thermal_energy = {:.6}",
                     obj_case2[0],
                     obj_case2[1]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Interesting... Cases 1 and 2"
                 );
@@ -1296,30 +1262,29 @@ mod tests {
             let start = Instant::now();
             let mut a_case3 = copp2_socp(&copp2_problem, &options_socp)?;
             let tc_copp2_case3 = start.elapsed().as_secs_f64() * 1E3;
-            robot
-                .constraints
-                .project_to_feasible_topp2(&mut a_case3, &a_feasible, 0)?;
-            let (_, obj_case3) = objective_value_copp2_opt(&robot, 0, &objectives_test, &a_case3);
+            constraints.project_to_feasible_topp2(&mut a_case3, &a_feasible, 0)?;
+            let (_, obj_case3) =
+                objective_value_copp2_opt(&copp2_problem, 0, &objectives_test, &a_case3)?;
             if obj_case3[1] < obj_case1[1] - 1E-3 || obj_case3[2] - 1E-3 > obj_case1[2] {
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "omega = {omega:?}\nphi = {phi:?}"
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 1: obj_time = {:.6}, obj_thermal_energy = {:.6}, obj_total_variation_torque = {:.6}",
                     obj_case1[0],
                     obj_case1[1],
                     obj_case1[2]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 3: obj_time = {:.6}, obj_thermal_energy = {:.6}, obj_total_variation_torque = {:.6}",
                     obj_case3[0],
                     obj_case3[1],
                     obj_case3[2]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Interesting... Cases 1 and 3"
                 );
@@ -1334,61 +1299,60 @@ mod tests {
             let start = Instant::now();
             let mut a_case4 = copp2_socp(&copp2_problem, &options_socp)?;
             let tc_copp2_case4 = start.elapsed().as_secs_f64() * 1E3;
-            robot
-                .constraints
-                .project_to_feasible_topp2(&mut a_case4, &a_feasible, 0)?;
-            let (_, obj_case4) = objective_value_copp2_opt(&robot, 0, &objectives_test, &a_case4);
+            constraints.project_to_feasible_topp2(&mut a_case4, &a_feasible, 0)?;
+            let (_, obj_case4) =
+                objective_value_copp2_opt(&copp2_problem, 0, &objectives_test, &a_case4)?;
             if obj_case4[1] < obj_case1[1] - 1E-3 || obj_case4[3] - 1E-3 > obj_case1[3] {
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "omega = {omega:?}\nphi = {phi:?}"
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 1: obj_time = {:.6}, obj_thermal_energy = {:.6}, obj_linear = {:.6}",
                     obj_case1[0],
                     obj_case1[1],
                     obj_case1[3]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 4: obj_time = {:.6}, obj_thermal_energy = {:.6}, obj_linear = {:.6}",
                     obj_case4[0],
                     obj_case4[1],
                     obj_case4[3]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Interesting... Cases 1 and 4"
                 );
             }
             if obj_case4[2] < obj_case2[2] - 1E-3 || obj_case4[3] - 1E-3 > obj_case2[3] {
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "omega = {omega:?}\nphi = {phi:?}"
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 2: obj_time = {:.6}, obj_total_variation_torque = {:.6}, obj_linear = {:.6}",
                     obj_case2[0],
                     obj_case2[2],
                     obj_case2[3]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Case 4: obj_time = {:.6}, obj_total_variation_torque = {:.6}, obj_linear = {:.6}",
                     obj_case4[0],
                     obj_case4[2],
                     obj_case4[3]
                 );
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Interesting... Cases 2 and 4"
                 );
             }
 
             if flag_print_step {
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Exp #{}:\n Case 0: tc={:.3}ms, obj={:?}\n Case 1: tc={:.3}ms, obj={:?}\n Case 2: tc={:.3}ms, obj={:?}\n Case 3: tc={:.3}ms, obj={:?}\n Case 4: tc={:.3}ms, obj={:?}",
                     i_exp + 1,
@@ -1427,7 +1391,7 @@ mod tests {
             obj_sum_case4[i] /= n_exp as f64;
         }
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "Average {} experiments:\n Case 0: tc={:.3}ms, obj={:?}\n Case 1: tc={:.3}ms, obj={:?}\n Case 2: tc={:.3}ms, obj={:?}\n Case 3: tc={:.3}ms, obj={:?}\n Case 4: tc={:.3}ms, obj={:?}",
             n_exp,
@@ -1455,18 +1419,17 @@ mod tests {
         options_socp: &ClarabelOptions,
     ) -> Result<(f64, f64, f64, f64, f64, f64), CoppError> {
         let n: usize = 1000;
-        let mut robot = Robot::with_capacity(Plannar2LinkEnd::new(1.0, 1.0, 1.0, 1.0), n);
+        let robot = Robot::new(2)?.with_dynamics(Plannar2LinkEnd::new(1.0, 1.0, 1.0, 1.0))?;
         let dim = robot.dim();
 
         let mut rng = rand::rng();
         let (s, path, omega, phi) =
             lissajous_path_for_test(dim, n, &mut rng).expect("random range is valid");
-        robot
-            .with_s(&s.as_view())?
-            .with_q_from_path_2nd(&path, 0, n)?;
-        add_symmetric_axial_limits_for_test(&mut robot, 1.0, 1.0, None)?;
+        let instance = robot.track(robot.config(), path, s.as_slice())?;
+        let constraints = config_rows(&instance, symmetric_limits_for_test(1.0, 1.0, None))?;
 
-        let topp2_problem = Topp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0)).build()?;
+        let topp2_problem =
+            Topp2ProblemBuilder::new((&instance, &constraints), (0, n - 1), (0.0, 0.0)).build()?;
         let start = Instant::now();
         let a_ra = topp2_ra(&topp2_problem, options_ra)?;
         let tc_ra = start.elapsed().as_secs_f64() * 1E3;
@@ -1478,7 +1441,8 @@ mod tests {
             &vec![0.0; n - 1],
         )];
         let mut copp2_problem =
-            Copp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0), &obj1).build()?;
+            Copp2ProblemBuilder::new((&instance, &constraints), (0, n - 1), (0.0, 0.0), &obj1)
+                .build()?;
         let start = Instant::now();
         let a_lp = copp2_socp(&copp2_problem, options_socp)?;
         let tc_lp = start.elapsed().as_secs_f64() * 1E3;
@@ -1491,7 +1455,7 @@ mod tests {
         let (tf_qp, _) = s_to_t_topp2(s.as_slice(), &a_qp, 0.0)?;
 
         if (tf_lp - tf_ra).abs() > 1e-3 || (tf_qp - tf_ra).abs() > 1e-3 {
-            crate::verbosity_log!(
+            crate::diag::copp_log!(
                 crate::diag::Verbosity::Summary,
                 "omega = {omega:?}\nphi = {phi:?}"
             );
@@ -1526,7 +1490,7 @@ mod tests {
                 run_one_copp2_socp_only_time_case(&options_ra, &options_socp)?;
 
             if flag_print_step {
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     crate::diag::Verbosity::Summary,
                     "Exp #{}: tc_ra = {:.4} ms, tc_lp = {:.4} ms, tc_qp = {:.4} ms, tf_ra = {:.6}, tf_lp = {:.6}, tf_qp = {:.6}",
                     i_exp + 1,
@@ -1547,7 +1511,7 @@ mod tests {
             tf_sum_qp += tf_qp;
         }
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "Average {} experiments: tc_ra = {:.4} ms, tc_lp = {:.4} ms, tc_qp = {:.4} ms, tf_ra = {:.6}, tf_lp = {:.6}, tf_qp = {:.6}",
             n_exp,
@@ -1559,6 +1523,60 @@ mod tests {
             tf_sum_qp / n_exp as f64
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_copp2_socp_torque_objectives_with_gravity_match_objective_eval() -> Result<(), CoppError>
+    {
+        struct Gravity1D;
+        impl Dynamics for Gravity1D {
+            fn dim(&self) -> usize {
+                1
+            }
+
+            fn inverse_dynamics(
+                &self,
+                q: &[f64],
+                _dq: &[f64],
+                ddq: &[f64],
+                tau: &mut [f64],
+            ) -> Result<(), crate::diag::RobotDynamicsError> {
+                tau[0] = ddq[0] + 1.5 + 0.5 * q[0].sin();
+                Ok(())
+            }
+        }
+
+        let n = 16;
+        let path = Path::from_parametric(|s| vec![0.5 * s * s], 0.0, 1.5)?;
+        let s: Vec<f64> = (0..n).map(|i| 1.5 * (i as f64) / ((n - 1) as f64)).collect();
+        let robot = Robot::new(1)?.with_dynamics(Gravity1D)?;
+        let instance = robot.track(robot.config(), path, s.as_slice())?;
+        let constraints = config_rows(&instance, symmetric_limits_for_test(3.0, 10.0, None))?;
+
+        let objectives = [
+            CoppObjective::Time(0.05),
+            CoppObjective::ThermalEnergy(0.2, &[0.8]),
+            CoppObjective::TotalVariationTorque(1.0, &[1.75]),
+        ];
+        let problem = Copp2ProblemBuilder::new(
+            (&instance, &constraints),
+            (0, n - 1),
+            (0.0, 0.0),
+            &objectives,
+        )
+        .build()?;
+        let options = ClarabelOptionsBuilder::new()
+            .allow_almost_solved(true)
+            .build()?;
+        let (a_opt, solution) = copp2_socp_expert(&problem, &options)?;
+        let a = a_opt.expect("feasible gravity COPP2-SOCP problem");
+        let (eval_total, _) = objective_value_copp2_opt(&problem, 0, &objectives, &a)?;
+        assert!(
+            (solution.obj_val - eval_total).abs() <= 1e-6 * (1.0 + eval_total.abs()),
+            "Clarabel obj ({}) != objective_value_copp2_opt ({eval_total})",
+            solution.obj_val
+        );
         Ok(())
     }
 }

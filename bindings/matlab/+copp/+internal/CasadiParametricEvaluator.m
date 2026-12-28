@@ -16,10 +16,16 @@ classdef CasadiParametricEvaluator < handle
     end
 
     properties (Access = private)
-        %FUNC Scalar CasADi Function returning q, dq, ddq, and dddq.
-        func
+        %FUNC_Q Scalar CasADi Function returning q.
+        func_q
 
-        %MAPPED_FUNCTIONS containers.Map from batch size to mapped Function.
+        %FUNC_2ND Scalar CasADi Function returning q, dq, and ddq.
+        func_2nd
+
+        %FUNC_3RD Scalar CasADi Function returning q, dq, ddq, and dddq.
+        func_3rd
+
+        %MAPPED_FUNCTIONS containers.Map from '<order>:<N>' to mapped Function.
         mapped_functions
     end
 
@@ -63,8 +69,16 @@ classdef CasadiParametricEvaluator < handle
             dddq_vec = copp.internal.CasadiParametricEvaluator.casadi_jacobian(ddq_vec, symbol, "dddq");
 
             try
-                obj.func = casadi.Function( ...
-                    'copp_parametric_path', ...
+                obj.func_q = casadi.Function( ...
+                    'copp_parametric_path_q', ...
+                    {symbol}, ...
+                    {q_vec});
+                obj.func_2nd = casadi.Function( ...
+                    'copp_parametric_path_2nd', ...
+                    {symbol}, ...
+                    {q_vec, dq_vec, ddq_vec});
+                obj.func_3rd = casadi.Function( ...
+                    'copp_parametric_path_3rd', ...
                     {symbol}, ...
                     {q_vec, dq_vec, ddq_vec, dddq_vec});
             catch err
@@ -80,27 +94,68 @@ classdef CasadiParametricEvaluator < handle
 
         function q = evaluate_q(obj, s)
             %EVALUATE_Q Evaluate q(s) for a 1-by-N sample row.
-            [q, ~, ~, ~] = obj.evaluate_all(s);
+            s = copp.internal.CasadiParametricEvaluator.normalize_s(s);
+            n = numel(s);
+            if n == 0
+                q = zeros(obj.dim, 0);
+                return
+            end
+
+            try
+                mapped = obj.mapped_function(1, n);
+                q_raw = mapped(s);
+                q = copp.internal.CasadiParametricEvaluator.normalize_matrix(q_raw, obj.dim, n, "q");
+                return
+            catch
+                % Some CasADi MATLAB builds do not accept the same mapped-call
+                % shape. The scalar loop keeps the evaluator usable.
+            end
+
+            q = zeros(obj.dim, n);
+            for sample_index = 1:n
+                try
+                    q_raw = obj.func_q(s(sample_index));
+                catch err
+                    error( ...
+                        "copp:InvalidArgument", ...
+                        "CasADi path evaluator failed at sample %d: %s", ...
+                        sample_index, ...
+                        err.message);
+                end
+                q(:, sample_index) = ...
+                    copp.internal.CasadiParametricEvaluator.normalize_matrix(q_raw, obj.dim, 1, "q");
+            end
         end
 
         function [q, dq, ddq] = evaluate_up_to_2nd(obj, s)
             %EVALUATE_UP_TO_2ND Evaluate q(s), dq/ds, and d2q/ds2.
             %
             % S is treated as 1-by-N; outputs are dim-by-N.
-            [q, dq, ddq, ~] = obj.evaluate_all(s);
+            s = copp.internal.CasadiParametricEvaluator.normalize_s(s);
+            n = numel(s);
+            if n == 0
+                empty = zeros(obj.dim, 0);
+                q = empty;
+                dq = empty;
+                ddq = empty;
+                return
+            end
+
+            try
+                [q, dq, ddq] = obj.evaluate_mapped_2nd(s, n);
+                return
+            catch
+                % Some CasADi MATLAB builds do not accept the same mapped-call
+                % shape. The scalar loop keeps the evaluator usable.
+            end
+
+            [q, dq, ddq] = obj.evaluate_scalar_loop_2nd(s, n);
         end
 
         function [q, dq, ddq, dddq] = evaluate_up_to_3rd(obj, s)
             %EVALUATE_UP_TO_3RD Evaluate q(s) and derivatives through order 3.
             %
             % S is treated as 1-by-N; outputs are dim-by-N.
-            [q, dq, ddq, dddq] = obj.evaluate_all(s);
-        end
-    end
-
-    methods (Access = private)
-        function [q, dq, ddq, dddq] = evaluate_all(obj, s)
-            %EVALUATE_ALL Evaluate all derivative orders in dim-by-N layout.
             s = copp.internal.CasadiParametricEvaluator.normalize_s(s);
             n = numel(s);
             if n == 0
@@ -113,19 +168,30 @@ classdef CasadiParametricEvaluator < handle
             end
 
             try
-                [q, dq, ddq, dddq] = obj.evaluate_mapped(s, n);
+                [q, dq, ddq, dddq] = obj.evaluate_mapped_3rd(s, n);
                 return
             catch
                 % Some CasADi MATLAB builds do not accept the same mapped-call
-                % shape. The scalar loop keeps the public constructor usable.
+                % shape. The scalar loop keeps the evaluator usable.
             end
 
-            [q, dq, ddq, dddq] = obj.evaluate_scalar_loop(s, n);
+            [q, dq, ddq, dddq] = obj.evaluate_scalar_loop_3rd(s, n);
+        end
+    end
+
+    methods (Access = private)
+        function [q, dq, ddq] = evaluate_mapped_2nd(obj, s, n)
+            %EVALUATE_MAPPED_2ND Evaluate up to 2nd order with cached Function.map(N).
+            mapped = obj.mapped_function(2, n);
+            [q_raw, dq_raw, ddq_raw] = mapped(s);
+            q = copp.internal.CasadiParametricEvaluator.normalize_matrix(q_raw, obj.dim, n, "q");
+            dq = copp.internal.CasadiParametricEvaluator.normalize_matrix(dq_raw, obj.dim, n, "dq");
+            ddq = copp.internal.CasadiParametricEvaluator.normalize_matrix(ddq_raw, obj.dim, n, "ddq");
         end
 
-        function [q, dq, ddq, dddq] = evaluate_mapped(obj, s, n)
-            %EVALUATE_MAPPED Evaluate with cached Function.map(N).
-            mapped = obj.mapped_function(n);
+        function [q, dq, ddq, dddq] = evaluate_mapped_3rd(obj, s, n)
+            %EVALUATE_MAPPED_3RD Evaluate up to 3rd order with cached Function.map(N).
+            mapped = obj.mapped_function(3, n);
             [q_raw, dq_raw, ddq_raw, dddq_raw] = mapped(s);
             q = copp.internal.CasadiParametricEvaluator.normalize_matrix(q_raw, obj.dim, n, "q");
             dq = copp.internal.CasadiParametricEvaluator.normalize_matrix(dq_raw, obj.dim, n, "dq");
@@ -133,8 +199,34 @@ classdef CasadiParametricEvaluator < handle
             dddq = copp.internal.CasadiParametricEvaluator.normalize_matrix(dddq_raw, obj.dim, n, "dddq");
         end
 
-        function [q, dq, ddq, dddq] = evaluate_scalar_loop(obj, s, n)
-            %EVALUATE_SCALAR_LOOP Evaluate the scalar CasADi Function per sample.
+        function [q, dq, ddq] = evaluate_scalar_loop_2nd(obj, s, n)
+            %EVALUATE_SCALAR_LOOP_2ND Evaluate scalar 2nd-order CasADi Function per sample.
+            q = zeros(obj.dim, n);
+            dq = zeros(obj.dim, n);
+            ddq = zeros(obj.dim, n);
+
+            for sample_index = 1:n
+                try
+                    [q_raw, dq_raw, ddq_raw] = obj.func_2nd(s(sample_index));
+                catch err
+                    error( ...
+                        "copp:InvalidArgument", ...
+                        "CasADi path evaluator failed at sample %d: %s", ...
+                        sample_index, ...
+                        err.message);
+                end
+
+                q(:, sample_index) = ...
+                    copp.internal.CasadiParametricEvaluator.normalize_matrix(q_raw, obj.dim, 1, "q");
+                dq(:, sample_index) = ...
+                    copp.internal.CasadiParametricEvaluator.normalize_matrix(dq_raw, obj.dim, 1, "dq");
+                ddq(:, sample_index) = ...
+                    copp.internal.CasadiParametricEvaluator.normalize_matrix(ddq_raw, obj.dim, 1, "ddq");
+            end
+        end
+
+        function [q, dq, ddq, dddq] = evaluate_scalar_loop_3rd(obj, s, n)
+            %EVALUATE_SCALAR_LOOP_3RD Evaluate scalar 3rd-order CasADi Function per sample.
             q = zeros(obj.dim, n);
             dq = zeros(obj.dim, n);
             ddq = zeros(obj.dim, n);
@@ -142,7 +234,7 @@ classdef CasadiParametricEvaluator < handle
 
             for sample_index = 1:n
                 try
-                    [q_raw, dq_raw, ddq_raw, dddq_raw] = obj.func(s(sample_index));
+                    [q_raw, dq_raw, ddq_raw, dddq_raw] = obj.func_3rd(s(sample_index));
                 catch err
                     error( ...
                         "copp:InvalidArgument", ...
@@ -162,11 +254,18 @@ classdef CasadiParametricEvaluator < handle
             end
         end
 
-        function mapped = mapped_function(obj, n)
-            %MAPPED_FUNCTION Return cached Function.map(N).
-            key = sprintf('%d', n);
+        function mapped = mapped_function(obj, order, n)
+            %MAPPED_FUNCTION Return cached Function.map(N) for a derivative order.
+            key = sprintf('%d:%d', order, n);
             if ~isKey(obj.mapped_functions, key)
-                obj.mapped_functions(key) = obj.func.map(n);
+                if order == 1
+                    base = obj.func_q;
+                elseif order == 2
+                    base = obj.func_2nd;
+                else
+                    base = obj.func_3rd;
+                end
+                obj.mapped_functions(key) = base.map(n);
             end
             mapped = obj.mapped_functions(key);
         end
@@ -303,8 +402,6 @@ classdef CasadiParametricEvaluator < handle
                 matrix = reshape(value, 1, n);
             elseif isequal(size(value), [n, dim]) && dim ~= n
                 matrix = value.';
-            elseif numel(value) == dim * n
-                matrix = reshape(value, dim, n);
             else
                 error( ...
                     "copp:InvalidArgument", ...

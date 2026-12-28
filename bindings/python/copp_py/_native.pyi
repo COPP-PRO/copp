@@ -15,3 +15,7 @@ from ._stubs.topp2 import *
 from ._stubs.copp2 import *
 from ._stubs.topp3 import *
 from ._stubs.copp3 import *
+from ._stubs.scp import *
+from ._stubs.scp_solver import *
+
+__version__: str

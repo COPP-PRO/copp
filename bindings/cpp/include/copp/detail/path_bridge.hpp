@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 #include "rust/cxx.h"
@@ -36,6 +38,7 @@ private:
     std::size_t dim_ = 0;
     copp::PathEvaluator2nd evaluator_;
     mutable std::mutex mutex_;
+    mutable std::atomic<std::thread::id> owner_tid_{};
 };
 
 // Third-order variant of `CppPathEvaluator2nd`.
@@ -67,6 +70,7 @@ private:
     std::size_t dim_ = 0;
     copp::PathEvaluator3rd evaluator_;
     mutable std::mutex mutex_;
+    mutable std::atomic<std::thread::id> owner_tid_{};
 };
 
 } // namespace copp::bridge

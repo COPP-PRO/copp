@@ -1,8 +1,8 @@
 //! Dynamic-programming family backends for second-order path parameterization.
 //!
 //! # Method identity
-//! This module provides **Reachability Analysis (RA)** style solvers for
-//! **Time-Optimal Path Parameterization (TOPP2)**.
+//! **Reachability Analysis (RA)** solves second-order time-optimal path
+//! parameterization (TOPP2) by propagating feasible intervals of squared parameter speed.
 //!
 //! # Contents
 //! - [`reach_set2`](crate::solver::reach_set2): bidirectional reachable-set construction.

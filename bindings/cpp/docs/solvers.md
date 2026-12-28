@@ -1,176 +1,55 @@
-\page cpp_solvers Solver Namespaces
+\page cpp_solvers Planning Solvers
 
-Solver entry points live under `copp::solver`.  The namespace layout follows the
-Rust and Python APIs: each solver family owns its `Problem`, `Options`, `Result`,
-and `solve` names when that is natural for C++.
+# Solver Selection {#cpp_solver_selection}
 
-## Solver Selection
+The second-order model handles velocity, acceleration and torque constraints. Parameter acceleration is constant between consecutive stations. Choose the @ref cpp_order_profiles "third-order model" for jerk limits or objectives that depend on parameter acceleration at the stations.
 
-| Namespace | Order | Objective | Backend | Typical use |
-|---|---:|---|---|---|
-| `topp2_ra` | 2 | time | reachability analysis | fast TOPP2 baseline |
-| `reach_set2` | 2 | none | reachable set | feasibility diagnostics |
-| `copp2_socp` | 2 | convex | Clarabel SOCP | conic formulation and diagnostics |
-| `topp3_lp` | 3 | time | Clarabel LP | linearized TOPP3 baseline |
-| `topp3_socp` | 3 | time | Clarabel SOCP | iterative convex refinement |
-| `copp3_socp` | 3 | convex | Clarabel SOCP | third-order convex optimization |
+Use TOPP for time-optimal planning. To account for motor heating, torque variation or a linear cost, select a COPP solver that supports the required @ref cpp_objectives_clarabel "combination of objectives".
 
-## TOPP2-RA
+## Second-Order Planning
 
-Input: a `ConstraintsRef`, closed station interval, endpoint values for
-`a = dot{s}^2`, and optional RA tolerances.
+@subpage cpp_second_order compute the squared parameter speed @f$a=\dot{s}^2@f$ at each station. Specify @f$a@f$ at both endpoints.
 
-Output: optimized `std::vector<double>` node profile `a(s)`.
+| Solver | Objectives and results |
+|---|---|
+| @ref cpp_topp2_ra "topp2_ra" | Minimize traversal time subject to endpoint speeds and constraints along the path. |
+| @ref cpp_copp2_socp "copp2_socp" | Combine time, thermal energy, linear costs and total torque variation. Inspect individual costs and solver residuals. |
 
-```cpp
-namespace topp2 = copp::solver::topp2_ra;
+## Third-Order Planning
 
-topp2::Problem problem{
-    constraints.ref(),
-    copp::IndexInterval{0, s.size() - 1},
-    copp::Boundary2{0.0, 0.0},
-};
+@subpage cpp_third_order returns squared parameter speed @f$a@f$ and parameter acceleration @f$b=\ddot{s}@f$ at every station. Specify both quantities at each endpoint.
 
-topp2::Options options;
-options.verbosity = copp::Verbosity::Silent;
+| Solver | Objectives and results |
+|---|---|
+| @ref cpp_topp3_lp "topp3_lp" | Uses a fixed objective. Read traversal time from the returned profile. |
+| @ref cpp_topp3_socp "topp3_socp" | Optimizes traversal time. The returned profile can be used as a new reference. |
+| @ref cpp_copp3_socp "copp3_socp" | Supports time, thermal energy, linear objectives and total variation of torque. Reports individual objective values and residuals. |
 
-auto a = topp2::solve(problem, options);
-auto reach = topp2::reach_set_bidirectional(problem, options);
-```
+# Choosing a Call
 
-## COPP2-SOCP
+Each solver name in the tables denotes a namespace under [`copp::solver`](@ref copp::solver). For TOPP2-RA, for example, specify the planning interval along the path, motion constraints and endpoint states in [`topp2_ra::Problem`](@ref copp::solver::topp2_ra::Problem) and call [`topp2_ra::solve`](@ref copp::solver::topp2_ra::solve) to obtain squared parameter speeds at the stations.
 
-Input: a `Robot`, objective list, closed station interval, endpoint values, and
-Clarabel options.
+- <b>Single solve over a complete path.</b> Call `solve` once. Third-order problems require a @ref cpp_third_order_problem "reference profile".
+- <b>Full-path third-order iterations</b> @ref copp::solver::scp::Solver "scp::Solver" accepts an optional initial reference. [`max_iterations`](@ref copp::solver::topp3::ScpOptions::max_iterations) limits iterations per call and defaults to 1. See @subpage cpp_solvers_scp .
+- <b>Inspect solver status.</b> Call `solve_expert` for status and residuals from Clarabel LP and SOCP solvers. The result also contains the profile if accepted. See @subpage cpp_clarabel.
 
-Output: accepted `a(s)` profile or expert Clarabel diagnostics.
+# Problem Inputs and Lifetimes {#cpp_solver_input}
 
-```cpp
-namespace copp2 = copp::solver::copp2_socp;
+The [`copp::ProblemInput`](@ref copp::ProblemInput) argument to a `Problem` constructor takes two forms.
 
-copp2::Problem problem{
-    robot,
-    {copp::objective::Time(1.0)},
-    copp::IndexInterval{0, s.size() - 1},
-    copp::Boundary2{0.0, 0.0},
-};
+- <b>Path instance and constraints.</b> Pass the path instance created by [`copp::Robot::track`](@ref copp::Robot::track) and its [`copp::Constraints`](@ref copp::Constraints) as `copp::ProblemInput{instance, constraints}`. The instance must cover all stations in the planning interval, with matching station IDs at equal path parameters. The solver can check path regularity and, by default, obtains torque coefficients for torque objectives from the robot's dynamics.
+- <b>Constraints alone.</b> Pass the constraints directly for manually specified rows or a planning interval spanning several path instances. The solver skips the path regularity check in this case. For single-step solves, supply torque coefficients through [`ProblemInput::with_torque_coefficients`](@ref copp::ProblemInput::with_torque_coefficients) for objectives that require them. See @ref cpp_robot_constraints for how to construct constraints.
 
-copp::clarabel::Options options;
-options.allow_almost_solved = true;
+For thermal energy or torque variation, `scp::Solver` requires a path instance with robot dynamics. If `ProblemInput` contains explicit torque coefficients, constructing `scp::Solver` throws [`copp::Error`](@ref copp::Error).
 
-auto a = copp2::solve(problem, options);
-auto expert = copp2::solve_expert(problem, options);
-```
+`Problem` borrows the path instance, constraints and torque coefficients you supply. Keep these objects alive while using the problem. Ordinary move construction preserves the borrow. Destroying or reassigning an object that owns the data invalidates the borrow. A subsequent call to `solve(problem)` throws [`copp::Error`](@ref copp::Error). See @ref cpp_problem_input "problem input" for the effect of moving objects, changing station IDs or modifying the path regularity tolerance.
 
-## Shared TOPP3 Problem
+# Examples by Solver {#cpp_solver_examples}
 
-TOPP3-LP, TOPP3-SOCP, and COPP3-SOCP use the shared third-order
-problem descriptor.  The solver namespaces provide aliases, so user code can
-write `topp3_socp::Problem` even though the underlying type is shared.
-
-```cpp
-namespace topp3_socp = copp::solver::topp3_socp;
-
-topp3_socp::Problem problem{
-    robot.constraints(),
-    a_linearization,
-    0,
-    copp::Boundary3{0.0, 0.0, 0.0, 0.0},
-};
-```
-
-Constructing a third-order problem immediately refreshes Rust's linearized
-third-order constraint cache in the borrowed `Robot` or `Constraints` storage.
-Do not construct or solve third-order problems concurrently against the same
-constraint owner.
-
-By default every jerk row is linearized directly at `a_linearization[k]`.  The
-optional trailing `b_linearization` argument of `topp3::Problem` and
-`copp3_socp::Problem` selects adaptive anchoring: each
-row is anchored where it is nearly active at the feasible state
-`(a_linearization, b_linearization)`.  Both profiles must be the `a` and `b` of
-the same previously solved third-order profile (never a TOPP2 profile, whose
-`b` is discretized differently).  Prefer it when `a` spans a wide range, and
-especially when `a` can approach zero (around `1e-10`): direct linearization
-anchors the upper and lower row of one axis at the same small
-`a_linearization[k]`, which cancels `b` and `c` and leaves
-`a[k] <= 3 * a_linearization[k]`.  On profiles well away from zero the default
-is cheaper and nearly identical.
-
-```cpp
-topp3_socp::Problem adaptive{
-    robot.constraints(),
-    profile.a,
-    0,
-    copp::Boundary3{0.0, 0.0, 0.0, 0.0},
-    copp::solver::topp3::StationaryBounds{},
-    1.0e-10,
-    profile.b,
-};
-```
-
-## TOPP3-LP And TOPP3-SOCP
-
-LP is the lighter linearized formulation.  SOCP is usually used as a sequential
-convex refinement: solve once, rebuild the problem with the returned `profile.a`,
-then solve again.
-
-```cpp
-namespace topp3_socp = copp::solver::topp3_socp;
-
-copp::clarabel::Options options;
-options.allow_almost_solved = true;
-
-auto profile = topp3_socp::solve(problem, options);
-
-topp3_socp::Problem next_problem{
-    robot.constraints(),
-    profile.a,
-    0,
-    copp::Boundary3{0.0, 0.0, 0.0, 0.0},
-};
-
-profile = topp3_socp::solve(next_problem, options);
-```
-
-Third-order profiles whose `a` comes close to zero can have an interpolated
-`a(s)` that dips below zero between stations.  Call
-`Profile3rd::force_positive_a` before `s_to_t_topp3` and then check the
-delivered profile with `ConstraintsRef::exceed_topp3`:
-
-```cpp
-profile.force_positive_a(s);
-auto exceed = robot.constraints().exceed_topp3(profile); // each entry <= 0 when feasible
-```
-
-## COPP3-SOCP
-
-COPP3-SOCP has its own problem class because it needs a `Robot` and objective
-list in addition to the third-order linearization profile.
-
-```cpp
-namespace copp3 = copp::solver::copp3_socp;
-
-copp3::Problem problem{
-    robot,
-    {copp::objective::Time(1.0),
-     copp::objective::ThermalEnergy(0.1, {1.0})},
-    a_linearization,
-    0,
-    copp::Boundary3{0.0, 0.0, 0.0, 0.0},
-};
-
-auto expert = copp3::solve_expert(problem, options);
-if (expert.profile) {
-    auto time = copp::interpolation::s_to_t_topp3(s, *expert.profile);
-}
-```
-
-## Tutorial Sources
-
-- `bindings/cpp/examples/topp2_ra.cpp`
-- `bindings/cpp/examples/reach_set2.cpp`
-- `bindings/cpp/examples/copp2_socp.cpp`
-- `bindings/cpp/examples/topp3_lp.cpp`
-- `bindings/cpp/examples/topp3_socp.cpp`
-- `bindings/cpp/examples/copp3_socp.cpp`
+| Solver | Application |
+|---|---|
+| TOPP2-RA | @ref cpp_example_ra2 "Three-axis motion and uniform sampling" |
+| TOPP3-LP | @ref cpp_example_lp "Three-axis motion with jerk limits" |
+| COPP2-SOCP | @ref cpp_example_socp2 "Time and thermal energy for two-axis motion" |
+| TOPP3-SOCP | @ref cpp_example_socp_time "Three-axis traversal time" |
+| COPP3-SOCP | @ref cpp_example_socp_energy "Adding thermal energy" |

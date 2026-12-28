@@ -1,32 +1,14 @@
 /**
  * \namespace copp
- * \brief Root namespace for the C++ facade: paths, robots, constraints,
- * matrices, profiles, errors, objectives, interpolation, and solver entry
- * points.
+ * \brief Root namespace for the C++ facade: paths, robots, limits, path
+ * instances, constraints, matrices, profiles, errors, objectives,
+ * interpolation, and solver entry points.
  */
 
 /**
  * \namespace copp::clarabel
  * \brief Clarabel option, raw setting, status, and linear-solver diagnostic
  * types shared by Clarabel-backed TOPP/COPP solvers.
- */
-
-/**
- * \namespace copp::clarabel::detail
- * \brief Internal construction tags used to fetch Rust-side Clarabel defaults
- * without double-initializing nested settings.
- *
- * This namespace is an implementation detail of the public C++ headers; normal
- * user code should construct `copp::clarabel::Settings` or
- * `copp::clarabel::Options` directly.
- */
-
-/**
- * \namespace copp::detail
- * \brief Internal helpers for error conversion, no-throw overloads, and small
- * implementation utilities used by the public facade.
- *
- * This namespace is not intended as an application API.
  */
 
 /**
@@ -49,20 +31,18 @@
 
 /**
  * \namespace copp::solver
- * \brief Solver entry namespace containing TOPP2, COPP2, TOPP3, COPP3,
- * reachable-set, RA, LP, and SOCP solver families.
+ * \brief TOPP2, COPP2, TOPP3 and COPP3 solver interfaces,
+ * including RA, LP and SOCP.
  */
 
 /**
  * \namespace copp::solver::topp2_ra
- * \brief Second-order time-optimal reachability-analysis solver plus
- * second-order reachable-set artifacts and options.
+ * \brief Second-order minimum-time solver and options.
  */
 
 /**
  * \namespace copp::solver::reach_set2
- * \brief Standalone second-order reachable-set helpers for feasibility
- * analysis or diagnostics before TOPP2/COPP2 recovery.
+ * \brief Query squared parameter speed bounds at each station under second-order constraints and specified boundary conditions.
  */
 
 /**
@@ -73,25 +53,30 @@
 
 /**
  * \namespace copp::solver::topp3
- * \brief Shared third-order problem, boundary, stationary-bound, and expert
- * result types used by TOPP3-LP, TOPP3-SOCP, and COPP3-SOCP.
+ * \brief Problem descriptor shared by TOPP3-LP and TOPP3-SOCP (`Problem`), plus
+ * stationary-bound, SCP option and result types also used by COPP3-SOCP.
  */
 
 /**
  * \namespace copp::solver::topp3_lp
- * \brief Third-order time-optimal Clarabel LP backend over a pre-linearized
- * `topp3::Problem`.
+ * \brief Solve a `topp3::Problem` with Clarabel and return a `Profile3rd`.
  */
 
 /**
  * \namespace copp::solver::topp3_socp
- * \brief Third-order time-optimal Clarabel SOCP backend, commonly used as an
- * iterative convex refinement by rebuilding the problem with the returned
- * `profile.a`.
+ * \brief Solve a third-order time minimization problem with Clarabel.
+ * The iterative interface is available through `copp::solver::scp::Solver`.
  */
 
 /**
  * \namespace copp::solver::copp3_socp
  * \brief Third-order convex-objective Clarabel SOCP backend with COPP objective
  * support and expert objective/solver diagnostics.
+ */
+
+/**
+ * \namespace copp::solver::scp
+ * \brief SCP solver, the recommended way to solve a third-order problem: it
+ * keeps the reference profile between calls and plans one path with several
+ * third-order algorithms in turn.
  */

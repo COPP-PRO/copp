@@ -2,6 +2,7 @@
 
 #include "copp/clarabel.hpp"
 #include "copp/interpolation.hpp"
+#include "copp/solver/topp2_ra.hpp"
 #include "copp/solver/topp3.hpp"
 
 namespace copp::solver::topp3_lp
@@ -10,10 +11,7 @@ namespace copp::solver::topp3_lp
     using Problem = copp::solver::topp3::Problem;
     using Result = copp::solver::topp3::Result;
 
-    /// Solve TOPP3-LP and return an accepted third-order profile.
-    ///
-    /// LP is the lightest Clarabel-backed third-order formulation. It uses the
-    /// already linearized problem rows prepared by `topp3::Problem`.
+    /// Solve the TOPP3-LP problem and return the accepted third-order profile.
     COPP_API Profile3rd solve(const Problem &problem, const clarabel::Options &options = {});
     inline Expected<Profile3rd> solve(
         const Problem &problem,
@@ -43,5 +41,8 @@ namespace copp::solver::topp3_lp
     {
         return solve_expert(problem, clarabel::Options{}, tag);
     }
+
+    using ScpOptions = copp::solver::topp3::ScpOptions;
+    using ScpResult = copp::solver::topp3::ScpResult;
 
 } // namespace copp::solver::topp3_lp

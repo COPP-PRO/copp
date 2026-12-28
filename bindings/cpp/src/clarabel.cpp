@@ -28,8 +28,9 @@ namespace
             return copp::clarabel::DirectSolveMethod::Mkl;
         case 4:
             return copp::clarabel::DirectSolveMethod::Panua;
+        default:
+            throw copp::Error(copp::Status::invalid_input, "unsupported Clarabel direct solve method");
         }
-        throw copp::Error(copp::Status::invalid_input, "unsupported Clarabel direct solve method");
     }
 
     copp::clarabel::Settings settings_from_bridge(

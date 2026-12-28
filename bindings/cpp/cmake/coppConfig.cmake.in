@@ -2,6 +2,90 @@
 
 include(CMakeFindDependencyMacro)
 
+macro(_copp_normalize_arch _copp_in_arch _copp_out_arch)
+    string(TOLOWER "${_copp_in_arch}" _copp_arch_lower)
+    if(_copp_arch_lower MATCHES "^(amd64|x86_64|x64|em64t)$")
+        set(${_copp_out_arch} "x86_64")
+    elseif(_copp_arch_lower MATCHES "^(arm64|aarch64)$")
+        set(${_copp_out_arch} "aarch64")
+    elseif(_copp_arch_lower MATCHES "^(i[3-6]86|x86|win32)$")
+        set(${_copp_out_arch} "x86")
+    else()
+        set(${_copp_out_arch} "${_copp_arch_lower}")
+    endif()
+endmacro()
+
+set(_copp_expected_arch "@COPP_CONFIG_TARGET_ARCH@")
+if(NOT COPP_SKIP_ARCH_CHECK AND NOT _copp_expected_arch STREQUAL "")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        foreach(_copp_osx_raw_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+            _copp_normalize_arch("${_copp_osx_raw_arch}" _copp_osx_norm_arch)
+            if(NOT _copp_osx_norm_arch STREQUAL "" AND NOT _copp_osx_norm_arch STREQUAL _copp_expected_arch)
+                message(FATAL_ERROR
+                    "COPP package architecture mismatch: this installed C++ SDK was built for '${_copp_expected_arch}', "
+                    "but CMAKE_OSX_ARCHITECTURES targets '${_copp_osx_norm_arch}' (raw: '${_copp_osx_raw_arch}', full: '${CMAKE_OSX_ARCHITECTURES}'). "
+                    "Use the matching SDK archive or configure CMake for '${_copp_expected_arch}'.")
+            endif()
+        endforeach()
+    else()
+        set(_copp_consumer_raw_arch "")
+        if(CMAKE_GENERATOR_PLATFORM)
+            set(_copp_consumer_raw_arch "${CMAKE_GENERATOR_PLATFORM}")
+        elseif(CMAKE_VS_PLATFORM_NAME)
+            set(_copp_consumer_raw_arch "${CMAKE_VS_PLATFORM_NAME}")
+        elseif(CMAKE_CXX_COMPILER_TARGET)
+            string(REGEX MATCH "^[^-]+" _copp_consumer_raw_arch "${CMAKE_CXX_COMPILER_TARGET}")
+        elseif(CMAKE_C_COMPILER_TARGET)
+            string(REGEX MATCH "^[^-]+" _copp_consumer_raw_arch "${CMAKE_C_COMPILER_TARGET}")
+        elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+            set(_copp_consumer_raw_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+        elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID)
+            set(_copp_consumer_raw_arch "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+        else()
+            set(_copp_consumer_raw_arch "${CMAKE_SYSTEM_PROCESSOR}")
+        endif()
+        _copp_normalize_arch("${_copp_consumer_raw_arch}" _copp_consumer_arch)
+        if(NOT _copp_consumer_arch STREQUAL "" AND NOT _copp_consumer_arch STREQUAL _copp_expected_arch)
+            message(FATAL_ERROR
+                "COPP package architecture mismatch: this installed C++ SDK was built for '${_copp_expected_arch}', "
+                "but the current build targets '${_copp_consumer_arch}' (raw: '${_copp_consumer_raw_arch}'). "
+                "Use the matching SDK archive or configure CMake for '${_copp_expected_arch}'.")
+        endif()
+    endif()
+endif()
+
+set(_copp_expected_windows_abi "@COPP_CONFIG_WINDOWS_ABI@")
+if(WIN32 AND "@COPP_CONFIG_IS_STATIC@" STREQUAL "OFF")
+    if((_copp_expected_windows_abi STREQUAL "" OR _copp_expected_windows_abi STREQUAL "MSVC") AND NOT MSVC)
+        message(FATAL_ERROR
+            "The prebuilt shared copp C++ SDK on Windows uses the MSVC ABI and cannot be linked from MinGW or Clang-GNU toolchains. "
+            "Build with MSVC (/MD Release), or use the C ABI SDK (copp) instead.")
+    elseif(NOT _copp_expected_windows_abi STREQUAL "" AND NOT _copp_expected_windows_abi STREQUAL "MSVC" AND MSVC)
+        message(FATAL_ERROR
+            "The installed shared copp C++ SDK on Windows uses the MinGW/GNU ABI ('${_copp_expected_windows_abi}') and cannot be linked from MSVC toolchains. "
+            "Build with MinGW/GNU or rebuild the C++ SDK with MSVC.")
+    endif()
+endif()
+
+if(MSVC AND "@COPP_CONFIG_IS_STATIC@" STREQUAL "OFF" AND (_copp_expected_windows_abi STREQUAL "" OR _copp_expected_windows_abi STREQUAL "MSVC"))
+    get_property(_copp_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(NOT _copp_is_multi_config)
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _copp_build_type_upper)
+        if(_copp_build_type_upper STREQUAL "DEBUG")
+            message(FATAL_ERROR
+                "The prebuilt shared copp C++ SDK requires MSVC Release dynamic CRT (/MD, _ITERATOR_DEBUG_LEVEL == 0). "
+                "Configure with -DCMAKE_BUILD_TYPE=Release (or RelWithDebInfo), or use the C ABI SDK (copp) for Debug (/MDd) builds.")
+        endif()
+    endif()
+    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        if((CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "^MultiThreaded($|Debug$|\\$<)" AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL") OR CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreadedDebugDLL")
+            message(FATAL_ERROR
+                "The prebuilt shared copp C++ SDK requires MSVC Release dynamic CRT (MultiThreadedDLL / /MD). "
+                "Got CMAKE_MSVC_RUNTIME_LIBRARY='${CMAKE_MSVC_RUNTIME_LIBRARY}'. Use MultiThreadedDLL (/MD), or use the C ABI SDK (copp).")
+        endif()
+    endif()
+endif()
+
 set_and_check(COPP_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
 set_and_check(COPP_LIBRARY_LOCATION "${PACKAGE_PREFIX_DIR}/@COPP_CONFIG_LOCATION_RELPATH@")
 
@@ -27,8 +111,20 @@ if(NOT TARGET copp::copp)
     set_target_properties(copp::copp PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES "${COPP_INCLUDE_DIR}"
         INTERFACE_COMPILE_FEATURES cxx_std_17
-        INTERFACE_COMPILE_DEFINITIONS "COPP_CPP_WITH_EIGEN=@COPP_CONFIG_CPP_WITH_EIGEN@;COPP_CPP_SHARED=@COPP_CONFIG_CPP_SHARED@"
+        INTERFACE_COMPILE_DEFINITIONS "COPP_CPP_SHARED=@COPP_CONFIG_CPP_SHARED@"
     )
+
+    if(NOT "@COPP_CONFIG_IS_STATIC@" STREQUAL "ON")
+        if(_copp_expected_windows_abi STREQUAL "MSVC")
+            set_property(TARGET copp::copp APPEND PROPERTY
+                INTERFACE_COMPILE_DEFINITIONS COPP_CPP_WINDOWS_ABI_MSVC=1
+            )
+        elseif(_copp_expected_windows_abi STREQUAL "MINGW" OR _copp_expected_windows_abi STREQUAL "GNU")
+            set_property(TARGET copp::copp APPEND PROPERTY
+                INTERFACE_COMPILE_DEFINITIONS COPP_CPP_WINDOWS_ABI_MINGW=1
+            )
+        endif()
+    endif()
 
     if(COPP_IMPORT_LIBRARY)
         set_target_properties(copp::copp PROPERTIES
@@ -42,6 +138,9 @@ if(NOT TARGET copp::copp)
     endif()
 
     if(@COPP_CONFIG_CPP_WITH_EIGEN@)
+        set_property(TARGET copp::copp APPEND PROPERTY
+            INTERFACE_COMPILE_DEFINITIONS COPP_CPP_WITH_EIGEN=1
+        )
         set_property(TARGET copp::copp APPEND PROPERTY
             INTERFACE_LINK_LIBRARIES Eigen3::Eigen
         )

@@ -10,7 +10,8 @@ use crate::copp::copp3::opt3::copp3_socp::{
     objective_value_copp3_opt,
 };
 
-use crate::ffi::c::core::status::{clear_last_error, panic_to_status};
+use crate::ffi::c::core::status::panic_to_status;
+use crate::ffi::c::core::types::checked_out_ptr;
 use crate::ffi::c::{
     Copp3Problem, CoppClarabelLinearSolverInfo, CoppClarabelOptions, CoppClarabelSolverStatus,
     CoppProfile3rd, CoppStatus, CoppVecF64,
@@ -26,10 +27,10 @@ use crate::ffi::c::{
 #[repr(C)]
 #[derive(Debug)]
 pub struct Copp3SocpResult {
-    /// Whether `profile` contains an accepted third-order profile.
-    pub has_profile: bool,
+    /// Whether `profile` contains an accepted third-order profile (`0` = false, non-zero = true).
+    pub has_profile: u8,
     /// Accepted third-order profile, or an empty profile when
-    /// `has_profile == false`.
+    /// `has_profile == 0`.
     pub profile: CoppProfile3rd,
     /// Raw Clarabel primal solution vector.
     pub x: CoppVecF64,
@@ -63,7 +64,7 @@ pub struct Copp3SocpResult {
 impl Copp3SocpResult {
     pub(crate) fn empty() -> Self {
         Self {
-            has_profile: false,
+            has_profile: 0,
             profile: CoppProfile3rd::empty(),
             x: CoppVecF64::empty(),
             z: CoppVecF64::empty(),
@@ -103,7 +104,7 @@ impl Copp3SocpResult {
             objective_breakdown.unwrap_or((f64::NAN, Vec::new()));
 
         Self {
-            has_profile: profile.is_some(),
+            has_profile: u8::from(profile.is_some()),
             profile: profile.map_or_else(CoppProfile3rd::empty, |profile| {
                 CoppProfile3rd::from_parts(profile.a, profile.b, profile.num_stationary)
             }),
@@ -139,9 +140,10 @@ impl Copp3SocpResult {
 /// third-order profile.
 ///
 /// Supported objective kinds are `Time`, `Linear`, `ThermalEnergy`, and
-/// `TotalVariationTorque`. Torque objectives use the robot's stored
-/// inverse-dynamics callback when provided, otherwise point dynamics
-/// (`tau = ddq`) is used.
+/// `TotalVariationTorque`. Torque objectives need `problem.instance` or
+/// `problem.torque_coefficients`; with the instance alone they use the
+/// inverse dynamics of its robot, and a robot created without them gives
+/// `COPP_STATUS_SOLVER_INVALID_INPUT`.
 ///
 /// On success, `out_profile` owns COPP-allocated `a` and `b` vectors and must
 /// be released with `copp_profile_3rd_free`.
@@ -153,7 +155,7 @@ impl Copp3SocpResult {
 /// ```c
 /// struct CoppClarabelOptions options;
 /// struct Copp3Problem problem = {
-///     robot, 0, (struct CoppSliceF64){a_seed.data, a_seed.len},
+///     instance, constraints, 0, (struct CoppSliceF64){a_seed.data, a_seed.len},
 ///     0.0, 0.0, 0.0, 0.0, 1, 1, 1e-10,
 ///     objectives, num_objectives,
 /// };
@@ -165,14 +167,14 @@ impl Copp3SocpResult {
 /// ```
 ///
 /// # Safety
-/// `problem.robot` must be a non-null mutable handle returned by
-/// `copp_robot_create` and must remain valid for the duration of this call.
+/// `problem.constraints` must be a live handle, and `problem.instance` and
+/// `problem.torque_coefficients` live handles or null; they must remain valid
+/// for the duration of this call.
 /// `problem.objectives` must be valid for `problem.num_objectives` reads when
-/// non-zero. If the robot has a stored inverse-dynamics callback, it must
-/// remain valid for this call. The solver builds the internal problem by
-/// linearizing third-order constraints, which mutates the robot's internal
-/// constraint cache. `out_profile` must be valid for one `CoppProfile3rd`
-/// write.
+/// non-zero. The inverse-dynamics callback of the robot, if any, must remain
+/// valid for this call. The solver builds the internal problem by linearizing
+/// the third-order constraints, without modifying the rows.
+/// `out_profile` must be valid for one `CoppProfile3rd` write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp3_socp(
     problem: Copp3Problem,
@@ -180,18 +182,18 @@ pub unsafe extern "C" fn copp3_socp(
     out_profile: *mut CoppProfile3rd,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_profile.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-    // SAFETY: `out_profile` was checked for null above and is expected to be
-    // valid for one write by the C ABI contract.
+    let out_profile = match checked_out_ptr(out_profile) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    // SAFETY: `out_profile` was validated via `checked_out_ptr` above.
     unsafe {
-        out_profile.write(CoppProfile3rd::empty());
+        out_profile.as_ptr().write(CoppProfile3rd::empty());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
-        let options = options.build();
-        // SAFETY: The C ABI contract requires the borrowed robot, slices, and
+        let options = options.build()?;
+        // SAFETY: The C ABI contract requires the borrowed rows, slices, and
         // objectives inside `problem` to remain valid during this call.
         let profile = unsafe {
             problem.with_rust_problem(true, |problem| {
@@ -201,7 +203,7 @@ pub unsafe extern "C" fn copp3_socp(
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_profile.write(CoppProfile3rd::from_parts(
+            out_profile.as_ptr().write(CoppProfile3rd::from_parts(
                 profile.a,
                 profile.b,
                 profile.num_stationary,
@@ -219,7 +221,7 @@ pub unsafe extern "C" fn copp3_socp(
 /// This expert entry follows the advanced-diagnostics convention: true
 /// runtime failures still return a non-OK `CoppStatus`, but non-accepted
 /// Clarabel statuses are reported inside `out_result` with
-/// `has_profile == false` and the function returns `COPP_STATUS_OK`.
+/// `has_profile == 0` and the function returns `COPP_STATUS_OK`.
 ///
 /// Use the same advanced-diagnostics pattern as \ref copp2_socp_expert. The
 /// result type is `Copp3SocpResult`, and `has_profile` replaces `has_a`.
@@ -235,18 +237,18 @@ pub unsafe extern "C" fn copp3_socp_expert(
     out_result: *mut Copp3SocpResult,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_result.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-    // SAFETY: `out_result` was checked for null above and is expected to be
-    // valid for one write by the C ABI contract.
+    let out_result = match checked_out_ptr(out_result) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    // SAFETY: `out_result` was validated via `checked_out_ptr` above.
     unsafe {
-        out_result.write(Copp3SocpResult::empty());
+        out_result.as_ptr().write(Copp3SocpResult::empty());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
-        let options = options.build();
-        // SAFETY: The C ABI contract requires the borrowed robot, slices, and
+        let options = options.build()?;
+        // SAFETY: The C ABI contract requires the borrowed rows, slices, and
         // objectives inside `problem` to remain valid during this call.
         let result = unsafe {
             problem.with_rust_problem(true, |problem| {
@@ -255,7 +257,9 @@ pub unsafe extern "C" fn copp3_socp_expert(
                 let objective_breakdown = expert
                     .result
                     .as_ref()
-                    .map(|profile| objective_value_copp3_opt(&problem, profile.as_parts()));
+                    .map(|profile| objective_value_copp3_opt(&problem, profile.as_parts()))
+                    .transpose()
+                    .map_err(|error| CoppStatus::from(&error))?;
                 Ok(Copp3SocpResult::from_solution(
                     expert.result,
                     expert.solution,
@@ -267,7 +271,7 @@ pub unsafe extern "C" fn copp3_socp_expert(
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_result.write(result);
+            out_result.as_ptr().write(result);
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -282,6 +286,7 @@ pub unsafe extern "C" fn copp3_socp_expert(
 /// with this function instead of freeing `result.profile` manually.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp3_socp_result_free(result: Copp3SocpResult) {
-    result.free();
-    clear_last_error();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        result.free();
+    }));
 }

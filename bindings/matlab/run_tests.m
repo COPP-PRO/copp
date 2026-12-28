@@ -10,10 +10,10 @@ function results = run_tests(varargin)
 %
 % The test suite needs a working MEX gateway. run_tests adds its own folder to
 % the MATLAB path, so running it from a tree whose +copp/+internal has no
-% copp_mex.<mexext> -- a clone of TOPP-THU/copp-matlab, or a clone of
-% TOPP-THU/copp before build() has run -- makes that gateway-less +copp shadow
-% an installed toolbox, and every test then fails on copp.internal.copp_mex.
-% Run build() first, or run the tests from a source clone.
+% copp_mex.<mexext> -- a clone of COPP-PRO/copp-matlab, or this repository
+% before build() has run -- makes that gateway-less +copp shadow an
+% installed toolbox, and every test then fails on
+% copp.internal.copp_mex. Run build() first.
 
 root = fileparts(mfilename('fullpath'));
 addpath(root);

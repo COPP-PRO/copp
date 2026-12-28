@@ -6,56 +6,119 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from .clarabel import ClarabelOptions, Copp3ClarabelResult
-from .core import NumStationaryMaxLike
+from .core import NumStationaryMaxLike, Verbosity, VerbosityLike
 from .interpolation import Profile3rd
-from .constraints import Constraints
+from .constraints import ProblemInputLike
 
 class Topp3Problem:
-    """Linearized TOPP3 problem descriptor.
+    """Python descriptor for a TOPP3 problem.
 
-    ``Topp3Problem`` stores a reference to a ``Constraints`` proxy and an owned
-    copy of ``a_linearization``. Construction immediately rebuilds the Rust
-    TOPP3 problem and linearizes third-order jerk constraints into the
-    constraint buffer's cached affine rows. Calling ``validate()`` later repeats
-    that linearization against the current constraints.
+    The descriptor keeps a reference to ``input`` and owned copies of the
+    profiles. Construction builds and linearizes the problem once to check it.
+    The rows are only read, and each solver call linearizes again.
 
-    ``num_stationary_max`` accepts either an integer shorthand or an explicit
-    ``(start, end)`` pair. The integer shorthand is the recommended Python
-    style: ``num_stationary_max=1`` means ``(1, 1)``.
+    Parameters
+    ----------
+    input : Constraints | tuple[PathInstance, Constraints]
+        The constraint rows, alone or as the pair ``(instance, constraints)``
+        with the path instance whose stations they describe. With the pair,
+        the problem also checks that the path is regular enough to be
+        time-parameterized. The instance must cover the stations of the
+        problem, with equal station ids at equal path parameters.
+    a_linearization : ArrayLike
+        Reference profile of ``a = (ds/dt)^2``, one value per station, around
+        which the third-order constraints are linearized, such as a TOPP2
+        profile. Its length sets the last station of the problem,
+        ``idx_s_start + len(a_linearization) - 1``.
+    idx_s_start : int, default=0
+        Station id of the first station of the problem.
+    a_boundary : tuple[float, float], default=(0.0, 0.0)
+        Values of ``a`` at the first and the last station.
+    b_boundary : tuple[float, float], default=(0.0, 0.0)
+        Values of ``b = d2s/dt2`` at the first and the last station.
+    num_stationary_max : int | tuple[int, int], default=1
+        Number of station intervals next to an end at rest, ``a = b = 0``,
+        that are modeled with constant ``d3s/dt3``; an end in motion has none.
+        One integer applies to both ends, a pair is ``(start, final)``. The
+        default is recommended.
+    a_linearization_floor : float, default=1e-10
+        Positive lower limit of the denominators when linearizing near
+        ``a = 0``.
+    b_linearization : ArrayLike | None, default=None
+        The ``b`` of the solved third-order profile whose ``a`` is
+        ``a_linearization``, with the same length. Each third-order row is
+        then anchored adaptively at ``(a_linearization, b_linearization)``.
+        This is recommended when ``a`` spans a wide range, and above all when
+        it comes close to zero; on profiles well away from zero, direct
+        linearization is cheaper and gives nearly the same result. The ``b``
+        of a TOPP2 profile is discretized differently and must not be used.
+        ``None`` or an empty array keeps direct linearization.
+    amax_substitute : ArrayLike | None, default=None
+        First-order upper bounds that replace those of the rows, one value per
+        station: ``a[k] <= amax_substitute[k]`` at station ``idx_s_start + k``.
+        A common choice is a TOPP2-RA profile, which tightens the linearized
+        third-order rows. The rows do not change, and
+        ``Constraints.exceed_topp3`` keeps checking their own bounds. A value
+        must not be ``NaN`` or negative.
+    path_regularity_tol : float | None, default=None
+        Tolerance of the path regularity check: finite and non-negative, or
+        ``inf`` to skip the check. ``None`` uses the tolerance of the path
+        instance. Without a path instance there is no check.
+
+    Raises
+    ------
+    TypeError
+        If ``input`` is neither a ``Constraints`` object nor a
+        ``(PathInstance, Constraints)`` tuple.
+    ValueError
+        If a profile does not convert to a one-dimensional float64 array, or
+        ``num_stationary_max`` is neither an integer nor a pair.
+    CoppError
+        If the problem is invalid for the current rows or cannot be
+        linearized, the path instance does not match the constraints, or the
+        path is not regular.
 
     Examples
     --------
-    Construct a TOPP3 problem from ``robot.constraints``::
+    Linearize around a TOPP2 profile ``a_seed``, which also tightens the
+    first-order bounds::
 
-        a_linearization = np.ones(len(robot), dtype=np.float64)
         problem = copp.solver.topp3_lp.Problem(
-            robot.constraints,
-            a_linearization,
-            idx_s_start=0,
+            (instance, constraints),
+            a_seed,
             a_boundary=(0.0, 0.0),
             b_boundary=(0.0, 0.0),
-            num_stationary_max=1,
+            amax_substitute=a_seed,
         )
     """
 
     @property
-    def constraints(self) -> Constraints:
-        """Constraint proxy referenced by this immutable descriptor."""
+    def input(self) -> ProblemInputLike:
+        """The ``Constraints`` object or the ``(PathInstance, Constraints)`` tuple
+        that this problem reads, as given at construction."""
+        ...
+
+    @property
+    def path_regularity_tol(self) -> float | None:
+        """Tolerance of the path regularity check given at construction, or
+        ``None`` when the problem uses the tolerance of the path instance."""
         ...
 
     @property
     def a_linearization(self) -> NDArray[np.float64]:
-        """Copy of the reference profile used to linearize third-order constraints."""
+        """Copy of the reference profile used to linearize the third-order
+        constraints."""
         ...
 
     @property
     def idx_s_start(self) -> int:
-        """Start station index of the optimization interval."""
+        """Station id of the first station of the problem."""
         ...
 
     @property
     def idx_s_final(self) -> int:
-        """Final station index implied by ``a_linearization``."""
+        """Station id of the last station,
+        ``idx_s_start + len(a_linearization) - 1``."""
         ...
 
     @property
@@ -70,27 +133,32 @@ class Topp3Problem:
 
     @property
     def num_stationary_max(self) -> tuple[int, int]:
-        """Stationary-interval upper bounds as ``(start, end)``."""
+        """Upper bounds on the stationary intervals as ``(start, final)``."""
         ...
 
     @property
     def a_linearization_floor(self) -> float:
-        """Denominator floor used by third-order linearization."""
+        """Lower limit of the denominators of the third-order linearization."""
         ...
 
     @property
     def b_linearization(self) -> NDArray[np.float64] | None:
-        """Copy of the adaptive-linearization ``b`` profile, or ``None``."""
+        """Copy of the ``b`` profile of the adaptive linearization, or ``None``."""
+        ...
+
+    @property
+    def amax_substitute(self) -> NDArray[np.float64] | None:
+        """Copy of the substitute first-order upper bounds, or ``None``."""
         ...
 
     @property
     def s_len(self) -> int:
-        """Number of station samples in this TOPP3 interval."""
+        """Number of stations of the problem."""
         ...
 
     def __init__(
         self,
-        constraints: Constraints,
+        input: ProblemInputLike,
         a_linearization: ArrayLike,
         *,
         idx_s_start: int = 0,
@@ -99,63 +167,13 @@ class Topp3Problem:
         num_stationary_max: NumStationaryMaxLike = 1,
         a_linearization_floor: float = 1.0e-10,
         b_linearization: ArrayLike | None = None,
+        amax_substitute: ArrayLike | None = None,
+        path_regularity_tol: float | None = None,
     ) -> None:
-        """Construct and immediately linearize a TOPP3 problem descriptor.
-
-        Parameters
-        ----------
-        constraints:
-            Usually ``robot.constraints``.
-        a_linearization:
-            One-dimensional ArrayLike reference profile convertible to
-            ``float64``. The descriptor stores a copy.
-        idx_s_start:
-            Start station index of the optimization interval. The final index
-            is ``idx_s_start + len(a_linearization) - 1``.
-        a_boundary:
-            Boundary values of ``a = (ds/dt)^2`` at the start and final
-            station.
-        b_boundary:
-            Boundary values of ``b = dds/dt`` at the start and final station.
-        num_stationary_max:
-            Stationary-boundary upper bound. ``1`` means ``(1, 1)``.
-        a_linearization_floor:
-            Positive denominator floor used when linearizing third-order
-            constraints near ``a = 0``.
-        b_linearization:
-            Optional ``b`` profile of the same previously solved third-order
-            profile whose ``a`` is passed as ``a_linearization``, with the same
-            length. A TOPP2 profile's ``b`` is discretized differently and must
-            not be used. When given, each third-order row is anchored where
-            that row is nearly active at the feasible state
-            ``(a_linearization, b_linearization)`` instead of directly at
-            ``a_linearization``. Recommended when ``a`` spans a wide range and
-            especially when it can approach zero: anchoring both rows of one
-            axis at the same small ``a_linearization[k]`` cancels ``b`` and
-            ``c`` and leaves ``a[k] <= 3 * a_linearization[k]``. On profiles
-            well away from zero, the default direct linearization is cheaper
-            and nearly identical. ``None`` or an empty array selects direct
-            linearization.
-
-        Raises
-        ------
-        ValueError
-            If ``a_linearization`` or ``b_linearization`` cannot be converted
-            to a one-dimensional ``float64`` array, or if
-            ``num_stationary_max`` is not an integer or integer pair.
-        CoppError
-            If Rust validation or third-order constraint linearization fails,
-            including a non-empty ``b_linearization`` whose length differs
-            from ``a_linearization``.
-        """
         ...
 
     def validate(self) -> None:
-        """Rebuild the Rust TOPP3 problem and refresh jerk linearization.
-
-        This method may update cached third-order affine rows in the referenced
-        constraint buffer.
-        """
+        """Rebuild and linearize this TOPP3 problem to check it; nothing is stored."""
         ...
 
 
@@ -165,9 +183,28 @@ def topp3_lp(
 ) -> Profile3rd:
     """Solve a TOPP3 problem with the Clarabel LP backend.
 
-    ``options=None`` uses Rust ``ClarabelOptionsBuilder`` defaults.
-    The returned ``Profile3rd`` is available only when the Clarabel status is
-    accepted by ``options``; otherwise this strict API raises ``CoppError``.
+    The result is the accepted profile. To inspect the raw Clarabel result,
+    use ``solve_expert``.
+
+    Parameters
+    ----------
+    problem : Topp3Problem
+        The problem, usually built on a path instance with a reference profile
+        ``a_linearization``.
+    options : ClarabelOptions | None, default=None
+        Clarabel options; ``None`` uses the defaults.
+
+    Returns
+    -------
+    Profile3rd
+        The third-order profile ``(a, b)``.
+
+    Raises
+    ------
+    CoppError
+        If the problem or the options are invalid for the current rows, the
+        solver setup fails, or the solver ends with a status that ``options``
+        does not accept.
     """
     ...
 
@@ -176,14 +213,25 @@ def topp3_lp_expert(
     problem: Topp3Problem,
     options: ClarabelOptions | None = None,
 ) -> Copp3ClarabelResult:
-    """Solve TOPP3-LP and return raw Clarabel diagnostics.
+    """Solve a TOPP3 problem with the Clarabel LP backend and return its diagnostics.
 
-    Non-accepted Clarabel statuses do not raise merely because the status is
-    not accepted by ``options``. Inspect ``result.profile`` and
-    ``result.solver_status`` to decide whether an accepted high-level profile
-    is available. ``result.profile is None`` means no accepted profile was
-    extracted. This shares ``Copp3ClarabelResult`` with TOPP3-SOCP and
-    COPP3-SOCP.
+    Unlike ``solve``, ``solve_expert`` does not raise when the solver ends
+    with a status that ``options`` does not accept: inspect
+    ``result.solver_status``, and the profile is ``None``. Errors such as an
+    invalid problem or a failed solver setup still raise ``CoppError``.
+
+    Parameters
+    ----------
+    problem : Topp3Problem
+        The problem.
+    options : ClarabelOptions | None, default=None
+        Clarabel options; ``None`` uses the defaults.
+
+    Returns
+    -------
+    Copp3ClarabelResult
+        The accepted profile or ``None``, and the raw Clarabel status, vectors,
+        and residuals.
     """
     ...
 
@@ -194,7 +242,28 @@ def topp3_socp(
 ) -> Profile3rd:
     """Solve a TOPP3 problem with the Clarabel SOCP backend.
 
-    ``options=None`` uses Rust ``ClarabelOptionsBuilder`` defaults.
+    The result is the accepted profile. To inspect the raw Clarabel result,
+    use ``solve_expert``.
+
+    Parameters
+    ----------
+    problem : Topp3Problem
+        The problem, usually built on a path instance with a reference profile
+        ``a_linearization``.
+    options : ClarabelOptions | None, default=None
+        Clarabel options; ``None`` uses the defaults.
+
+    Returns
+    -------
+    Profile3rd
+        The third-order profile ``(a, b)``.
+
+    Raises
+    ------
+    CoppError
+        If the problem or the options are invalid for the current rows, the
+        solver setup fails, or the solver ends with a status that ``options``
+        does not accept.
     """
     ...
 
@@ -203,9 +272,24 @@ def topp3_socp_expert(
     problem: Topp3Problem,
     options: ClarabelOptions | None = None,
 ) -> Copp3ClarabelResult:
-    """Solve TOPP3-SOCP and return raw Clarabel diagnostics.
+    """Solve a TOPP3 problem with the Clarabel SOCP backend and return its diagnostics.
 
-    The result type is shared with ``topp3_lp_expert`` and
-    ``copp3_socp_expert``.
+    Unlike ``solve``, ``solve_expert`` does not raise when the solver ends
+    with a status that ``options`` does not accept: inspect
+    ``result.solver_status``, and the profile is ``None``. Errors such as an
+    invalid problem or a failed solver setup still raise ``CoppError``.
+
+    Parameters
+    ----------
+    problem : Topp3Problem
+        The problem.
+    options : ClarabelOptions | None, default=None
+        Clarabel options; ``None`` uses the defaults.
+
+    Returns
+    -------
+    Copp3ClarabelResult
+        The accepted profile or ``None``, and the raw Clarabel status, vectors,
+        and residuals.
     """
     ...

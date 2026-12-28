@@ -1,11 +1,11 @@
 [package]
 name = "copp"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Convex-objective path parameterization for robotic trajectory planning."
 license = "MIT"
-repository = "https://github.com/TOPP-THU/copp"
+repository = "https://github.com/COPP-PRO/copp"
 homepage = "https://copp.pro"
 documentation = "https://docs.rs/copp"
 readme = "README.md"
@@ -21,8 +21,6 @@ include = [
     "/src/**",
     "/build.rs",
     "/examples/**",
-    # examples/path_smoothing.rs reuses the path cases from this test file.
-    "/tests/test_path_smoothing.rs",
     "/bindings/cpp/src/**",
     "/bindings/cpp/include/**",
     "/mathjax-config.html",
@@ -35,16 +33,55 @@ include = [
 name = "copp"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+# The examples sit in topic folders under `examples/`. Cargo finds only
+# `examples/*.rs` and `examples/*/main.rs` by itself, so each example is listed
+# here.
+[[example]]
+name = "topp2_ra"
+path = "examples/solvers/topp2_ra.rs"
+
+[[example]]
+name = "reach_set2"
+path = "examples/solvers/reach_set2.rs"
+
+[[example]]
+name = "copp2_socp"
+path = "examples/solvers/copp2_socp.rs"
+
+[[example]]
+name = "topp3_lp"
+path = "examples/solvers/topp3_lp.rs"
+
+[[example]]
+name = "topp3_socp"
+path = "examples/solvers/topp3_socp.rs"
+
+[[example]]
+name = "copp3_socp"
+path = "examples/solvers/copp3_socp.rs"
+
+[[example]]
+name = "path_smoothing"
+path = "examples/modeling/path_smoothing.rs"
+
 [features]
-default = []
+default = ["fma"]
+# Fuse ordinary floating-point multiply/add operations when the compile target
+# has the instruction (baseline x86-64 does not). Disable with
+# `default-features = false` (or `--no-default-features` on the Cargo CLI).
+fma = []
 c = []
 cpp = ["dep:cxx", "dep:cxx-build"]
-matlab = ["c"]
-python = ["dep:numpy", "dep:pyo3"]
+matlab = [
+    "c",
+]
+python = [
+    "dep:numpy",
+    "dep:pyo3",
+]
 
 
 [dependencies]
-nalgebra = "0.35.0"
 clarabel = "0.11.1"
 thiserror = "2.0.20"
 itertools = "0.15.0"
@@ -55,6 +92,9 @@ cxx = { version = "1.0.202", optional = true }
 numpy = { version = "0.29.0", optional = true, features = ["nalgebra"] }
 pyo3 = { version = "0.29.2", optional = true }
 
+[dependencies.nalgebra]
+version = "0.35.0"
+
 [build-dependencies]
 cxx-build = { version = "1.0", optional = true }
 
@@ -64,12 +104,6 @@ roots = "0.0.8"
 plotters = "0.3.7"
 csv = "1.4.0"
 env_logger = "0.11.11"
-
-# Only use for the final release.
-# [profile.release]
-# opt-level = 3
-# codegen-units = 1
-# lto = "fat"
 
 [package.metadata.docs.rs]
 # The following line adds MathJax support for rendering mathematical equations in documentation.

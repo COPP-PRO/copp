@@ -26,6 +26,7 @@ env:
 
 jobs:
   build-sdist:
+    if: github.repository == 'COPP-PRO/copp'
     name: Build sdist
     runs-on: ubuntu-24.04
 
@@ -49,6 +50,7 @@ jobs:
           if-no-files-found: error
 
   build-wheels-linux:
+    if: github.repository == 'COPP-PRO/copp'
     name: linux-${{ matrix.arch }}
     runs-on: ubuntu-24.04
 
@@ -98,8 +100,12 @@ jobs:
           if-no-files-found: error
 
   build-wheels-native:
+    if: github.repository == 'COPP-PRO/copp'
     name: ${{ matrix.platform.name }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.platform.os }}
+    env:
+      # Let maturin use pyproject.toml for both the macOS build target and the wheel tag.
+      RUSTFLAGS: ${{ matrix.platform.os == 'macos-15' && '-C target-cpu=apple-m1' || '-C target-cpu=generic' }}
 
     strategy:
       fail-fast: false
@@ -140,6 +146,7 @@ jobs:
       - name: Verify runner architecture
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           if ("${{ runner.arch }}" -ne "${{ matrix.platform.arch }}") {
             throw "Expected runner architecture ${{ matrix.platform.arch }}, got ${{ runner.arch }}."
           }
@@ -160,6 +167,59 @@ jobs:
             -i python
             ${{ matrix.platform.extra-args }}
 
+      - name: Install TOML reader for Python 3.9 and 3.10
+        if: runner.os == 'macOS' && (matrix.python-version == '3.9' || matrix.python-version == '3.10')
+        run: python -m pip install tomli
+
+      - name: Check macOS wheel deployment target
+        if: runner.os == 'macOS'
+        env:
+          RUST_TARGET: ${{ matrix.platform.target }}
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:
+              import tomli as tomllib
+
+          target = os.environ["RUST_TARGET"]
+          arch = {"x86_64-apple-darwin": "x86_64", "aarch64-apple-darwin": "arm64"}[target]
+          config = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          minimum = config["tool"]["maturin"]["target"][target]["macos-deployment-target"]
+          expected = f"macosx_{minimum.replace('.', '_')}_{arch}"
+          wheel, = Path("dist").glob("*.whl")
+          tag = wheel.stem.rsplit("-", 1)[-1]
+          if tag != expected:
+              raise SystemExit(f"{target} wheel has tag {tag}, expected {expected} from pyproject.toml")
+          baseline = (*map(int, minimum.split(".")), 0)
+
+          with ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as tmp:
+              libraries = [p for p in archive.namelist() if p.endswith((".so", ".dylib"))]
+              if not libraries:
+                  raise SystemExit(f"No native libraries in {wheel}")
+              for name in libraries:
+                  path = archive.extract(name, tmp)
+                  headers = subprocess.check_output(["xcrun", "otool", "-l", path], text=True)
+                  # Older Intel targets use LC_VERSION_MIN_MACOSX instead of LC_BUILD_VERSION.
+                  versions = re.findall(
+                      r"cmd LC_(?:BUILD_VERSION|VERSION_MIN_MACOSX)\s+cmdsize \d+\s+"
+                      r"(?:platform \S+\s+)?(?:minos|version)\s+([\d.]+)", headers
+                  )
+                  if not versions:
+                      raise SystemExit(f"Missing macOS deployment target in {name}")
+                  for version in versions:
+                      required = tuple(map(int, version.split(".")))
+                      if required > baseline:
+                          raise SystemExit(f"{name} requires macOS {version}, exceeding {tag}")
+                      print(f"{name} requires macOS {version}, compatible with {tag}")
+
       # Native runners can exercise the wheel they just produced, so these
       # platforms need no separate download-and-test job.
       - name: Install wheel
@@ -179,6 +239,7 @@ jobs:
           if-no-files-found: error
 
   test-linux:
+    if: github.repository == 'COPP-PRO/copp'
     name: test linux-${{ matrix.arch }} / Python ${{ matrix.python-version }}
     needs: build-wheels-linux
     runs-on: ${{ matrix.runner }}
@@ -226,9 +287,48 @@ jobs:
       - name: Run Python tests
         run: python -m pytest bindings/python/tests
 
+  # The other test jobs install only numpy and pytest, so they skip the tests of
+  # paths built with JAX, autograd or CasADi. This job runs them and the examples.
+  test-optional:
+    if: github.repository == 'COPP-PRO/copp'
+    name: test linux-x86_64 / optional packages and examples
+    needs: build-wheels-linux
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Download wheels
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: wheels-linux-x86_64
+          path: dist
+
+      - name: Install wheel with its optional packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest "$(ls dist/*-cp313-cp313-*.whl)[all-parametric]"
+          python -c "import autograd, casadi, jax, sympy"
+
+      - name: Run Python tests
+        run: python -m pytest bindings/python/tests
+
+      - name: Run Python examples
+        run: |
+          for example in bindings/python/examples/solvers/*.py; do
+            echo "== $example"
+            python "$example"
+          done
+
   check-version:
     name: Check version matches tag
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+    if: github.repository == 'COPP-PRO/copp' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release')
     runs-on: ubuntu-24.04
 
     steps:
@@ -240,6 +340,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $tagVersion = $env:RELEASE_TAG -replace '^v', ''
           $match = Select-String -Path pyproject.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1
@@ -257,6 +358,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $tagVersion = $env:RELEASE_TAG -replace '^v', ''
           $match = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1
@@ -277,7 +379,8 @@ jobs:
       - build-wheels-linux
       - build-wheels-native
       - test-linux
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - test-optional
+    if: github.repository == 'COPP-PRO/copp' && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -296,6 +399,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $assetPaths = @(
             Get-ChildItem release-assets -Recurse -File |
               Where-Object { $_.Name -like "*.whl" -or $_.Name -like "*.tar.gz" } |
@@ -308,9 +412,21 @@ jobs:
 
           $deadline = (Get-Date).AddMinutes(30)
           while ($true) {
-            $isDraft = & gh release view $env:RELEASE_TAG --json isDraft --jq ".isDraft" 2>$null
-            if ($LASTEXITCODE -eq 0) {
+            $prevNativePref = $PSNativeCommandUseErrorActionPreference
+            $PSNativeCommandUseErrorActionPreference = $false
+            try {
+              $viewOut = & gh release view $env:RELEASE_TAG --json isDraft --jq ".isDraft" 2>&1
+              $viewCode = $LASTEXITCODE
+            } finally {
+              $PSNativeCommandUseErrorActionPreference = $prevNativePref
+            }
+            $viewText = ($viewOut | Out-String).Trim()
+            if ($viewCode -eq 0) {
+              $isDraft = $viewText
               break
+            }
+            if ($viewText -notmatch 'release not found|not found|HTTP 404') {
+              throw "Failed to query release ${env:RELEASE_TAG} (exit $viewCode): $viewText"
             }
             if ((Get-Date) -ge $deadline) {
               throw "Timed out waiting for the C ABI workflow to create draft release $env:RELEASE_TAG."
@@ -335,7 +451,8 @@ jobs:
       - build-wheels-linux
       - build-wheels-native
       - test-linux
-    if: github.event_name == 'release' && github.event.action == 'published'
+      - test-optional
+    if: github.repository == 'COPP-PRO/copp' && (github.event_name == 'release' && github.event.action == 'published')
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:

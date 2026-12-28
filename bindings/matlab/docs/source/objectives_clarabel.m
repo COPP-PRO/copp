@@ -24,10 +24,21 @@
 %
 % * \(\alpha\) and \(\beta\) may be row or column vectors at construction time, but
 %   descriptors store them as double columns.
-% * |normalize| is a per-axis vector with length \(\mathrm{dim}=\mathrm{robot.dim}\) and is stored
-%   as a \(\mathrm{dim} \times 1\) double column.
+% * |normalize| contains one entry per torque row and is stored as a double column.
 % * |time| carries no vector payloads; its \(\alpha\), \(\beta\), and |normalize|
 %   fields are empty \(0 \times 1\) columns.
+
+%% Torque coefficients
+% COPP2 and COPP3 problems normally obtain joint torques from the inverse
+% dynamics of a |PathInstance|. Alternatively, pass |torque_coefficients=C|
+% to the problem constructor. This takes precedence even when an instance
+% is supplied. SCP requires an instance with inverse dynamics.
+%
+% Use |C = instance.torque_coefficients()| or construct
+% |C = copp.TorqueCoefficients(first, A, B, G)|. At each station,
+% \(\tau = A a + B b + G\). Each finite matrix has one row per joint and
+% one column per station, starting at the one-based station |first|.
+% The matrices must cover the entire problem interval.
 
 %% Solver support
 % The practical support matrix is:

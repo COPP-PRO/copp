@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[4]
-PYTHON_SOURCE = ROOT / "bindings" / "python"
-sys.path.insert(0, str(PYTHON_SOURCE))
 
 
 def _read_cargo_package_version() -> str:
@@ -31,8 +28,8 @@ def _read_cargo_package_version() -> str:
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 project = "copp-py"
-copyright = "2026, Yunan Wang, Suqin He, Shize Lin, and Chuxiong Hu"
-author = "Yunan Wang, Suqin He, Shize Lin, and Chuxiong Hu"
+copyright = "2026, Yunan Wang, Suqin He, and Jun Chen"
+author = "Yunan Wang, Suqin He, and Jun Chen"
 release = f"v{_read_cargo_package_version()}"
 
 # -- General configuration ---------------------------------------------------
@@ -67,15 +64,16 @@ autodoc_default_options = {
 napoleon_google_docstring = False
 napoleon_numpy_docstring = True
 
-# Keep strict cross-reference checking useful. PyO3 exposes implementation
-# classes through copp_py._native, while user-facing docs document the public
-# facade modules instead; generated signatures also contain external typing
-# fragments that are not meaningful local documentation targets.
+# Keep strict cross-reference checking useful. Every class of the extension
+# module copp_py._native has one entry in the API pages, so a reference to a
+# class without an entry is reported. Generated signatures also contain
+# external typing fragments that are not meaningful local documentation
+# targets.
 nitpicky = True
 nitpick_ignore_regex = [
-    ("py:class", r"copp_py\._native\..*"),
     ("py:class", r"ArrayLike"),
     ("py:class", r"numpy\..*"),
+    ("py:class", r"os\.PathLike"),
     ("py:class", r"default=.*"),
     ("py:class", r"[0-9]+(?:\.[0-9]+)?"),
     ("py:class", r"callable"),
@@ -84,7 +82,6 @@ nitpick_ignore_regex = [
     ("py:class", r"sympy\..*"),
 ]
 
-templates_path = ["_templates"]
 exclude_patterns = []
 
 
@@ -94,4 +91,23 @@ exclude_patterns = []
 
 html_theme = "alabaster"
 html_title = f"{project} Python {release}"
-html_static_path = ["_static"]
+
+# -- Classes of the extension module -----------------------------------------
+# A solver module exports its classes under short names such as ``Problem``,
+# and several modules share one class. The API pages describe each class once,
+# under its own name, and the short names link to that entry. The entry is
+# written for copp_py._native, the module that defines the class; the hook
+# below keeps the module name out of the displayed signature.
+
+
+def _show_native_classes_by_name(app, doctree):
+    """Drop the name of the extension module from displayed signatures."""
+    from sphinx import addnodes
+
+    for node in list(doctree.findall(addnodes.desc_addname)):
+        if node.astext() == "copp_py._native.":
+            node.parent.remove(node)
+
+
+def setup(app):
+    app.connect("doctree-read", _show_native_classes_by_name)

@@ -15,6 +15,7 @@
 #include "copp/solver/copp2_socp.hpp"
 #include "copp/solver/copp3_socp.hpp"
 #include "copp/solver/reach_set2.hpp"
+#include "copp/solver/scp.hpp"
 #include "copp/solver/topp2_ra.hpp"
 #include "copp/solver/topp3.hpp"
 #include "copp/solver/topp3_lp.hpp"

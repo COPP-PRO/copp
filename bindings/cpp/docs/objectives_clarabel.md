@@ -1,25 +1,22 @@
-\page cpp_objectives_clarabel Objectives And Clarabel
+\page cpp_objectives_clarabel Objectives
 
-COPP solvers optimize convex objectives in addition to satisfying TOPP-style
-constraints.  Clarabel-backed solvers also expose raw solver settings and expert
-diagnostics.
+`<copp/objective.hpp>`
 
-## Include
+To set up a COPP problem, choose one or more objectives and specify a finite, nonnegative `weight` for each one. Pass the list to `Problem`. The additional inputs depend on the objective.
 
-```cpp
-#include <copp/objective.hpp>
-#include <copp/clarabel.hpp>
-```
+| Objective | C++ method | Additional inputs |
+|---|---|---|
+| Traversal time | @ref copp::Objective::Time "Time" | None |
+| Thermal energy | @ref copp::Objective::ThermalEnergy "ThermalEnergy" | Normalization vector `normalize` |
+| Linear objective | @ref copp::Objective::Linear "Linear" | Coefficient vectors `alpha` and `beta` |
+| Total variation of torque | @ref copp::Objective::TotalVariationTorque "TotalVariationTorque" | Normalization vector `normalize` |
 
-or:
 
-```cpp
-#include <copp/copp.hpp>
-```
+Use @ref copp::TorqueLimits "TorqueLimits" to specify upper and lower @ref cpp_robot_constraints "torque limits" separately.
 
-## Objective Descriptors
+# Building an Objective List
 
-Objective factories live in `copp::objective`:
+This two-axis example uses [`copp::objective`](@ref copp::objective) to set the time weight to 1.0 and the thermal energy weight to 0.1. The second argument of `ThermalEnergy` supplies one normalization factor per axis.
 
 ```cpp
 std::vector<copp::Objective> objectives{
@@ -28,96 +25,41 @@ std::vector<copp::Objective> objectives{
 };
 ```
 
-The built-in objective support is:
+[`copp::Objective`](@ref copp::Objective) copies the coefficient vectors. The `Problem` constructor checks their lengths against the number of torque components and the planning range.
+
+# Objectives Supported by Each Solver
 
 | Objective | COPP2-SOCP | COPP3-SOCP |
-|---|---:|---:|
+|---|:---:|:---:|
 | `Time` | yes | yes |
 | `ThermalEnergy` | yes | yes |
 | `Linear` | yes | yes |
 | `TotalVariationTorque` | yes | yes |
 
-For `Linear`, expected vector lengths depend on solver order:
+# Vector Lengths and Torque Coefficients
 
-- COPP2: `alpha.size() == s_len`, `beta.size() == s_len - 1`
-- COPP3: `alpha.size() == s_len`, `beta.size() == s_len`
+<b>Thermal energy and total variation of torque</b> Supply one finite, nonnegative entry in `normalize` for each torque component, in the same order.
 
-Torque-related objectives use the robot's inverse-dynamics callback when one is
-installed.  Otherwise they use point-mass dynamics `tau = ddq`.
+<b>Linear objective</b> For `Linear`, supply `alpha` for squared parameter speeds `a` and `beta` for parameter accelerations `b`. Entries in both vectors must be finite and may be negative.
 
-## Clarabel Options
+The station count `s_len` includes both endpoints. The length of `beta` depends on the @ref cpp_order_profiles "discretization of parameter acceleration".
 
-`copp::clarabel::Options` combines COPP's acceptance policy with raw Clarabel
-settings:
+| Model | Length of `alpha` | Length of `beta` |
+|---|---|---|
+| COPP2 | `alpha.size() == s_len` | `beta.size() == s_len - 1` |
+| COPP3 | `alpha.size() == s_len` | `beta.size() == s_len` |
 
-```cpp
-copp::clarabel::Options options;
-options.allow_almost_solved = true;
-options.clarabel_settings.max_iter = 200;
-options.clarabel_settings.verbose = false;
-```
+The [local indices](@ref cpp_station_ranges) of `alpha` and `beta` match those of `a` and `b`, respectively.
 
-`copp::clarabel::Settings` mirrors the current raw Clarabel setting surface, so
-advanced users can tune tolerances, iteration limits, linear solver choices, and
-equilibration behavior without dropping down to Rust.
+<b>Torque inputs</b> Thermal energy and total variation of torque require a path instance with a dynamics model or explicit torque coefficients for each station.
 
-## Expert Results
+For a single solve, coefficients supplied through [`ProblemInput::with_torque_coefficients`](@ref copp::ProblemInput::with_torque_coefficients) take precedence. They are required for torque objectives when the only input is `copp::Constraints`.
 
-`solve` returns only an accepted profile:
+For thermal energy or torque variation in @ref cpp_solvers_scp "full-path SCP", provide a path instance with a dynamics model. `scp::Solver` computes torque coefficients from that model and rejects explicit coefficients at construction.
 
-```cpp
-auto a = copp::solver::copp2_socp::solve(problem, options);
-```
+For solvers that use Clarabel, see @ref cpp_clarabel to adjust settings and read diagnostics.
 
-`solve_expert` returns diagnostics even when no profile is accepted:
+# Related Examples
 
-```cpp
-auto expert = copp::solver::copp2_socp::solve_expert(problem, options);
-
-if (expert.a) {
-    std::cout << "accepted profile length = " << expert.a->size() << "\n";
-} else {
-    std::cout << "Clarabel status = "
-              << static_cast<int>(expert.solver_status)
-              << ", iterations = "
-              << expert.iterations
-              << "\n";
-}
-```
-
-Expert results include raw Clarabel vectors, residuals, status, objective value
-where applicable, per-objective terms, and linear-solver metadata.
-
-## Complete COPP2-SOCP Example
-
-```cpp
-std::vector<double> s{0.0, 0.5, 1.0};
-std::vector<double> amax{1.0, 1.0, 1.0};
-
-copp::Robot robot(1, s.size());
-robot.append_s(s);
-robot.constraints().add_constraint_1st(amax, 0);
-
-namespace copp2 = copp::solver::copp2_socp;
-
-copp2::Problem problem{
-    robot,
-    {copp::objective::Time(1.0)},
-    copp::IndexInterval{0, s.size() - 1},
-    copp::Boundary2{0.0, 0.0},
-};
-
-copp::clarabel::Options options;
-options.allow_almost_solved = true;
-
-auto expert = copp2::solve_expert(problem, options);
-if (expert.a) {
-    auto time = copp::interpolation::s_to_t_topp2(s, *expert.a);
-}
-```
-
-## Tutorial Sources
-
-- `bindings/cpp/examples/copp2_socp.cpp`
-- `bindings/cpp/examples/copp3_socp.cpp`
-- `bindings/cpp/examples/robot_inverse_dynamics.cpp`
+- @ref cpp_example_socp2 "Time and thermal energy with COPP2-SOCP"
+- @ref cpp_example_socp_energy "Thermal energy with COPP3-SOCP"

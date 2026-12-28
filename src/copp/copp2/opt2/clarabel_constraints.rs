@@ -18,14 +18,14 @@ use crate::copp::clarabel_backend::ConstraintsClarabel;
 use crate::copp::constraints::Constraints;
 use crate::copp::copp2::formulation::Topp2Problem;
 use crate::diag::{Verboser, Verbosity};
+use crate::math::float::FloatMulAdd;
 use clarabel::solver::{NonnegativeConeT, SupportedConeT, ZeroConeT};
-use core::f64;
 
 /// Assemble the standard TOPP2 feasibility constraints into Clarabel triplet buffers.
 ///
 /// # Included blocks
 /// 1. Boundary equalities: `a[0] = a_start`, `a[n] = a_final`.
-/// 2. First-order bounds for interior nodes.
+/// 2. First-order bounds across `0..=n` (including boundary stations).
 /// 3. Second-order acceleration bounds using finite-difference coupling.
 /// 4. Final nonnegative cone packing for all inequality rows added after boundary equalities.
 ///
@@ -49,8 +49,8 @@ pub(crate) fn clarabel_standard_constraint_topp2(
                          b: &Vec<f64>,
                          cones: &Vec<SupportedConeT<f64>>| {
         if verboser.is_enabled(Verbosity::Debug) {
-            crate::verbosity_log!(
-                crate::diag::Verbosity::Summary,
+            crate::diag::copp_log!(
+                crate::diag::Verbosity::Debug,
                 "clarabel_standard_constraint_topp2[{phase}]: row={}, col={}, val={}, b={}, cones={}",
                 row.len(),
                 col.len(),
@@ -68,7 +68,7 @@ pub(crate) fn clarabel_standard_constraint_topp2(
     clarabel_a_point_constraint_topp2(a_final, n, (row, col, val, b, cones));
     report_counts("a_final", row, col, val, b, cones);
     let n_rows_old = b.len();
-    // Step 1.3 first-order constraints (num_val<=2*(n-1), num_b<=2*(n-1), num_cone<=1 if packed independently)
+    // Step 1.3 first-order constraints (num_val<=2*(n+1), num_b<=2*(n+1), num_cone<=1 if packed independently)
     // A*x-b = -s = -1*a[k] <= 0
     // A*x-b = -s = 1*a[k] - amax[k] <= 0
     clarabel_1order_constraint_topp2(
@@ -110,12 +110,12 @@ pub(crate) fn clarabel_standard_capacity_topp2(
     let count_acc_constraints = constraints.count_rows_acc(idx_s_start, idx_s_final + 1);
     // Step 1. Boundary constraints (num_val<=4; num_b<=4; num_cone==2)
     // Step 2. first-order constraints
-    // num_val<=2*(n-1), num_b<=2*(n-1)
+    // num_val<=2*(n+1), num_b<=2*(n+1)
     // Step 3. second-order constraints
     // num_val<=4*count_acc_constraints, num_b<=2*count_acc_constraints
     // Step 4. final inequality cone packing (num_cone==1)
-    let capacity_val = 4 * count_acc_constraints + 2 * (n + 1);
-    let capacity_b = 2 * count_acc_constraints + 2 * (n + 1);
+    let capacity_val = 4 * count_acc_constraints + 2 * (n + 1) + 2;
+    let capacity_b = 2 * count_acc_constraints + 2 * (n + 1) + 2;
     (capacity_val, capacity_b, 3)
 }
 
@@ -136,13 +136,13 @@ fn clarabel_a_point_constraint_topp2(
     cones.push(ZeroConeT(1));
 }
 
-/// Append first-order bounds for interior samples `k=1..n-1`.
+/// Append first-order bounds across all path stations `k=0..=n` (including boundary stations).
 ///
 /// Added inequalities:
 /// - lower bound: `a[k] >= 0`;
 /// - upper bound: `a[k] <= amax[k]` (only when `amax[k]` is finite).
 ///
-/// Upper-bound estimate: `num_val<=2*(n-1)`, `num_b<=2*(n-1)`, `num_cone<=1`.
+/// Upper-bound estimate: `num_val<=2*(n+1)`, `num_b<=2*(n+1)`, `num_cone<=1`.
 ///
 /// If `modify_cones=true`, a single [`NonnegativeConeT`](clarabel::solver::SupportedConeT::NonnegativeConeT) is appended for all added rows.
 fn clarabel_1order_constraint_topp2(
@@ -154,12 +154,13 @@ fn clarabel_1order_constraint_topp2(
 ) {
     let (row, col, val, b, cones) = input;
     // A*x-b = -s = -1*a[k] <= 0
-    row.extend(b.len()..(b.len() + n - 1));
-    col.extend(1..n);
-    val.resize(val.len() + n - 1, -1.0);
-    b.resize(b.len() + n - 1, 0.0);
+    let n_lower = n + 1;
+    row.extend(b.len()..(b.len() + n_lower));
+    col.extend(0..=n);
+    val.resize(val.len() + n_lower, -1.0);
+    b.resize(b.len() + n_lower, 0.0);
     // A*x-b = -s = 1*a[k] - amax[k] <= 0
-    let amax_constraint: Vec<(usize, f64)> = (1..n)
+    let amax_constraint: Vec<(usize, f64)> = (0..=n)
         .filter_map(|k| {
             let amax_curr = constraints.amax_unchecked(idx_s_start + k);
             if amax_curr.is_finite() {
@@ -174,7 +175,7 @@ fn clarabel_1order_constraint_topp2(
     val.resize(val.len() + amax_constraint.len(), 1.0);
     b.extend(amax_constraint.iter().map(|(_, b_)| *b_));
     if modify_cones {
-        cones.push(NonnegativeConeT(n - 1 + amax_constraint.len()));
+        cones.push(NonnegativeConeT(n_lower + amax_constraint.len()));
     }
 }
 
@@ -215,7 +216,7 @@ fn clarabel_2order_constraint_topp2(
                 acc_a
                     .iter()
                     .zip(acc_b.iter())
-                    .map(|(&a_coeff, &b_coeff)| a_coeff + b_coeff * ds_double_reciprocal),
+                    .map(|(&a_coeff, &b_coeff)| b_coeff.madd(ds_double_reciprocal, a_coeff)),
             );
             b.extend(acc_max.iter());
         }
@@ -234,7 +235,7 @@ fn clarabel_2order_constraint_topp2(
                 acc_a
                     .iter()
                     .zip(acc_b.iter())
-                    .map(|(&a_coeff, &b_coeff)| a_coeff - b_coeff * ds_double_reciprocal),
+                    .map(|(&a_coeff, &b_coeff)| (-b_coeff).madd(ds_double_reciprocal, a_coeff)),
             );
             val.extend(acc_b.iter().map(|&b_coeff| b_coeff * ds_double_reciprocal));
             b.extend(acc_max.iter());
@@ -254,11 +255,10 @@ mod tests {
     fn first_order_rows_pair_with_their_b_entries() -> Result<(), ConstraintError> {
         let n = 4;
         let s = [0.0, 1.0, 2.0, 3.0, 4.0];
-        // Finite amax at s[2] and s[3], then at no interior station, where the next rows would
-        // belong to the second-order block.
-        let cases: [&[(usize, f64)]; 2] = [&[(2, 2.0), (3, 3.0)], &[]];
+        // Finite amax including endpoints s[0], s[n], and then no stations at all.
+        let cases: [&[(usize, f64)]; 2] = [&[(0, 0.5), (2, 2.0), (3, 3.0), (4, 1.5)], &[]];
         for amax in cases {
-            let mut constraints = Constraints::with_capacity(1, n + 1);
+            let mut constraints = Constraints::with_capacity(n + 1).unwrap();
             constraints.with_s(s.as_slice())?;
             for &(k, amax_k) in amax {
                 constraints.with_constraint_1order([amax_k].as_slice(), k)?;
@@ -288,27 +288,27 @@ mod tests {
                 true,
             );
 
-            assert_eq!(b.len(), n_rows_old + n - 1 + amax.len());
+            assert_eq!(b.len(), n_rows_old + (n + 1) + amax.len());
             assert!(row.iter().all(|&row_id| row_id < b.len()));
             let mut entries = vec![Vec::new(); b.len()];
             for ((&row_id, &col_id), &value) in row.iter().zip(&col).zip(&val) {
                 entries[row_id].push((col_id, value));
             }
-            // Lower bounds: one row per interior a[k], holding only -1*a[k] against b = 0.
-            for k in 1..n {
-                let row_id = n_rows_old + k - 1;
+            // Lower bounds: one row per station a[k] (0..=n), holding only -1*a[k] against b = 0.
+            for k in 0..=n {
+                let row_id = n_rows_old + k;
                 assert_eq!(entries[row_id], [(k, -1.0)]);
                 assert_eq!(b[row_id], 0.0);
             }
-            // Upper bounds: one row per finite amax[k], holding only +1*a[k] against b = amax[k].
+            // Upper bounds: one row per finite amax[k] (including endpoints), holding +1*a[k] against b = amax[k].
             for (i, &(k, amax_k)) in amax.iter().enumerate() {
-                let row_id = n_rows_old + n - 1 + i;
+                let row_id = n_rows_old + (n + 1) + i;
                 assert_eq!(entries[row_id], [(k, 1.0)]);
                 assert_eq!(b[row_id], amax_k);
             }
             assert!(matches!(
                 cones.as_slice(),
-                [ZeroConeT(1), ZeroConeT(1), NonnegativeConeT(m)] if *m == n - 1 + amax.len()
+                [ZeroConeT(1), ZeroConeT(1), NonnegativeConeT(m)] if *m == (n + 1) + amax.len()
             ));
         }
         Ok(())

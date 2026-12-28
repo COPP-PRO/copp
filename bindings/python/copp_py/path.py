@@ -1,5 +1,3 @@
-r"""Path construction and evaluation namespace."""
-
 from ._native import (
     MatrixLayout,
     OutOfRangeMode,
@@ -10,6 +8,10 @@ from ._native import (
     SmoothingReport,
     SplineConfig,
 )
+from . import _native
+
+# The docstring is written in the extension module, with its Chinese translation.
+__doc__ = _native._doc_path.__doc__
 
 __all__ = [
     "MatrixLayout",

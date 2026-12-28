@@ -1,5 +1,6 @@
 //! Core C ABI types and utility functions.
 
+pub(crate) mod borrow;
 pub mod status;
 pub mod types;
 pub mod verbosity;

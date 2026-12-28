@@ -2,6 +2,7 @@
 
 #include "copp/clarabel.hpp"
 #include "copp/interpolation.hpp"
+#include "copp/solver/topp2_ra.hpp"
 #include "copp/solver/topp3.hpp"
 
 namespace copp::solver::topp3_socp
@@ -10,13 +11,7 @@ namespace copp::solver::topp3_socp
     using Problem = copp::solver::topp3::Problem;
     using Result = copp::solver::topp3::Result;
 
-    /// Solve TOPP3-SOCP and return an accepted third-order profile.
-    ///
-    /// A common SCP workflow solves once with an initial `a_linearization`,
-    /// then rebuilds `topp3_socp::Problem` with the returned `profile.a` and
-    /// solves again. `topp3_socp::Problem` is an alias for the shared
-    /// third-order `copp::solver::topp3::Problem` descriptor used by TOPP3-LP,
-    /// TOPP3-SOCP, and COPP3-SOCP.
+    /// Solve the TOPP3-SOCP problem and return the accepted third-order profile.
     COPP_API Profile3rd solve(const Problem &problem, const clarabel::Options &options = {});
     inline Expected<Profile3rd> solve(
         const Problem &problem,
@@ -46,5 +41,8 @@ namespace copp::solver::topp3_socp
     {
         return solve_expert(problem, clarabel::Options{}, tag);
     }
+
+    using ScpOptions = copp::solver::topp3::ScpOptions;
+    using ScpResult = copp::solver::topp3::ScpResult;
 
 } // namespace copp::solver::topp3_socp

@@ -6,25 +6,49 @@
 # Or use:
 #   powershell -ExecutionPolicy Bypass -File bindings/cpp/scripts/generate_docs.ps1
 
+# The main page (docs/mainpage.md) keeps a title of its own.  With the project
+# name as its title, Doxygen lists the sections of the main page in the tree
+# view beside the other pages instead of below the main page.
 PROJECT_NAME           = "COPP C++ API"
 # Set by scripts/generate_docs.sh and scripts/generate_docs.ps1 from the
 # crate version in Cargo.toml; empty when doxygen is run by hand.
 PROJECT_NUMBER         = $(COPP_VERSION)
-PROJECT_BRIEF          = "C++ interface for COPP trajectory optimization"
+PROJECT_LOGO           = bindings/cpp/docs/theme/copp-mark-tile.svg
 OUTPUT_DIRECTORY       = bindings/cpp/docs
 
-INPUT                  = bindings/cpp/docs \
-                         bindings/cpp/include/copp \
-                         bindings/cpp/examples
+# List reference pages in reading order. The language export preserves these paths.
+INPUT                  = bindings/cpp/docs/mainpage.md
+INPUT                 += bindings/cpp/docs/problem.md
+INPUT                 += bindings/cpp/docs/core_types.md
+INPUT                 += bindings/cpp/docs/path.md
+INPUT                 += bindings/cpp/docs/robot_constraints.md
+INPUT                 += bindings/cpp/docs/inverse_dynamics.md
+INPUT                 += bindings/cpp/docs/objectives_clarabel.md
+INPUT                 += bindings/cpp/docs/solvers.md
+INPUT                 += bindings/cpp/docs/second_order.md
+INPUT                 += bindings/cpp/docs/third_order.md
+INPUT                 += bindings/cpp/docs/scp.md
+INPUT                 += bindings/cpp/docs/clarabel.md
+INPUT                 += bindings/cpp/docs/interpolation.md
+INPUT                 += bindings/cpp/docs/applications.md
+INPUT                 += bindings/cpp/docs/example_topp2.md
+INPUT                 += bindings/cpp/docs/example_lp.md
+INPUT                 += bindings/cpp/docs/example_socp.md
+INPUT                 += bindings/cpp/docs/namespaces.dox \
+                         bindings/cpp/include/copp
 RECURSIVE              = YES
-FILE_PATTERNS          = *.hpp *.cpp *.md *.dox
+FILE_PATTERNS          = *.hpp *.md *.dox
 EXCLUDE                = bindings/cpp/docs/html \
                          bindings/cpp/include/copp/detail
+# Also exclude implementation namespaces in installed headers and unqualified
+# detail:: friend declarations inside public types.
+EXCLUDE_SYMBOLS        = *::detail *::detail::* detail::*
 EXCLUDE_PATTERNS       =
 USE_MDFILE_AS_MAINPAGE = bindings/cpp/docs/mainpage.md
 
+# Include complete programs in the guide without indexing their local declarations.
 EXAMPLE_PATH           = bindings/cpp/examples
-EXAMPLE_PATTERNS       = *.cpp *.hpp
+EXAMPLE_PATTERNS       = *.cpp
 EXAMPLE_RECURSIVE      = YES
 
 GENERATE_HTML          = YES
@@ -32,11 +56,29 @@ HTML_OUTPUT            = html
 GENERATE_LATEX         = NO
 GENERATE_XML           = NO
 GENERATE_TREEVIEW      = YES
-FULL_SIDEBAR           = YES
+# Doxygen Awesome v2.5.0 (https://github.com/jothepro/doxygen-awesome-css).
+# The sidebar-only theme supplies its own full-height sidebar.
+FULL_SIDEBAR           = NO
+TREEVIEW_WIDTH         = 335
+HTML_COLORSTYLE        = LIGHT
+HTML_HEADER            = bindings/cpp/docs/theme/header.html
+HTML_FOOTER            = bindings/cpp/docs/theme/footer.html
+HTML_EXTRA_STYLESHEET  = bindings/cpp/docs/theme/doxygen-awesome.css \
+                         bindings/cpp/docs/theme/doxygen-awesome-sidebar-only.css \
+                         bindings/cpp/docs/theme/copp.css
+HTML_EXTRA_FILES       = bindings/cpp/docs/theme/doxygen-awesome.LICENSE.txt \
+                         bindings/cpp/docs/theme/mathjax.LICENSE.txt \
+                         bindings/cpp/docs/theme/navigation.js \
+                         bindings/cpp/docs/theme/tex-svg-full.js
 SEARCHENGINE           = YES
 ALPHABETICAL_INDEX     = YES
 SHOW_FILES             = YES
 SHOW_NAMESPACES        = YES
+# Match the include directory exported by the CMake target. The type page
+# needs one include at the top, without a second list of files at the end.
+STRIP_FROM_INC_PATH    = bindings/cpp/include/
+SHOW_HEADERFILE        = YES
+SHOW_USED_FILES        = NO
 
 OPTIMIZE_OUTPUT_FOR_C  = NO
 EXTRACT_ALL            = YES
@@ -48,12 +90,11 @@ MARKDOWN_SUPPORT       = YES
 JAVADOC_AUTOBRIEF      = YES
 MULTILINE_CPP_IS_BRIEF = NO
 
-# Doxygen 1.x emits MathJax-v2 style configuration (`MathJax.Hub.Config`), so
-# keep this path on MathJax 2.  Pointing it at `mathjax@3/es5` leaves formulas
-# detected by Doxygen but not rendered by the browser.
+# Keep TeX in the HTML. The header loads the local MathJax 3.2.2 bundle
+# (mathjax/es5/tex-svg-full.js), including SVG glyphs and TeX extensions.
 USE_MATHJAX            = YES
-MATHJAX_RELPATH        = https://cdn.jsdelivr.net/npm/mathjax@2
-FORMULA_FONTSIZE       = 10
+MATHJAX_VERSION        = MathJax_3
+MATHJAX_FORMAT         = SVG
 
 WARNINGS               = YES
 WARN_IF_UNDOCUMENTED   = NO
@@ -81,5 +122,6 @@ PREDEFINED             = COPP_CPP_WITH_EIGEN=1 \
                          COPP_API=
 
 SOURCE_BROWSER         = YES
+VERBATIM_HEADERS       = YES
 REFERENCED_BY_RELATION = NO
 REFERENCES_RELATION    = NO

@@ -105,3 +105,32 @@ def test_path_from_jax_reports_missing_backend_dependency(monkeypatch):
 
     with pytest.raises(ImportError, match=r"copp-py\[jax\]"):
         copp.Path.from_jax(lambda s: [s], 0.0, 1.0)
+
+
+def test_parametric_rejects_complex_wrong_shape_and_invalid_s_range():
+    import copp_py._parametric as parametric
+
+    with pytest.raises(ValueError, match="complex"):
+        parametric._format_sample_major_matrix(
+            np.array([[1.0 + 2.0j, 0.0]]), 2, 1, "sample_major", "q"
+        )
+
+    with pytest.raises(ValueError, match=r"expected sample-major shape \(5, 2\)"):
+        parametric._format_sample_major_matrix(
+            np.zeros((2, 5), dtype=np.float64), 2, 5, "sample_major", "q"
+        )
+
+    with pytest.raises(ValueError, match="s_min"):
+        parametric._validate_s_range(1.0, 1.0)
+
+    with pytest.raises(ValueError, match="finite"):
+        parametric._validate_s_range(0.0, float("inf"))
+
+    with pytest.raises(ValueError, match="finite"):
+        parametric._validate_s_range(-1.0e308, 1.0e308)
+
+    with pytest.raises(ValueError, match="complex"):
+        parametric._asarray_real_f64(np.array([np.complex128(1.0 + 2.0j)], dtype=object), "q")
+
+    with pytest.raises(ValueError, match="complex"):
+        parametric._broadcast_symbolic_component(np.array([1.0 + 2.0j], dtype=object), 1, "q")

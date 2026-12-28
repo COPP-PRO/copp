@@ -113,9 +113,7 @@ pub enum ConstraintError {
     NoMatchOrder,
 
     /// Signed upper/lower bounds violate strict feasibility contract.
-    #[error(
-        "`{bound_name}` requires strict signed limits at every station: upper bound > 0 and lower bound < 0."
-    )]
+    #[error("`{bound_name}` needs upper values > 0 and lower values < 0, and no value may be NaN.")]
     InvalidSignedBounds {
         /// Name of the bound array that violated the signed-bound contract.
         bound_name: &'static str,
@@ -175,6 +173,26 @@ pub enum ConstraintError {
         /// End index of the requested interval.
         end: usize,
     },
+
+    /// A constraint input matrix or bound contains a disallowed non-finite value (`NaN` or infinity).
+    #[error("Non-finite value in `{name}` at row {row}, column {col}: {value}.")]
+    NonFiniteValue {
+        /// Name of the offending constraint input matrix.
+        name: &'static str,
+        /// Zero-based row index of the offending value.
+        row: usize,
+        /// Zero-based column (station) index of the offending value.
+        col: usize,
+        /// The offending non-finite value.
+        value: f64,
+    },
+
+    /// Failed to allocate or safely size internal constraint storage.
+    #[error("Failed to allocate constraint storage: {message}")]
+    AllocationFailed {
+        /// Human-readable allocation failure detail.
+        message: String,
+    },
 }
 
 /// Error type for path construction and path evaluation APIs.
@@ -187,7 +205,7 @@ pub enum ConstraintError {
 pub enum PathError {
     /// Tolerance-bounded waypoint fitting could not produce an audited path.
     ///
-    /// This covers invalid smoothing configuration/input, exhausted knot or
+    /// This covers an invalid smoothing configuration, exhausted knot or
     /// refinement budgets, numerical factorization failures, parameter
     /// resolution loss, and failure of the final physical-unit interval audit.
     /// The variant means construction returned no unchecked fallback curve.
@@ -214,8 +232,11 @@ pub enum PathError {
         /// Upper endpoint of the invalid parameter range.
         s_max: f64,
     },
-    /// Spline order is invalid (must satisfy required minimum/order constraints).
-    #[error("invalid spline order: {order}, expected >= 3")]
+    /// Spline order is invalid (must be an odd integer in `[3, MAX_SPLINE_ORDER]`).
+    #[error(
+        "invalid spline order: {order}, expected an odd integer in [3, {max}]",
+        max = crate::path::MAX_SPLINE_ORDER
+    )]
     InvalidOrder {
         /// Requested spline order.
         order: usize,
@@ -264,6 +285,22 @@ pub enum PathError {
     /// Internal linear system is singular and cannot be solved robustly.
     #[error("singular linear system")]
     SingularSystem,
+    /// Two consecutive waypoints are identical, creating a zero-length segment.
+    #[error("waypoints {index} and {} (counted from 0) are identical: remove the duplicate or split the trajectory there with an explicit stop/dwell", index.saturating_add(1))]
+    DuplicateWaypoint {
+        /// Zero-based column index of the first waypoint in the duplicate pair.
+        index: usize,
+    },
+    /// A waypoint coordinate is NaN or infinite.
+    #[error("waypoint {col}, axis {row} (counted from 0) is not finite: {value}")]
+    NonFiniteWaypoint {
+        /// Zero-based row (axis) index.
+        row: usize,
+        /// Zero-based column (waypoint) index.
+        col: usize,
+        /// The offending non-finite value.
+        value: f64,
+    },
 }
 
 /// Force the debug format of ToppError to be the same as the display format, which is more concise and user-friendly.
@@ -273,6 +310,57 @@ impl std::fmt::Debug for CoppError {
     }
 }
 
+/// Largest memory request, in bytes, that the allocation checks accept (2 GiB).
+///
+/// Sizes that follow from user input (stations, samples, constraint rows) are
+/// checked against this limit before memory is allocated, so a mistyped size
+/// returns an error instead of aborting the host process (Python / MATLAB / C++).
+/// The limit applies to each check, which covers one buffer or a group of buffers
+/// allocated together. It does not bound the total memory of a solve.
+///
+/// 2 GiB is an empirical value: it is far above ordinary problems and does not
+/// depend on the memory of the machine. To change the limit, change only this
+/// constant.
+pub(crate) const MAX_ALLOC_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Check a memory request of `bytes` bytes against [`MAX_ALLOC_BYTES`]. Pass
+/// `None` when computing the size overflowed.
+///
+/// The error is a message that states the requested size and the limit. Callers
+/// wrap it in their own error type.
+#[inline]
+pub(crate) fn check_alloc_bytes(bytes: Option<usize>) -> Result<(), String> {
+    const GIB: f64 = (1024 * 1024 * 1024) as f64;
+    let limit_gib = MAX_ALLOC_BYTES as f64 / GIB;
+    match bytes {
+        Some(bytes) if bytes <= MAX_ALLOC_BYTES => Ok(()),
+        Some(bytes) => Err(format!(
+            "requested {bytes} bytes ({:.2} GiB) of memory, above the limit of {MAX_ALLOC_BYTES} bytes ({limit_gib:.2} GiB)",
+            bytes as f64 / GIB
+        )),
+        None => Err(format!(
+            "requested memory size overflows and is above the limit of {MAX_ALLOC_BYTES} bytes ({limit_gib:.2} GiB)"
+        )),
+    }
+}
+
+/// Return an empty `Vec<T>` with room for `len` elements. A request above
+/// [`MAX_ALLOC_BYTES`] or a lack of memory returns a message instead of aborting
+/// the process. Callers wrap the message in their own error type.
+#[inline]
+pub(crate) fn try_reserve_vec<T>(len: usize) -> Result<Vec<T>, String> {
+    let elem_size = std::mem::size_of::<T>();
+    check_alloc_bytes(len.checked_mul(elem_size))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        format!(
+            "not enough memory for the requested {} bytes",
+            len * elem_size
+        )
+    })?;
+    Ok(buf)
+}
+
 /// Check whether a given s_interval is valid.
 #[inline(always)]
 pub(crate) fn check_s_interval_valid(
@@ -280,7 +368,10 @@ pub(crate) fn check_s_interval_valid(
     idx_s_start: usize,
     idx_s_final: usize,
 ) -> Result<(), CoppError> {
-    if idx_s_final < idx_s_start + 2 {
+    if idx_s_start
+        .checked_add(2)
+        .is_none_or(|min_final| idx_s_final < min_final)
+    {
         Err(CoppError::InvalidInput(
             function_name.into(),
             format!(
@@ -292,7 +383,7 @@ pub(crate) fn check_s_interval_valid(
     }
 }
 
-/// Check the positivity of a given tolerance.
+/// Require finite, nonnegative tolerances with at least one value at or above `f64::EPSILON`.
 #[inline(always)]
 pub(crate) fn check_abs_rel_tol(
     function_name: &str,
@@ -303,13 +394,14 @@ pub(crate) fn check_abs_rel_tol(
 ) -> Result<(), CoppError> {
     check_options_not_nan_infinite(function_name, abs_tol_name, abs_tol)?;
     check_options_not_nan_infinite(function_name, rel_tol_name, rel_tol)?;
-    if abs_tol >= 0.0 && rel_tol >= 0.0 && (abs_tol > f64::EPSILON || rel_tol > f64::EPSILON) {
+    if abs_tol >= 0.0 && rel_tol >= 0.0 && (abs_tol >= f64::EPSILON || rel_tol >= f64::EPSILON) {
         Ok(())
     } else {
         Err(CoppError::InvalidOptions(
             function_name.into(),
             format!(
-                "At least one of {abs_tol_name} = {abs_tol} and {rel_tol_name} = {rel_tol} must be strictly positive."
+                "{abs_tol_name} = {abs_tol} and {rel_tol_name} = {rel_tol} must both be nonnegative, and at least one must be >= {:e}.",
+                f64::EPSILON
             ),
         ))
     }
@@ -324,12 +416,12 @@ pub(crate) fn check_options_not_nan_infinite(
     if var_value.is_nan() {
         Err(CoppError::InvalidOptions(
             function_name.into(),
-            format!("{var_name} = {var_value} must not be NaN",),
+            format!("{var_name} = {var_value} must not be NaN"),
         ))
     } else if var_value.is_infinite() {
         Err(CoppError::InvalidOptions(
             function_name.into(),
-            format!("{var_name} = {var_value} must not be infinite",),
+            format!("{var_name} = {var_value} must not be infinite"),
         ))
     } else {
         Ok(())
@@ -489,13 +581,13 @@ pub(crate) fn check_input_len_equal(
     rhs_name: &str,
     rhs_len: usize,
 ) -> Result<(), CoppError> {
-    if lhs_len != rhs_len {
+    if lhs_len == rhs_len {
+        Ok(())
+    } else {
         Err(CoppError::InvalidInput(
             function_name.into(),
             format!("{lhs_name} = {lhs_len} must equal {rhs_name} = {rhs_len}"),
         ))
-    } else {
-        Ok(())
     }
 }
 
@@ -537,7 +629,7 @@ pub(crate) fn check_non_negative(
     }
 }
 
-/// Check the positivity of a given tolerance.
+/// Require a finite value at or above `f64::EPSILON`.
 #[inline(always)]
 pub(crate) fn check_strictly_positive(
     function_name: &str,
@@ -548,7 +640,7 @@ pub(crate) fn check_strictly_positive(
     if var_value < f64::EPSILON {
         Err(CoppError::InvalidOptions(
             function_name.into(),
-            format!("{var_name} = {var_value} must be strictly positive"),
+            format!("{var_name} = {var_value} must be >= {:e}", f64::EPSILON),
         ))
     } else {
         Ok(())
@@ -560,7 +652,7 @@ pub(crate) fn check_strictly_positive(
 ///
 /// Exact zero selects the root-order branch; it is deliberately not a
 /// floating-point closeness test. A strictly positive
-/// `a = dot(s)^2`, however small, is a nonzero-speed state whose adjacent
+/// `a = dot(s)^2`, however small, is a nonzero-parameter-speed state whose adjacent
 /// interval is validated separately.
 ///
 /// For an exact zero at the initial station, the one-sided expansion
@@ -598,7 +690,7 @@ pub(crate) fn check_boundary_state_copp3_valid(
     // `b = ddot(s)` while the adjacent continuous interval remains positive.
     // Its interval certificate is responsible for deciding that geometry.
     // Treating every `a < EPSILON` as zero rejects valid scale-dependent
-    // boundary states and can break an otherwise bitwise-exact window seam.
+    // boundary states, such as the exact final state of an earlier solve.
     if a_boundary.0 == 0.0 && b_boundary.0 < 0.0 {
         return Err(CoppError::InvalidInput(
             "copp3_socp".into(),
@@ -618,4 +710,54 @@ pub(crate) fn check_boundary_state_copp3_valid(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_ALLOC_BYTES, check_abs_rel_tol, check_alloc_bytes, check_strictly_positive,
+        try_reserve_vec,
+    };
+
+    #[test]
+    fn option_epsilon_lower_bound_is_inclusive() {
+        let single = |x| check_strictly_positive("options", "x", x);
+        let pair = |a, b| check_abs_rel_tol("options", "abs", a, "rel", b);
+        let eps = f64::EPSILON;
+        let below = eps.next_down();
+        for x in [eps, eps.next_up()] {
+            assert!(single(x).is_ok());
+            assert!(pair(x, 0.0).is_ok());
+            assert!(pair(0.0, x).is_ok());
+            assert!(pair(x, x).is_ok());
+        }
+        for x in [below, eps / 2.0, 0.0, -eps, f64::NAN, f64::INFINITY] {
+            assert!(single(x).is_err());
+            assert!(pair(x, x).is_err());
+        }
+        for x in [-eps, f64::NAN, f64::INFINITY] {
+            assert!(pair(x, eps).is_err());
+            assert!(pair(eps, x).is_err());
+        }
+    }
+
+    #[test]
+    fn allocation_errors_state_the_requested_size_and_the_limit() {
+        assert!(check_alloc_bytes(Some(0)).is_ok());
+        assert!(check_alloc_bytes(Some(MAX_ALLOC_BYTES)).is_ok());
+
+        let limit = format!("limit of {MAX_ALLOC_BYTES} bytes");
+        let above = MAX_ALLOC_BYTES + 1;
+        let message = check_alloc_bytes(Some(above)).unwrap_err();
+        assert!(message.contains(&format!("requested {above} bytes")));
+        assert!(message.contains(&limit));
+
+        let message = check_alloc_bytes(None).unwrap_err();
+        assert!(message.contains("overflows"));
+        assert!(message.contains(&limit));
+
+        assert!(try_reserve_vec::<f64>(16).unwrap().capacity() >= 16);
+        assert!(try_reserve_vec::<f64>(MAX_ALLOC_BYTES / 8 + 1).is_err());
+        assert!(try_reserve_vec::<f64>(usize::MAX).is_err());
+    }
 }

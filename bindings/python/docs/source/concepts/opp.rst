@@ -65,21 +65,29 @@ descriptors require an ``a_linearization`` profile. A common practical pattern
 is:
 
 1. Solve TOPP2-RA to obtain a feasible second-order seed ``a``.
-2. Optionally tighten ``robot.constraints`` with ``amax_substitute``.
-3. Build a TOPP3 or COPP3 problem with that seed.
+2. Build a TOPP3 or COPP3 problem with that seed as ``a_linearization``.
+3. Optionally pass the seed as ``amax_substitute`` as well: the problem reads
+   it as the first-order upper bounds :math:`a_k \le a_{\max,k}`, which
+   tightens the linearized jerk rows.
 4. Rebuild the third-order problem with the previous third-order solution when
    running a second refinement iteration, passing its ``a`` as
    ``a_linearization`` and its ``b`` as ``b_linearization``.
 
+``copp.solver.scp.ScpSolver`` runs this pattern by itself, without an
+``a_linearization``, and is the recommended way to solve a third-order
+problem; see :ref:`Sequential Convex Programming <scp>`.
+
 Problem Descriptors and Live Data
 ---------------------------------
 
-Python ``Problem`` objects are lightweight descriptors over live model data.
-``Topp2Problem`` stores a reference to a ``Constraints`` proxy, while
-``Copp2Problem`` stores a reference to the ``Robot`` plus Python-owned
-objective descriptors. They do not copy the robot or constraint buffer. If you
-mutate the referenced ``robot`` or ``constraints`` after constructing the
-problem, later ``validate()`` and solver calls use the current contents.
+Python ``Problem`` objects are lightweight descriptors over live constraint
+rows. Every problem stores a reference to its ``input``: a ``Constraints``
+object, alone or as the pair ``(instance, constraints)`` with the path instance
+whose stations it describes. COPP problems also store Python-owned objective
+descriptors. Problems do not copy the rows. If you change the referenced rows
+after constructing the problem, for example with ``Constraints.add_limits`` or
+``Constraints.add_constraint_1st``, later ``validate()`` and solver calls use
+the current contents.
 
 The descriptor configuration itself is immutable. To change an interval,
 boundary value, objective list, or third-order linearization profile, construct
@@ -88,18 +96,17 @@ a new problem object.
 For third-order problems, construction follows the Rust
 ``build_with_linearization()`` model. ``Topp3Problem`` and ``Copp3Problem``
 copy the supplied ``a_linearization`` into the descriptor, then build a Rust
-problem and refresh the affine jerk-linearization rows cached in the referenced
-constraint buffer. Raw nonlinear jerk rows remain unchanged. Calling
-``validate()`` or a third-order solver later repeats that refresh against the
-current robot or constraint data and the descriptor's copied
-``a_linearization``.
+problem that linearizes the jerk constraints into affine rows of its own. The
+referenced rows are only read, and the descriptor keeps no linearized rows.
+Calling ``validate()`` or a third-order solver later linearizes again against
+the current rows and the descriptor's copied ``a_linearization``.
 
 When refining a third-order solve with a new profile, build a new descriptor:
 
 .. code-block:: python
 
    problem = copp.solver.topp3_socp.Problem(
-       robot.constraints,
+       (instance, constraints),
        profile.a,
        idx_s_start=0,
        a_boundary=(0.0, 0.0),

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="$langISO">
+<head>
+<meta charset="utf-8">
+<meta name="generator" content="Doxygen $doxygenversion">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$projectname: $title</title>
+<link rel="icon" href="$relpath^$projectlogo" type="image/svg+xml">
+<link rel="stylesheet" href="$relpath^tabs.css">
+<!--BEGIN HTML_DYNAMIC_SECTIONS-->
+<script src="$relpath^dynsections.js"></script>
+<!--END HTML_DYNAMIC_SECTIONS-->
+<!--BEGIN HTML_CODE_FOLDING-->
+<script src="$relpath^codefolding.js"></script>
+<!--END HTML_CODE_FOLDING-->
+<!--BEGIN COPY_CLIPBOARD-->
+<script src="$relpath^clipboard.js"></script>
+<!--END COPY_CLIPBOARD-->
+$treeview
+$search
+<link rel="stylesheet" href="$relpath^$stylesheet">
+$extrastylesheet
+<script defer src="$relpath^navigation.js"></script>
+<script>
+  window.MathJax = {
+    options: { enableMenu: false },
+    startup: {
+      ready() {
+        MathJax.startup.defaultReady();
+        const tex = MathJax.startup.document.inputJax[0];
+        tex.preFilters.add(({ math }) => {
+          if (!math.display) math.math = "\\displaystyle " + math.math;
+        });
+      }
+    }
+  };
+  const root = document.documentElement;
+  try {
+    const saved = localStorage.getItem("copp.theme");
+    if (saved === "dark" || saved === "light") root.classList.add(saved + "-mode");
+  } catch { /* Local storage may be disabled for file URLs. */ }
+</script>
+<script defer id="MathJax-script" src="$relpath^tex-svg-full.js"></script>
+</head>
+<body>
+<div id="top">
+<div id="titlearea">
+  <a id="projectname" href="$relpath^index.html">
+    <img src="$relpath^$projectlogo" alt="" width="40" height="40">
+    <span><strong>COPP</strong> C++ API</span><!--BEGIN PROJECT_NUMBER--><span id="projectnumber">$projectnumber</span><!--END PROJECT_NUMBER-->
+  </a>
+  <button type="button" id="theme-toggle">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <path class="moon" d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/>
+      <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
+    </svg>
+  </button>
+</div>
+<script>
+  const toggle = document.getElementById("theme-toggle");
+  const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+  function updateTheme() {
+    const dark = root.classList.contains("dark-mode") ||
+      (!root.classList.contains("light-mode") && systemTheme.matches);
+    toggle.setAttribute("aria-pressed", String(dark));
+    toggle.title = root.lang.startsWith("zh") ? "夜间模式" : "Dark mode";
+  }
+  toggle.addEventListener("click", () => {
+    const mode = toggle.getAttribute("aria-pressed") === "true" ? "light" : "dark";
+    root.classList.remove("light-mode", "dark-mode");
+    root.classList.add(mode + "-mode");
+    try { localStorage.setItem("copp.theme", mode); } catch { /* Keep the current page usable. */ }
+    updateTheme();
+  });
+  systemTheme.addEventListener("change", updateTheme);
+  updateTheme();
+</script>
+<!-- end header part -->

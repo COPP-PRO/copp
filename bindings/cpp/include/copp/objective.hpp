@@ -11,9 +11,7 @@ namespace copp
 
     /// Objective kinds accepted by COPP optimization solvers.
     ///
-    /// The names mirror Rust/Python `CoppObjective`. COPP2 currently supports
-    /// all four standard objectives: time, linear, thermal energy, and
-    /// total-variation torque.
+    /// COPP2-SOCP and COPP3-SOCP support all four objective types.
     enum class ObjectiveKind
     {
         Time = 0,
@@ -22,7 +20,7 @@ namespace copp
         TotalVariationTorque = 3,
     };
 
-    /// Owning objective descriptor used by C++ COPP solver problem objects.
+    /// An objective with its own weights and coefficient data.
     ///
     /// This class only stores weights and coefficient vectors. Validation is
     /// performed when a solver `Problem` is constructed, because the expected
@@ -30,19 +28,20 @@ namespace copp
     class Objective
     {
     public:
-        /// Minimize traversal time.
+        /// Select the traversal time objective.
         ///
-        /// @param weight Nonnegative scalar weight.
+        /// @param weight Finite nonnegative weight.
         static Objective Time(double weight = 1.0)
         {
             return Objective(ObjectiveKind::Time, weight, {}, {}, {});
         }
 
-        /// Add a linear torque objective.
+        /// Set a linear objective. The coefficient vectors are copied.
         ///
-        /// The objective uses coefficient vectors copied from `alpha` and
-        /// `beta`. Expected lengths depend on the solver/problem dimension and
-        /// are validated when constructing a COPP problem.
+        /// @param weight Finite nonnegative weight.
+        /// @param alpha One finite coefficient per station for squared parameter speed `a`.
+        /// @param beta Finite coefficients for parameter acceleration `b`, one per interval
+        /// for COPP2 and one per station for COPP3.
         static Objective Linear(
             double weight,
             Span<const double> alpha,
@@ -65,11 +64,11 @@ namespace copp
                           Span<const double>(beta.begin(), beta.size()));
         }
 
-        /// Penalize normalized squared torque / thermal energy.
+        /// Set the thermal energy objective.
         ///
-        /// @param weight Nonnegative scalar weight.
-        /// @param normalize Per-axis normalization vector copied into the
-        /// objective descriptor.
+        /// @param weight Finite nonnegative weight.
+        /// @param normalize One finite nonnegative normalization factor per torque component.
+        /// The objective stores a copy of the vector.
         static Objective ThermalEnergy(double weight, Span<const double> normalize)
         {
             return Objective(
@@ -87,9 +86,13 @@ namespace copp
                 Span<const double>(normalize.begin(), normalize.size()));
         }
 
-        /// Penalize total variation of torque along the path.
+        /// Set the total variation of torque objective.
         ///
-        /// This objective is supported by the SOCP solvers.
+        /// Supported by COPP2-SOCP and COPP3-SOCP.
+        ///
+        /// @param weight Finite nonnegative weight.
+        /// @param normalize One finite nonnegative normalization factor per torque component.
+        /// The objective stores a copy of the vector.
         static Objective TotalVariationTorque(double weight, Span<const double> normalize)
         {
             return Objective(
@@ -144,6 +147,7 @@ namespace copp
             {
                 return {};
             }
+            detail::check_span_non_null(values.data(), values.size());
             return std::vector<double>(values.data(), values.data() + values.size());
         }
 
@@ -154,7 +158,7 @@ namespace copp
         std::vector<double> normalize_;
     };
 
-    /// Python-like objective factory namespace.
+    /// Functions for constructing objectives.
     ///
     /// Example:
     /// ```cpp

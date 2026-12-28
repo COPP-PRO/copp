@@ -4,10 +4,12 @@ Quickstart
 The shortest reliable Python workflow is:
 
 1. Build a geometric path ``q(s)``.
-2. Sample the path on a station grid ``s`` and store path derivatives in a
-   ``Robot`` or ``Constraints`` buffer.
-3. Add physical limits.
-4. Build a TOPP or COPP problem descriptor.
+2. Create a ``Robot`` and track the path on a station grid ``s``:
+   ``Robot.track`` returns a path instance.
+3. Collect the physical limits in a ``LimitSet`` and turn them into the
+   constraint rows of the path with ``PathInstance.generate_constraints``.
+4. Build a TOPP or COPP problem descriptor on the pair of the path instance
+   and its constraints.
 5. Run a solver and convert the path-domain profile into time-domain samples.
 
 The second-order state used by TOPP2/COPP2 is
@@ -28,7 +30,7 @@ The following example constructs an analytic path, applies symmetric velocity
 and acceleration limits, solves TOPP2-RA, and samples ``s(t)`` on a uniform
 time grid.
 
-.. literalinclude:: ../../examples/topp2_ra.py
+.. literalinclude:: ../../examples/solvers/topp2_ra.py
    :language: python
    :linenos:
 

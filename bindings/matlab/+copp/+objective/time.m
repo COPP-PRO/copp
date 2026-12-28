@@ -3,14 +3,15 @@ function objective = time(weight)
 %
 % OBJ = copp.objective.time(WEIGHT) returns a lightweight MATLAB
 % descriptor for the COPP time objective. COPP solvers minimize the weighted
-% sum of objective terms, so WEIGHT must be finite and nonnegative.
+% sum of objective terms, so WEIGHT must be finite and nonnegative (default
+% 1.0).
 %
 % The descriptor is MATLAB-owned data. It carries no vector payloads:
 % alpha, beta, and normalize are empty 0-by-1 double columns. Solver Problem
 % objects borrow it only while packing a native C ABI CoppObjective array for
 % a solve call.
 arguments
-    weight (1,1) double {mustBeReal, mustBeFinite, mustBeNonnegative}
+    weight (1,1) double {mustBeReal, mustBeFinite, mustBeNonnegative} = 1.0
 end
 
 objective = struct( ...

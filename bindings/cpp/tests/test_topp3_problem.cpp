@@ -24,13 +24,13 @@ int main()
     const std::vector<double> amax{1.0, 1.0, 1.0, 1.0, 1.0};
     const std::vector<double> a_linearization{0.25, 0.25, 0.25, 0.25, 0.25};
 
-    copp::Constraints constraints(1, s.size());
+    copp::Constraints constraints(s.size());
     constraints.append_s(s)
         .add_constraint_1st(amax, 0);
 
     copp::Boundary3 boundary{0.25, 0.25, 0.0, 0.0};
     copp::solver::topp3::Problem problem(
-        constraints.ref(),
+        constraints,
         a_linearization,
         0,
         boundary);

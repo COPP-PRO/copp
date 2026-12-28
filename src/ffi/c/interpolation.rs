@@ -5,7 +5,7 @@ use crate::copp::copp2::stable::basic::{a_to_b_topp2, s_to_t_topp2, t_to_s_topp2
 use crate::copp::copp3::stable::basic::{s_to_t_topp3, t_to_s_topp3};
 use crate::copp::copp3::stable::topp3_socp::force_positive_a;
 use crate::diag::CoppError;
-use crate::ffi::c::core::status::panic_to_status;
+use crate::ffi::c::core::status::{panic_to_status, set_last_error_message};
 use crate::ffi::c::{CoppSliceF64, CoppSliceMutF64, CoppStatus, CoppVecF64};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -100,15 +100,18 @@ pub unsafe extern "C" fn copp_s_to_t_2nd(
     out_t_s: *mut CoppVecF64,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_t_final.is_null() || out_t_s.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_t_final = match crate::ffi::c::core::types::checked_out_ptr(out_t_final) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
     let out_t_s = match CoppVecF64::out_ptr(out_t_s) {
         Ok(out_t_s) => out_t_s,
         Err(status) => return status,
     };
-    // SAFETY: `out_t_s` was checked for null above; caller must provide a valid
-    // output location as part of the C ABI contract.
+    if let Err(status) = crate::ffi::c::core::types::check_distinct_pair(out_t_final, out_t_s) {
+        return status;
+    }
+    // SAFETY: `out_t_s` was validated via `checked_out_ptr` above.
     unsafe {
         CoppVecF64::write_empty_to(out_t_s);
     }
@@ -121,10 +124,9 @@ pub unsafe extern "C" fn copp_s_to_t_2nd(
         let a = unsafe { a.as_slice()? };
         let (t_final, t_s) = s_to_t_topp2(s, a, t0).map_err(interpolation_status)?;
 
-        // SAFETY: `out_t_final` is checked for null above and is expected to be
-        // valid for writes by the C ABI contract.
+        // SAFETY: `out_t_final` and `out_t_s` are distinct validated pointers.
         unsafe {
-            out_t_final.write(t_final);
+            out_t_final.as_ptr().write(t_final);
         }
         // SAFETY: Same checked output location as above.
         unsafe {
@@ -168,7 +170,7 @@ pub unsafe extern "C" fn copp_t_to_s_uniform_2nd(
     t_s: CoppSliceF64,
     t0: f64,
     dt: f64,
-    include_final: bool,
+    include_final: u8,
     out_s_t: *mut CoppVecF64,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
@@ -177,7 +179,7 @@ pub unsafe extern "C" fn copp_t_to_s_uniform_2nd(
             s,
             a,
             t_s,
-            InterpolationMode::UniformTimeGrid(t0, dt, include_final),
+            InterpolationMode::UniformTimeGrid(t0, dt, include_final != 0),
         )
         .map_err(interpolation_status)
     })
@@ -255,15 +257,18 @@ pub unsafe extern "C" fn copp_s_to_t_3rd(
     out_t_s: *mut CoppVecF64,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_t_final.is_null() || out_t_s.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_t_final = match crate::ffi::c::core::types::checked_out_ptr(out_t_final) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
     let out_t_s = match CoppVecF64::out_ptr(out_t_s) {
         Ok(out_t_s) => out_t_s,
         Err(status) => return status,
     };
-    // SAFETY: `out_t_s` was checked for null above; caller must provide a valid
-    // output location as part of the C ABI contract.
+    if let Err(status) = crate::ffi::c::core::types::check_distinct_pair(out_t_final, out_t_s) {
+        return status;
+    }
+    // SAFETY: `out_t_s` was validated via `checked_out_ptr` above.
     unsafe {
         CoppVecF64::write_empty_to(out_t_s);
     }
@@ -280,10 +285,9 @@ pub unsafe extern "C" fn copp_s_to_t_3rd(
             s_to_t_topp3(s, (a, b, (num_stationary_start, num_stationary_end)), t0)
                 .map_err(interpolation_status)?;
 
-        // SAFETY: `out_t_final` is checked for null above and is expected to
-        // be valid for writes by the C ABI contract.
+        // SAFETY: `out_t_final` and `out_t_s` are distinct validated pointers.
         unsafe {
-            out_t_final.write(t_final);
+            out_t_final.as_ptr().write(t_final);
         }
         // SAFETY: Same checked output location as above.
         unsafe {
@@ -334,7 +338,7 @@ pub unsafe extern "C" fn copp_t_to_s_uniform_3rd(
     t_s: CoppSliceF64,
     t0: f64,
     dt: f64,
-    include_final: bool,
+    include_final: u8,
     out_s_t: *mut CoppVecF64,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
@@ -350,7 +354,7 @@ pub unsafe extern "C" fn copp_t_to_s_uniform_3rd(
                 s,
                 (a, b, num_stationary),
                 t_s,
-                InterpolationMode::UniformTimeGrid(t0, dt, include_final),
+                InterpolationMode::UniformTimeGrid(t0, dt, include_final != 0),
             )
             .map_err(interpolation_status)
         },
@@ -402,13 +406,38 @@ pub unsafe extern "C" fn copp_t_to_s_non_uniform_3rd(
     )
 }
 
-/// Adjust mutable TOPP3/COPP3 `a` and `b` node profiles in place so
-/// interpolated `a(s)` stays strictly positive per interval.
+fn f64_ranges_overlap(
+    p1: *const f64,
+    len1: usize,
+    p2: *const f64,
+    len2: usize,
+) -> Result<bool, CoppStatus> {
+    if len1 == 0 || len2 == 0 {
+        return Ok(false);
+    }
+    let bytes1 = len1
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(CoppStatus::InvalidArgument)?;
+    let bytes2 = len2
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(CoppStatus::InvalidArgument)?;
+    let start1 = p1.addr();
+    let start2 = p2.addr();
+    let end1 = start1
+        .checked_add(bytes1)
+        .ok_or(CoppStatus::InvalidArgument)?;
+    let end2 = start2
+        .checked_add(bytes2)
+        .ok_or(CoppStatus::InvalidArgument)?;
+    Ok(start1 < end2 && start2 < end1)
+}
+
+/// Attempt local repairs of interpolated `a(s)` in place on a TOPP3/COPP3 profile.
 ///
-/// C callers pass mutable profile parts explicitly. `a` and `b` must be
-/// mutable node-based arrays with length `s.len`. On success, `*out_succeed`
-/// receives the operation result flag; the `a.data` and `b.data` buffers may
-/// have been modified.
+/// `a` and `b` must be mutable node arrays with length `s.len`. On `COPP_STATUS_OK`,
+/// `*out_succeed` is true if no attempted local repair reported a failure. The first
+/// and last motion intervals are skipped. Check the status from `copp_s_to_t_3rd`
+/// even after a true result. On a false result, the buffers may contain partial adjustments.
 ///
 /// # Example
 /// The example below repairs a mutable third-order profile in place before
@@ -441,16 +470,32 @@ pub unsafe extern "C" fn copp_force_positive_a_3rd(
     out_succeed: *mut bool,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_succeed.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-    // SAFETY: `out_succeed` was checked for null above and is expected to be
-    // valid for one write by the C ABI contract.
+    let out_succeed = match crate::ffi::c::core::types::checked_out_ptr(out_succeed) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    // SAFETY: `out_succeed` was validated via `checked_out_ptr` above.
     unsafe {
-        out_succeed.write(false);
+        out_succeed.as_ptr().write(false);
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
+        if (s.len > 0 && s.data.is_null())
+            || (a.len > 0 && a.data.is_null())
+            || (b.len > 0 && b.data.is_null())
+        {
+            return Err(CoppStatus::NullPointer);
+        }
+        if f64_ranges_overlap(s.data, s.len, a.data.cast_const(), a.len)?
+            || f64_ranges_overlap(s.data, s.len, b.data.cast_const(), b.len)?
+            || f64_ranges_overlap(a.data.cast_const(), a.len, b.data.cast_const(), b.len)?
+        {
+            crate::ffi::c::core::status::set_last_error_message(
+                CoppStatus::InvalidArgument,
+                "s, a, and b buffers must not overlap",
+            );
+            return Err(CoppStatus::InvalidArgument);
+        }
         // SAFETY: The C ABI contract requires non-empty input slices to point
         // to valid contiguous `double` arrays for the duration of this call.
         let s = unsafe { s.as_slice()? };
@@ -465,7 +510,7 @@ pub unsafe extern "C" fn copp_force_positive_a_3rd(
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_succeed.write(succeed);
+            out_succeed.as_ptr().write(succeed);
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -574,9 +619,12 @@ fn topp3_t_to_s_common(
 ///
 /// Interpolation input checks report `CoppError::InvalidInput`, but they are not
 /// solver failures. The C ABI therefore exposes them as invalid C arguments.
-fn interpolation_status(error: CoppError) -> CoppStatus {
+pub(super) fn interpolation_status(error: CoppError) -> CoppStatus {
     match error {
-        CoppError::InvalidInput(_, _) => CoppStatus::InvalidArgument,
+        CoppError::InvalidInput(_, _) => {
+            set_last_error_message(CoppStatus::InvalidArgument, error.to_string());
+            CoppStatus::InvalidArgument
+        }
         error => CoppStatus::from(&error),
     }
 }

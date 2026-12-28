@@ -11,8 +11,8 @@ function html_files = build_docs(opts)
 %
 % Publishing executes the authored pages, so the default EvalCode=true needs a
 % working MEX gateway. In a tree that has none -- a clone of
-% TOPP-THU/copp-matlab, or a clone of TOPP-THU/copp before build() has run --
-% pass EvalCode=false to render the pages without executing them.
+% COPP-PRO/copp-matlab, or this repository before build() has run -- pass
+% EvalCode=false to render the pages without executing them.
 %
 % Examples
 %   build_docs
@@ -44,7 +44,8 @@ if ~isfolder(output_dir)
     mkdir(output_dir);
 end
 
-pages = doc_pages();
+text = page_text(doc_strings());
+pages = text.pages;
 api_entries = api_reference_entries(matlab_dir);
 module_entries = api_module_entries(api_entries);
 method_entries = api_method_link_entries(api_entries);
@@ -61,8 +62,7 @@ for page_index = 1:numel(pages)
             "Documentation source file not found: %s", source_file);
     end
 
-    matlab_dir_literal = matlab_string_literal(matlab_dir);
-    source_file_literal = matlab_string_literal(source_file);
+    [publish_file, remove_publish_copy] = publish_source(source_file);
     show_code = opts.ShowCode && page.name ~= "api_reference";
 
     options = struct( ...
@@ -71,12 +71,13 @@ for page_index = 1:numel(pages)
         'showCode', show_code, ...
         'evalCode', opts.EvalCode, ...
         'catchError', false, ...
-        'codeToEvaluate', sprintf( ...
-        'addpath(%s); rehash; run(%s);', ...
-        matlab_dir_literal, source_file_literal), ...
         'imageFormat', 'png');
 
-    html_files(page_index) = string(publish(source_file, options));
+    names_before = evalin('base', 'who');
+    published = publish(publish_file, options);
+    clear_page_variables(names_before);
+    delete(remove_publish_copy);
+    html_files(page_index) = rename_published_page(published, page.name);
     apply_reference_theme(html_files(page_index), page, opts.MathRenderer, link_entries);
 end
 
@@ -99,62 +100,119 @@ disp(html_files);
 fprintf("Documentation entry point: %s\n", fullfile(output_dir, 'index.html'));
 end
 
-function pages = doc_pages()
-pages = struct( ...
-    'name', { ...
-    "overview", ...
-    "path", ...
-    "robot_constraints", ...
-    "objectives_clarabel", ...
-    "solvers_topp2_copp2", ...
-    "solvers_topp3_copp3", ...
-    "interpolation", ...
-    "errors_diagnostics", ...
-    "api_reference", ...
-    "s_to_t_topp2"}, ...
-    'title', { ...
-    "COPP for MATLAB", ...
-    "Path Module", ...
-    "Robot and Constraints", ...
-    "Objectives and Clarabel", ...
-    "TOPP2 and COPP2 Solvers", ...
-    "TOPP3 and COPP3 Solvers", ...
-    "Interpolation", ...
-    "Errors and Diagnostics", ...
-    "API Reference", ...
-    "s_to_t_topp2"}, ...
-    'breadcrumb', { ...
-    "Documentation Home / COPP / MATLAB", ...
-    "Documentation Home / COPP / MATLAB / Path", ...
-    "Documentation Home / COPP / MATLAB / Robot", ...
-    "Documentation Home / COPP / MATLAB / Objectives", ...
-    "Documentation Home / COPP / MATLAB / Solvers / Second Order", ...
-    "Documentation Home / COPP / MATLAB / Solvers / Third Order", ...
-    "Documentation Home / COPP / MATLAB / Interpolation", ...
-    "Documentation Home / COPP / MATLAB / Diagnostics", ...
-    "Documentation Home / COPP / MATLAB / Reference", ...
-    "Documentation Home / COPP / MATLAB / Interpolation"}, ...
-    'subtitle', { ...
-    "Mathematical orientation, package layout, and a complete first workflow.", ...
-    "Build geometric paths q(s) from waypoints, callbacks, symbolic formulas, CasADi, or Jet3 formulas.", ...
-    "Store station grids, sampled derivatives, physical limits, raw inequalities, and inverse dynamics.", ...
-    "Choose COPP objective terms and configure Clarabel-backed solvers.", ...
-    "Use reachability and SOCP solvers for second-order path-parameterization problems.", ...
-    "Use LP and SOCP solvers for third-order models.", ...
-    "Convert path-domain profiles into time grids and sample s(t).", ...
-    "Understand MATLAB exceptions, CoppError, solver statuses, verbosity, and last-error snapshots.", ...
-    "Public classes, functions, solver namespaces, options, results, and profile helpers.", ...
-    "Convert a TOPP2 path-speed profile into cumulative arrival times."});
+function text = page_text(new_text)
+% Text of the generated pages. build_docs reads it from doc_strings once per
+% build; the functions that write the pages ask for it here.
+persistent current
+if nargin > 0
+    current = new_text;
+    current.html_lang = html_language(new_text);
+end
+text = current;
 end
 
-function literal = matlab_string_literal(value)
-escaped = strrep(char(value), '''', '''''');
-literal = ['''', escaped, ''''];
+function lang = html_language(text)
+% The pages are in Chinese when the title of the first page is.
+title = double(char(text.pages(1).title));
+if any(title >= 0x4E00 & title <= 0x9FFF)
+    lang = "zh-CN";
+else
+    lang = "en";
+end
+end
+
+function label = kind_label(kind)
+kinds = page_text().kinds;
+if isfield(kinds, kind)
+    label = kinds.(kind);
+else
+    label = string(kind);
+end
+end
+
+function [publish_file, remove_copy] = publish_source(source_file)
+% Publish reads a copy of the page, named copp_doc_<page>, in a temporary
+% folder on the MATLAB path. Publish shows the output of the code of a page
+% only when it runs the page itself, cell by cell, and it runs a page only by
+% its name: the name must be on the path and must not be taken by another
+% file or function, as path is.
+%
+% MATLAB publish can also lose section titles, paragraphs and list items
+% whose text has characters outside ASCII, such as Chinese text: which ones it
+% loses changes from one MATLAB session to the next. Every comment line of the
+% copy therefore holds each such character as an ASCII token;
+% restore_publish_text turns the tokens of the published page back into the
+% characters. A token begins with ")" and ends with "(": publish accepts these
+% after a closing and before an opening bar, so |monospace| text next to a
+% full-width punctuation mark stays monospace. Delete REMOVE_COPY to remove
+% the copy and its folder from the path.
+lines = splitlines(string(fileread(char(source_file))));
+is_comment = startsWith(strip(lines, "left"), "%");
+has_other = ~cellfun(@isempty, regexp(cellstr(lines), '[^\x00-\x7F]', 'once'));
+encode = is_comment & has_other;
+for k = reshape(find(encode), 1, [])
+    lines(k) = ascii_tokens(lines(k));
+end
+copy_dir = string(tempname);
+mkdir(copy_dir);
+[~, name, ext] = fileparts(source_file);
+publish_file = fullfile(copy_dir, "copp_doc_" + name + ext);
+write_text_file(char(publish_file), char(strjoin(lines, newline)));
+addpath(copy_dir);
+remove_copy = onCleanup(@() remove_publish_copy(copy_dir));
+end
+
+function remove_publish_copy(copy_dir)
+rmpath(copy_dir);
+rmdir(copy_dir, 's');
+end
+
+function clear_page_variables(names_before)
+% Publish runs a page in the base workspace. Clear the variables that the
+% page added there while its copy still exists: an onCleanup object of the
+% page runs code of that copy when it is cleared.
+names = setdiff(evalin('base', 'who'), names_before);
+if ~isempty(names)
+    evalin('base', ['clear ', strjoin(reshape(names, 1, []), ' ')]);
+end
+end
+
+function html_file = rename_published_page(published, name)
+% Give the page that publish wrote from the copy of publish_source, and its
+% images, the name of the page.
+[output_dir, copy_name] = fileparts(char(published));
+html_file = string(fullfile(output_dir, name + ".html"));
+images = [dir(fullfile(output_dir, [copy_name, '.png'])); dir(fullfile(output_dir, [copy_name, '_*.png']))];
+for k = 1:numel(images)
+    movefile(fullfile(images(k).folder, images(k).name), ...
+        fullfile(images(k).folder, replace(images(k).name, copy_name, name)), 'f');
+end
+html = replace(string(fileread(char(published))), copy_name, name);
+delete(char(published));
+write_text_file(char(html_file), char(html));
+end
+
+function line = ascii_tokens(line)
+chars = char(line);
+parts = cell(1, numel(chars));
+for k = 1:numel(chars)
+    if double(chars(k)) > 127
+        parts{k} = sprintf(')QZ%04XZQ(', double(chars(k)));
+    else
+        parts{k} = chars(k);
+    end
+end
+line = string([parts{:}]);
+end
+
+function html = restore_publish_text(html)
+% Turn the tokens of publish_source back into the characters they stand for.
+html = regexprep(html, '\)QZ([0-9A-F]{4})ZQ\(', '${char(hex2dec($1))}');
 end
 
 function apply_reference_theme(html_file, page, math_renderer, link_entries)
 html_file = char(html_file);
-html = fileread(html_file);
+html = restore_publish_text(fileread(html_file));
 
 html = remove_publish_source_listing(html);
 if math_renderer ~= "none"
@@ -165,6 +223,7 @@ if math_renderer ~= "none"
     end
 end
 html = add_viewport_meta(html);
+html = set_html_language(html);
 html = add_reference_theme_css(html);
 html = rewrite_title(html, page);
 html = rewrite_body_header(html);
@@ -197,6 +256,13 @@ if isempty(regexp(html, '<meta\s+name="viewport"', 'once'))
 end
 end
 
+function html = set_html_language(html)
+if isempty(regexp(html, '<html\s[^>]*\<lang=', 'once'))
+    html = regexprep(html, '<html(\s[^>]*)?>', ...
+        ['<html lang="', char(page_text().html_lang), '"$1>'], 'once');
+end
+end
+
 function html = add_reference_theme_css(html)
 css = reference_theme_css();
 html = regexprep(html, '</style>', [css, newline, '</style>'], 'once');
@@ -205,21 +271,22 @@ end
 function html = rewrite_title(html, page)
 html = regexprep(html, ...
     '<title>.*?</title>', ...
-    ['<title>', html_escape(page.title), ' - COPP MATLAB Reference</title>'], ...
+    ['<title>', html_escape(page.title), html_escape(page_text().ui.title_suffix), '</title>'], ...
     'once');
 end
 
 function html = rewrite_body_header(html)
+ui = page_text().ui;
 header_html = [ ...
     '<body class="mw-doc-body">', newline, ...
-    '<a class="skip-link" href="#mw-main-content">Skip to content</a>', newline, ...
+    '<a class="skip-link" href="#mw-main-content">', html_escape(ui.skip_link), '</a>', newline, ...
     '<header class="mw-site-header" role="banner">', newline, ...
     '  <div class="mw-site-header-inner">', newline, ...
     '    <div class="mw-brand-block">', newline, ...
-    '      <div class="mw-brand-title">COPP Help Center</div>', newline, ...
-    '      <div class="mw-brand-subtitle">MATLAB Reference</div>', newline, ...
+    '      <div class="mw-brand-title">', html_escape(ui.brand_title), '</div>', newline, ...
+    '      <div class="mw-brand-subtitle">', html_escape(ui.brand_subtitle), '</div>', newline, ...
     '    </div>', newline, ...
-    '    <div class="mw-search-box" aria-hidden="true">Search Help Center</div>', newline, ...
+    '    <div class="mw-search-box" aria-hidden="true">', html_escape(ui.search), '</div>', newline, ...
     '  </div>', newline, ...
     '</header>', newline];
 html = regexprep(html, '<body[^>]*>', header_html, 'once');
@@ -258,7 +325,7 @@ if ~isempty(regexp(html, '<h2>Contents</h2>\s*<div>', 'once'))
     html = regexprep(html, ...
         '<h2>Contents</h2>\s*<div>', ...
         ['<nav class="on-page" aria-labelledby="on-page-title">', newline, ...
-        '<div class="on-page-title" id="on-page-title">On this page</div>', newline, ...
+        '<div class="on-page-title" id="on-page-title">', html_escape(page_text().ui.on_this_page), '</div>', newline, ...
         '<div class="on-page-list">'], ...
         'once');
     html = regexprep(html, ...
@@ -285,7 +352,7 @@ end
 
 nav_html = char(strjoin([ ...
     "<nav class=""on-page"" aria-labelledby=""on-page-title"">", ...
-    "<div class=""on-page-title"" id=""on-page-title"">On this page</div>", ...
+    "<div class=""on-page-title"" id=""on-page-title"">" + html_escape(page_text().ui.on_this_page) + "</div>", ...
     "<div class=""on-page-list""><ul>", ...
     strjoin(items, ""), ...
     "</ul></div></nav>"], newline));
@@ -296,14 +363,14 @@ end
 function html = enhance_reference_sections(html)
 % Add stable classes to the canonical sections generated from publish-style
 % headings. CSS then controls section spacing and Help Center-like rhythm.
-section_names = [ ...
-    "Syntax", "Description", "Examples", "Input Arguments", ...
-    "Name-Value Arguments", "Output Arguments", "More About", ...
-    "Tips", "Extended Capabilities", "Version History", "See Also"];
-for k = 1:numel(section_names)
-    name = section_names(k);
-    slug = lower(regexprep(char(name), '[^a-zA-Z0-9]+', '-'));
-    slug = regexprep(slug, '(^-|-$)', '');
+sections = page_text().sections;
+section_keys = [ ...
+    "syntax", "description", "examples", "input_arguments", ...
+    "name_value_arguments", "output_arguments", "more_about", ...
+    "tips", "extended_capabilities", "version_history", "see_also"];
+for k = 1:numel(section_keys)
+    name = sections.(section_keys(k));
+    slug = char(replace(section_keys(k), "_", "-"));
     pattern = ['<h2\s+id="([^"]+)">\s*', regexptranslate('escape', char(name)), '\s*</h2>'];
     replacement = ['<h2 id="$1" class="ref-section ref-section-', slug, '">', char(name), '</h2>'];
     html = regexprep(html, pattern, replacement);
@@ -321,12 +388,15 @@ html = regexprep(html, ...
 
 html = regexprep(html, ...
     '(?s)<pre class="codeoutput">(.*?)</pre>', ...
-    '<div class="code-output"><div class="code-toolbar code-output-toolbar"><span>Output</span></div><pre class="codeoutput">$1</pre></div>');
+    ['<div class="code-output"><div class="code-toolbar code-output-toolbar"><span>', ...
+    html_escape(page_text().ui.output), '</span></div><pre class="codeoutput">$1</pre></div>']);
 end
 
 function html = enhance_syntax_blocks(html)
+heading = regexptranslate('escape', char(page_text().sections.syntax));
 [matches, tokens] = regexp(html, ...
-    '(?s)(<h2\s+id="[^"]+"\s+class="ref-section ref-section-syntax">\s*Syntax\s*</h2>\s*)<pre class="language-matlab">(.*?)</pre>', ...
+    ['(?s)(<h2\s+id="[^"]+"\s+class="ref-section ref-section-syntax">\s*', heading, ...
+    '\s*</h2>\s*)<pre class="language-matlab">(.*?)</pre>'], ...
     'match', 'tokens');
 for k = 1:numel(matches)
     heading = tokens{k}{1};
@@ -365,22 +435,25 @@ html = regexprep(html, ...
     '<p>\s*<b>\s*<tt>(.*?)</tt>\s*[-–—]\s*(.*?)\s*</b>\s*</p>', ...
     '<h3 class="argument-name"><tt>$1</tt><span class="argument-dash"> — </span><span class="argument-summary">$2</span></h3>');
 
+words = page_text().paragraphs;
 html = regexprep(html, ...
-    '<p>\s*(Data Types:\s*.*?)\s*</p>', ...
+    ['<p>\s*(', regexptranslate('escape', char(words.data_types)), '\s*.*?)\s*</p>'], ...
     '<p class="argument-meta">$1</p>');
 
 html = regexprep(html, ...
-    '<p>\s*(Default:\s*.*?)\s*</p>', ...
+    ['<p>\s*(', regexptranslate('escape', char(words.default_value)), '\s*.*?)\s*</p>'], ...
     '<p class="argument-meta">$1</p>');
 
 html = regexprep(html, ...
-    '<p>\s*(Example:\s*.*?)\s*</p>', ...
+    ['<p>\s*(', regexptranslate('escape', char(words.example)), '\s*.*?)\s*</p>'], ...
     '<p class="argument-example">$1</p>');
 end
 
 function html = enhance_see_also(html)
+heading = regexptranslate('escape', char(page_text().sections.see_also));
 html = regexprep(html, ...
-    '(?s)(<h2\s+id="[^"]+"\s+class="ref-section ref-section-see-also">\s*See Also\s*</h2>\s*)<p>(.*?)</p>', ...
+    ['(?s)(<h2\s+id="[^"]+"\s+class="ref-section ref-section-see-also">\s*', heading, ...
+    '\s*</h2>\s*)<p>(.*?)</p>'], ...
     '$1<div class="see-also-list"><p>$2</p></div>', ...
     'once');
 end
@@ -427,6 +500,9 @@ lines = [
     "ol { list-style:decimal; }"
     "li { margin:4px 0 6px; padding:0; line-height:1.5; }"
     "li ul, li ol { margin-top:6px; margin-bottom:7px; }"
+    "dl.help-definitions { max-width:850px; margin:0 0 18px; }"
+    "dl.help-definitions dt { margin:10px 0 3px; }"
+    "dl.help-definitions dd { margin:0 0 6px 23px; line-height:1.5; }"
     "tt, code, pre { font-family:Consolas, 'Courier New', Courier, monospace; }"
     "tt, code { color:#222; font-size:.95em; background:var(--mw-code-bg); border:1px solid var(--mw-code-border); border-radius:3px; padding:1px 4px; }"
     "pre code, pre tt, .ref-syntax code, .syntax-list code { background:transparent; border:0; border-radius:0; padding:0; }"
@@ -693,58 +769,32 @@ safe_name = regexprep(char(api_name), '[^A-Za-z0-9_.-]', '_');
 target = string("ref/" + safe_name + ".html");
 end
 
+function target = api_module_target(module_name)
+% The page of a package must not share its file name with the page of a
+% class or a function: where file names ignore case, a package and a class
+% whose names differ only in case would overwrite each other. A MATLAB
+% name never contains a hyphen.
+target = replace(api_target(module_name), ".html", "-package.html");
+end
+
 function category = api_category(api_name)
 name = string(api_name);
 if contains(name, ".interpolation.")
-    category = "Interpolation";
+    category = "interpolation";
 elseif contains(name, ".objective.")
-    category = "Objective Descriptors";
+    category = "objective_descriptors";
 elseif contains(name, ".solver.topp2_") || contains(name, ".solver.reach_set2") || ...
         contains(name, ".solver.copp2_")
-    category = "Second-Order Solvers";
+    category = "second_order_solvers";
 elseif contains(name, ".solver.")
-    category = "Third-Order Solvers";
+    category = "third_order_solvers";
 elseif contains(name, ".clarabel.") || contains(name, ".diag.") || ...
         contains(name, ".Clarabel") || contains(name, ".Verbosity") || ...
         contains(name, ".CoppError") || contains(name, ".is_copp_error") || ...
         contains(name, ".last_error")
-    category = "Options and Diagnostics";
+    category = "options_and_diagnostics";
 else
-    category = "Core Package";
-end
-end
-
-function summary = module_summary(module_name)
-name = string(module_name);
-switch name
-    case "copp"
-        summary = "Core MATLAB package objects and utilities.";
-    case "copp.clarabel"
-        summary = "Clarabel solver settings and option adapters.";
-    case "copp.diag"
-        summary = "Diagnostics, error objects, and verbosity helpers.";
-    case "copp.interpolation"
-        summary = "Convert solver profiles between station and time domains.";
-    case "copp.objective"
-        summary = "Objective descriptors used by COPP solvers.";
-    case "copp.solver"
-        summary = "Second- and third-order solver namespaces.";
-    case "copp.solver.topp2_ra"
-        summary = "TOPP2 reachability-analysis solver and interpolation wrappers.";
-    case "copp.solver.copp2_socp"
-        summary = "Second-order convex optimization solver backed by Clarabel.";
-    case "copp.solver.reach_set2"
-        summary = "Second-order reach-set construction tools.";
-    case "copp.solver.topp3"
-        summary = "Shared third-order TOPP problem helpers.";
-    case "copp.solver.topp3_lp"
-        summary = "Third-order linear-programming solver backed by Clarabel.";
-    case "copp.solver.topp3_socp"
-        summary = "Third-order SOCP solver backed by Clarabel.";
-    case "copp.solver.copp3_socp"
-        summary = "Third-order COPP SOCP solver backed by Clarabel.";
-    otherwise
-        summary = "MATLAB API namespace.";
+    category = "core_package";
 end
 end
 
@@ -778,12 +828,12 @@ modules = repmat(struct( ...
 for k = 1:numel(module_names)
     name = module_names(k);
     modules(k).name = name;
-    modules(k).target = api_target(name);
+    modules(k).target = api_module_target(name);
     modules(k).category = api_category(name);
     modules(k).source = "";
     modules(k).module = api_module(name);
     modules(k).kind = "module";
-    modules(k).summary = module_summary(name);
+    modules(k).summary = page_text().module_summary(name);
 end
 
 if ~isempty(modules)
@@ -812,7 +862,7 @@ for entry_index = 1:numel(class_entries)
     end
 
     source_text = fileread(char(source_file));
-    class_methods = parse_class_methods(source_text, entry.name);
+    [~, class_methods] = parse_class_members(source_file, source_text, entry.name);
     class_short_name = last_api_part(entry.name);
     for method_index = 1:numel(class_methods)
         method = class_methods(method_index);
@@ -849,7 +899,7 @@ help_texts = strings(numel(api_entries), 1);
 for k = 1:numel(api_entries)
     help_text = clean_help_text(help(char(api_entries(k).name)), api_entries(k).name);
     if strlength(string(strtrim(help_text))) == 0
-        help_text = sprintf('No MATLAB help text is available yet for %s.', api_entries(k).name);
+        help_text = sprintf(char(page_text().ui.no_help), api_entries(k).name);
     end
     api_entries(k).summary = help_summary(help_text, api_entries(k).name);
     help_texts(k) = string(help_text);
@@ -896,6 +946,8 @@ help_text = char(strjoin(lines, newline));
 end
 
 function html = api_help_html(entry, help_text, api_entries, module_entries, link_entries, math_renderer)
+txt = page_text();
+ui = txt.ui;
 title = char(entry.name);
 subtitle = char(help_summary(help_text, entry.name));
 css = [reference_theme_css(), newline, ...
@@ -917,26 +969,26 @@ end
 
 lines = [
     "<!doctype html>"
-    "<html lang=""en"">"
+    "<html lang=""" + txt.html_lang + """>"
     "<head>"
     "<meta charset=""UTF-8"">"
     "<meta name=""viewport"" content=""width=device-width, initial-scale=1.0"">"
-    "<title>" + string(html_escape(title)) + " - COPP MATLAB Reference</title>"
+    "<title>" + string(html_escape(title)) + string(html_escape(ui.title_suffix)) + "</title>"
     "<style>"
     string(css)
     "</style>"
     string(mathjax_script)
     "</head>"
     "<body class=""mw-doc-body"">"
-    "<a class=""skip-link"" href=""#mw-main-content"">Skip to content</a>"
-    "<header class=""mw-site-header"" role=""banner""><div class=""mw-site-header-inner""><div class=""mw-brand-block""><div class=""mw-brand-title"">COPP Help Center</div><div class=""mw-brand-subtitle"">MATLAB Reference</div></div><div class=""mw-search-box"" aria-hidden=""true"">Search Help Center</div></div></header>"
+    "<a class=""skip-link"" href=""#mw-main-content"">" + string(html_escape(ui.skip_link)) + "</a>"
+    "<header class=""mw-site-header"" role=""banner""><div class=""mw-site-header-inner""><div class=""mw-brand-block""><div class=""mw-brand-title"">" + string(html_escape(ui.brand_title)) + "</div><div class=""mw-brand-subtitle"">" + string(html_escape(ui.brand_subtitle)) + "</div></div><div class=""mw-search-box"" aria-hidden=""true"">" + string(html_escape(ui.search)) + "</div></div></header>"
     "<main class=""content"">"
     "<div class=""mw-page-head"" id=""mw-main-content"" tabindex=""-1"">"
-    "<nav class=""breadcrumb"" aria-label=""Breadcrumb""><span>Documentation Home</span><span class=""breadcrumb-separator"">/</span><span>COPP</span><span class=""breadcrumb-separator"">/</span><span>MATLAB</span><span class=""breadcrumb-separator"">/</span><span class=""breadcrumb-current"">API Reference</span></nav>"
+    "<nav class=""breadcrumb"" aria-label=""Breadcrumb""><span>" + string(html_escape(ui.documentation_home)) + "</span><span class=""breadcrumb-separator"">/</span><span>COPP</span><span class=""breadcrumb-separator"">/</span><span>MATLAB</span><span class=""breadcrumb-separator"">/</span><span class=""breadcrumb-current"">" + string(html_escape(ui.api_reference)) + "</span></nav>"
     "<h1>" + string(html_escape(title)) + "</h1>"
     "<div class=""function-label"">" + string(html_escape(subtitle)) + "</div>"
     "</div>"
-    "<div class=""api-links""><a href=""../api_reference.html"">API Reference</a> | <a href=""" + api_ref_href(entry.module, module_entries, "ref") + """>" + string(html_escape(entry.module)) + "</a> | <a href=""../index.html"">User Guide</a></div>"
+    "<div class=""api-links""><a href=""../api_reference.html"">" + string(html_escape(ui.api_reference)) + "</a> | <a href=""" + api_ref_href(entry.module, module_entries, "ref") + """>" + string(html_escape(entry.module)) + "</a> | <a href=""../index.html"">" + string(html_escape(ui.user_guide)) + "</a></div>"
     string(syntax_html)
     string(description_html)
     string(arguments_html)
@@ -944,7 +996,7 @@ lines = [
     string(method_details_html)
     string(examples_html)
     string(related_html)
-    "<footer class=""footer""><p>Generated from MATLAB help comments.</p></footer>"
+    "<footer class=""footer""><p>" + string(html_escape(ui.help_footer)) + "</p></footer>"
     "</main>"
     "</body>"
     "</html>"
@@ -953,6 +1005,8 @@ html = char(strjoin(lines, newline));
 end
 
 function html = api_module_html(module_entry, api_entries, module_entries, link_entries)
+txt = page_text();
+ui = txt.ui;
 module_name = string(module_entry.name);
 direct_entries = api_entries(string({api_entries.module}) == module_name);
 child_modules = module_entries(string({module_entries.module}) == module_name);
@@ -961,38 +1015,38 @@ css = reference_theme_css();
 direct_html = api_entry_grid_html(direct_entries, "ref", module_name, link_entries);
 children_html = api_entry_grid_html(child_modules, "ref", module_name, link_entries);
 if strlength(direct_html) == 0
-    direct_html = '<p>No direct public classes or functions are documented in this module.</p>';
+    direct_html = ['<p>', html_escape(ui.no_module_members), '</p>'];
 end
 if strlength(children_html) == 0
-    children_html = '<p>No child modules.</p>';
+    children_html = ['<p>', html_escape(ui.no_child_modules), '</p>'];
 end
 
 lines = [
     "<!doctype html>"
-    "<html lang=""en"">"
+    "<html lang=""" + txt.html_lang + """>"
     "<head>"
     "<meta charset=""UTF-8"">"
     "<meta name=""viewport"" content=""width=device-width, initial-scale=1.0"">"
-    "<title>" + module_name + " - COPP MATLAB Module</title>"
+    "<title>" + module_name + string(html_escape(ui.module_title_suffix)) + "</title>"
     "<style>"
     string(css)
     "</style>"
     "</head>"
     "<body class=""mw-doc-body"">"
-    "<a class=""skip-link"" href=""#mw-main-content"">Skip to content</a>"
-    "<header class=""mw-site-header"" role=""banner""><div class=""mw-site-header-inner""><div class=""mw-brand-block""><div class=""mw-brand-title"">COPP Help Center</div><div class=""mw-brand-subtitle"">MATLAB Reference</div></div><div class=""mw-search-box"" aria-hidden=""true"">Search Help Center</div></div></header>"
+    "<a class=""skip-link"" href=""#mw-main-content"">" + string(html_escape(ui.skip_link)) + "</a>"
+    "<header class=""mw-site-header"" role=""banner""><div class=""mw-site-header-inner""><div class=""mw-brand-block""><div class=""mw-brand-title"">" + string(html_escape(ui.brand_title)) + "</div><div class=""mw-brand-subtitle"">" + string(html_escape(ui.brand_subtitle)) + "</div></div><div class=""mw-search-box"" aria-hidden=""true"">" + string(html_escape(ui.search)) + "</div></div></header>"
     "<main class=""content"">"
     "<div class=""mw-page-head"" id=""mw-main-content"" tabindex=""-1"">"
-    "<nav class=""breadcrumb"" aria-label=""Breadcrumb""><span>Documentation Home</span><span class=""breadcrumb-separator"">/</span><span>COPP</span><span class=""breadcrumb-separator"">/</span><span>MATLAB</span><span class=""breadcrumb-separator"">/</span><span class=""breadcrumb-current"">Module</span></nav>"
+    "<nav class=""breadcrumb"" aria-label=""Breadcrumb""><span>" + string(html_escape(ui.documentation_home)) + "</span><span class=""breadcrumb-separator"">/</span><span>COPP</span><span class=""breadcrumb-separator"">/</span><span>MATLAB</span><span class=""breadcrumb-separator"">/</span><span class=""breadcrumb-current"">" + string(html_escape(ui.module)) + "</span></nav>"
     "<h1>" + module_name + "</h1>"
-    "<div class=""function-label"">Classes, functions, and child namespaces in this MATLAB module.</div>"
+    "<div class=""function-label"">" + string(html_escape(ui.module_subtitle)) + "</div>"
     "</div>"
-    "<div class=""api-links""><a href=""../api_reference.html"">API Reference</a> | <a href=""../index.html"">User Guide</a></div>"
-    "<h2 id=""child-modules"">Child Modules</h2>"
+    "<div class=""api-links""><a href=""../api_reference.html"">" + string(html_escape(ui.api_reference)) + "</a> | <a href=""../index.html"">" + string(html_escape(ui.user_guide)) + "</a></div>"
+    "<h2 id=""child-modules"">" + string(html_escape(ui.child_modules)) + "</h2>"
     string(children_html)
-    "<h2 id=""module-members"">Classes and Functions</h2>"
+    "<h2 id=""module-members"">" + string(html_escape(ui.module_members)) + "</h2>"
     string(direct_html)
-    "<footer class=""footer""><p>Generated from the MATLAB package tree.</p></footer>"
+    "<footer class=""footer""><p>" + string(html_escape(ui.module_footer)) + "</p></footer>"
     "</main>"
     "</body>"
     "</html>"
@@ -1019,8 +1073,7 @@ end
 source_text = fileread(char(source_file));
 if entry.kind == "class"
     detail.syntax = syntax_from_help(help_text);
-    detail.properties = parse_class_properties(source_text);
-    detail.methods = parse_class_methods(source_text, entry.name);
+    [detail.properties, detail.methods] = parse_class_members(source_file, source_text, entry.name);
     constructor_index = find(string({detail.methods.name}) == last_api_part(entry.name), 1);
     if ~isempty(constructor_index)
         constructor = detail.methods(constructor_index);
@@ -1236,7 +1289,7 @@ for k = 1:numel(syntax)
 end
 
 html = char(strjoin([
-    "<h2 id=""syntax"">Syntax</h2>"
+    "<h2 id=""syntax"">" + string(html_escape(page_text().sections.syntax)) + "</h2>"
     "<div class=""syntax-list""><ul>"
     items
     "</ul></div>"
@@ -1268,13 +1321,14 @@ html = char(strjoin([
 end
 
 function html = api_members_html(detail, link_entries)
+headings = page_text().sections;
 sections = strings(0, 1);
 if ~isempty(detail.properties)
-    sections(end+1) = "<h2 id=""properties"">Properties</h2>";
+    sections(end+1) = "<h2 id=""properties"">" + string(html_escape(headings.properties)) + "</h2>";
     sections(end+1) = member_cards_html(detail.properties, "property", link_entries);
 end
 if ~isempty(detail.methods)
-    sections(end+1) = "<h2 id=""methods"">Methods</h2>";
+    sections(end+1) = "<h2 id=""methods"">" + string(html_escape(headings.methods)) + "</h2>";
     sections(end+1) = member_cards_html(detail.methods, "method", link_entries);
 end
 html = char(strjoin(sections, newline));
@@ -1297,7 +1351,7 @@ for k = 1:numel(detail.methods)
     blocks(end+1, 1) = "<section class=""api-detail"" id=""" + anchor + """>"; %#ok<AGROW>
     blocks(end+1, 1) = "<h3><code>" + string(html_escape(method.name)) + "</code></h3>"; %#ok<AGROW>
     if ~isempty(method.syntax)
-        blocks(end+1, 1) = api_syntax_html_with_heading(method.syntax, "Syntax", anchor + "-syntax"); %#ok<AGROW>
+        blocks(end+1, 1) = api_syntax_html_with_heading(method.syntax, page_text().sections.syntax, anchor + "-syntax"); %#ok<AGROW>
     end
     if strlength(method.description) > 0
         desc = link_api_references(char(method.description), link_entries, "ref");
@@ -1312,14 +1366,14 @@ end
 if isempty(blocks)
     html = "";
 else
-    html = char(strjoin(["<h2 id=""method-details"">Method Details</h2>"; blocks], newline));
+    html = char(strjoin(["<h2 id=""method-details"">" + string(html_escape(page_text().sections.method_details)) + "</h2>"; blocks], newline));
 end
 end
 
 function html = api_description_html(entry, help_text, link_entries)
 paragraphs = prose_paragraphs_from_help(help_text, entry.name);
 if isempty(paragraphs)
-    paragraphs = default_description_for_api(entry);
+    paragraphs = page_text().default_description(entry);
 end
 if isempty(paragraphs)
     html = "";
@@ -1328,37 +1382,38 @@ end
 
 items = strings(numel(paragraphs), 1);
 for k = 1:numel(paragraphs)
-    paragraph = format_inline_doc_html(paragraphs(k), link_entries, "ref");
-    items(k) = "<p>" + string(paragraph) + "</p>";
+    items(k) = paragraph_html(paragraphs(k), @(text) format_inline_doc_html(text, link_entries, "ref"));
 end
-html = char(strjoin(["<h2 id=""description"">Description</h2>"; items], newline));
+html = char(strjoin(["<h2 id=""description"">" + string(html_escape(page_text().sections.description)) + "</h2>"; items], newline));
 end
 
 function html = api_arguments_html(entry, detail, link_entries)
+headings = page_text().sections;
 sections = strings(0, 1);
 if ~isempty(detail.inputs)
-    sections(end+1, 1) = "<h2 id=""input-arguments"">Input Arguments</h2>";
+    sections(end+1, 1) = "<h2 id=""input-arguments"">" + string(html_escape(headings.input_arguments)) + "</h2>";
     sections(end+1, 1) = argument_list_html(detail.inputs, "input", entry, link_entries);
 end
 if ~isempty(detail.nameValues)
-    sections(end+1, 1) = "<h2 id=""name-value-arguments"">Name-Value Arguments</h2>";
+    sections(end+1, 1) = "<h2 id=""name-value-arguments"">" + string(html_escape(headings.name_value_arguments)) + "</h2>";
     sections(end+1, 1) = argument_list_html(detail.nameValues, "name-value", entry, link_entries);
 end
 if ~isempty(detail.outputs)
-    sections(end+1, 1) = "<h2 id=""output-arguments"">Output Arguments</h2>";
+    sections(end+1, 1) = "<h2 id=""output-arguments"">" + string(html_escape(headings.output_arguments)) + "</h2>";
     sections(end+1, 1) = argument_list_html(detail.outputs, "output", entry, link_entries);
 end
 html = char(strjoin(sections, newline));
 end
 
 function html = argument_list_html(args, role, entry, link_entries)
+txt = page_text();
 rows = strings(numel(args), 1);
 for k = 1:numel(args)
     name = string(args(k).name);
-    summary = api_variable_summary(name, role, entry.name);
+    summary = txt.argument_summary(name, role, entry.name);
     default_text = "";
     if role ~= "output" && strlength(string(args(k).default)) > 0
-        default_text = " <span class=""argument-default"">Default: <code>" + ...
+        default_text = " <span class=""argument-default"">" + string(html_escape(txt.ui.default_value)) + "<code>" + ...
             string(html_escape(args(k).default)) + "</code></span>";
     end
     rows(k) = "<article class=""argument-item""><h3><code>" + ...
@@ -1375,7 +1430,7 @@ if isempty(examples)
     return
 end
 
-heading = "<h2 id=""examples"">Examples</h2>";
+heading = "<h2 id=""examples"">" + string(html_escape(page_text().sections.examples)) + "</h2>";
 blocks = examples_blocks_html(examples);
 html = char(strjoin([heading; string(link_api_references(blocks, link_entries, "ref"))], newline));
 end
@@ -1404,6 +1459,42 @@ for k = 1:numel(members)
         href + """><code>" + name + "</code></a></h3><p>" + summary + "</p></article>";
 end
 html = char("<div class=""api-grid"">" + newline + strjoin(cards, newline) + newline + "</div>");
+end
+
+function [class_properties, class_methods] = parse_class_members(source_file, source_text, class_api_name)
+% Public properties and methods of a class. Reference pages skip the +internal
+% package, so a class that derives from a package-internal base class also
+% lists the public members that it inherits from that base.
+class_properties = parse_class_properties(source_text);
+class_methods = parse_class_methods(source_text, class_api_name);
+
+tokens = regexp(char(source_text), ...
+    '(?m)^\s*classdef\s*(?:\([^)]*\)\s*)?\w+\s*<\s*([A-Za-z]\w*)\.internal\.([A-Za-z]\w*)', ...
+    'tokens', 'once');
+if isempty(tokens)
+    return
+end
+package_dir = "+" + string(tokens{1});
+package_root = extractBefore(string(source_file), filesep + package_dir + filesep);
+if ismissing(package_root)
+    return
+end
+base_file = fullfile(package_root, package_dir, "+internal", string(tokens{2}) + ".m");
+if ~isfile(base_file)
+    return
+end
+
+base_text = fileread(char(base_file));
+base_properties = parse_class_properties(base_text);
+base_methods = parse_class_methods(base_text, class_api_name);
+if ~isempty(base_properties)
+    inherited = base_properties(~ismember(string({base_properties.name}), string({class_properties.name})));
+    class_properties = [class_properties(:); inherited(:)];
+end
+if ~isempty(base_methods)
+    inherited = base_methods(~ismember(string({base_methods.name}), string({class_methods.name})));
+    class_methods = [class_methods(:); inherited(:)];
+end
 end
 
 function members = parse_class_properties(source_text)
@@ -1471,10 +1562,16 @@ for k = 1:numel(lines)
         skip_block = is_private_or_hidden_block(line);
         continue
     end
-    if ~inside || skip_block
+    if ~inside || skip_block || ~startsWith(line, "function")
         continue
     end
 
+    % Help and arguments start after the last line of a continued signature.
+    signature_end = k;
+    while endsWith(line, "...") && signature_end < numel(lines)
+        signature_end = signature_end + 1;
+        line = strip(extractBefore(line, strlength(line) - 2)) + " " + strip(lines(signature_end));
+    end
     tokens = regexp(char(line), '^\s*function\s+(?:\[[^\]]+\]\s*=\s*|[A-Za-z]\w*\s*=\s*)?([A-Za-z]\w*(?:\.[A-Za-z]\w*)?)\s*\(', 'tokens', 'once');
     if isempty(tokens)
         continue
@@ -1483,12 +1580,12 @@ for k = 1:numel(lines)
     if startsWith(name, "get.") || startsWith(name, "set.")
         continue
     end
-    comment_lines = following_comment_lines(lines, k + 1);
+    comment_lines = following_comment_lines(lines, signature_end + 1);
     summary = member_summary(comment_lines, name);
     if summary == ""
-        summary = "Method " + name + ".";
+        summary = string(sprintf(page_text().ui.method, name));
     end
-    [inputs, name_values] = parse_arguments_after_line(lines, k + 1);
+    [inputs, name_values] = parse_arguments_after_line(lines, signature_end + 1);
     syntax = syntax_from_comment_lines(comment_lines);
     signature_syntax = syntax_from_method_signature(line, class_api_name, name);
     if isempty(syntax)
@@ -1580,11 +1677,13 @@ end
 end
 
 function comment_lines = following_comment_lines(lines, start_index)
+% The text of the comment lines from START_INDEX on, after the %, with the
+% indentation of the text: help text indents list items and definitions.
 comment_lines = strings(0, 1);
 for k = start_index:numel(lines)
     line = strip(lines(k));
     if startsWith(line, "%")
-        comment_lines(end+1, 1) = strip(extractAfter(line, 1)); %#ok<AGROW>
+        comment_lines(end+1, 1) = strip(extractAfter(line, 1), "right"); %#ok<AGROW>
     elseif line == ""
         if ~isempty(comment_lines)
             comment_lines(end+1, 1) = ""; %#ok<AGROW>
@@ -1638,7 +1737,7 @@ for k = 1:numel(paragraphs)
     if paragraph == summary
         continue
     end
-    text_blocks(end+1, 1) = "<p>" + string(inline_math_help_html(paragraph)) + "</p>"; %#ok<AGROW>
+    text_blocks(end+1, 1) = paragraph_html(paragraph, @inline_math_help_html); %#ok<AGROW>
 end
 description = strjoin(text_blocks, newline);
 end
@@ -1667,7 +1766,7 @@ for k = 1:numel(comment_lines)
             continue
         end
         if stripped == "" && ~isempty(buffer)
-            examples(end+1, 1) = strjoin(buffer, newline); %#ok<AGROW>
+            examples(end+1, 1) = dedent(buffer); %#ok<AGROW>
             inside = false;
             buffer = strings(0, 1);
         else
@@ -1676,18 +1775,30 @@ for k = 1:numel(comment_lines)
     end
 end
 if inside && ~isempty(buffer)
-    examples(end+1, 1) = strjoin(buffer, newline);
+    examples(end+1, 1) = dedent(buffer);
 end
+end
+
+function text = dedent(lines)
+% Join LINES after removing the indentation that they all share.
+lines = strip(lines, "right");
+indent = strlength(lines) - strlength(strip(lines, "left"));
+shared = min(indent(lines ~= ""));
+if isempty(shared)
+    shared = 0;
+end
+lines(lines ~= "") = extractAfter(lines(lines ~= ""), shared);
+text = strjoin(lines, newline);
 end
 
 function paragraphs = paragraphs_from_comment_lines(comment_lines)
 paragraphs = strings(0, 1);
 buffer = strings(0, 1);
 for k = 1:numel(comment_lines)
-    line = strip(comment_lines(k));
-    if line == ""
+    line = comment_lines(k);
+    if strip(line) == ""
         if ~isempty(buffer)
-            paragraphs(end+1, 1) = strjoin(buffer, " "); %#ok<AGROW>
+            paragraphs(end+1, 1) = join_paragraph_lines(buffer); %#ok<AGROW>
             buffer = strings(0, 1);
         end
     else
@@ -1695,8 +1806,119 @@ for k = 1:numel(comment_lines)
     end
 end
 if ~isempty(buffer)
-    paragraphs(end+1, 1) = strjoin(buffer, " ");
+    paragraphs(end+1, 1) = join_paragraph_lines(buffer);
 end
+end
+
+function text = join_paragraph_lines(lines)
+% Join the lines of a paragraph of help text, given with their indentation.
+% A line that starts with "- " starts a list item. A line "name:" indented
+% below the first line of the paragraph starts a definition, whose text is
+% indented below the name, as in the name-value options of a constructor. The
+% lines of an item or a definition continue while they are indented below its
+% first line; a line that is not starts text again. TEXT holds each such part
+% on a line of its own, and a definition as its name, a tab, and its text;
+% paragraph_html turns them into HTML.
+indent = strlength(lines) - strlength(strip(lines, "left"));
+lines = strip(lines);
+parts = strings(0, 1);
+kinds = strings(0, 1);
+levels = zeros(0, 1);
+for k = 1:numel(lines)
+    line = lines(k);
+    is_name = indent(k) > indent(1) && ...
+        ~isempty(regexp(char(line), '^[A-Za-z]\w*(?:, [A-Za-z]\w*)*:$', 'once'));
+    if startsWith(line, "- ")
+        parts(end+1, 1) = line; %#ok<AGROW>
+        kinds(end+1, 1) = "item"; %#ok<AGROW>
+        levels(end+1, 1) = indent(k); %#ok<AGROW>
+    elseif is_name
+        parts(end+1, 1) = line + char(9); %#ok<AGROW>
+        kinds(end+1, 1) = "definition"; %#ok<AGROW>
+        levels(end+1, 1) = indent(k); %#ok<AGROW>
+    elseif ~isempty(parts) && (kinds(end) == "text" || indent(k) > levels(end))
+        if endsWith(parts(end), char(9))
+            parts(end) = parts(end) + line;
+        else
+            parts(end) = join_two_lines(parts(end), line);
+        end
+    else
+        parts(end+1, 1) = line; %#ok<AGROW>
+        kinds(end+1, 1) = "text"; %#ok<AGROW>
+        levels(end+1, 1) = indent(k); %#ok<AGROW>
+    end
+end
+text = strjoin(parts, newline);
+end
+
+function text = join_two_lines(text, line)
+% Join with a space, but without one where the line break falls between two
+% Chinese characters or next to Chinese punctuation: Chinese text has no
+% spaces there.
+if joins_without_space(text, line)
+    text = text + line;
+else
+    text = text + " " + line;
+end
+end
+
+function html = paragraph_html(paragraph, format)
+% HTML of a paragraph of join_paragraph_lines: its text as paragraphs, its
+% items as a list, and its definitions as a definition list. FORMAT turns the
+% text of one part into HTML.
+parts = splitlines(string(paragraph));
+blocks = strings(0, 1);
+k = 1;
+while k <= numel(parts)
+    if startsWith(parts(k), "- ")
+        items = strings(0, 1);
+        while k <= numel(parts) && startsWith(parts(k), "- ")
+            items(end+1, 1) = "<li>" + string(format(extractAfter(parts(k), 2))) + "</li>"; %#ok<AGROW>
+            k = k + 1;
+        end
+        blocks(end+1, 1) = "<ul>" + strjoin(items, "") + "</ul>"; %#ok<AGROW>
+    elseif contains(parts(k), char(9))
+        items = strings(0, 1);
+        while k <= numel(parts) && contains(parts(k), char(9))
+            name = extractBefore(parts(k), char(9));
+            items(end+1, 1) = "<dt><code>" + string(html_escape(extractBefore(name, strlength(name)))) + ...
+                "</code></dt><dd>" + string(format(extractAfter(parts(k), char(9)))) + "</dd>"; %#ok<AGROW>
+            k = k + 1;
+        end
+        blocks(end+1, 1) = "<dl class=""help-definitions"">" + strjoin(items, "") + "</dl>"; %#ok<AGROW>
+    else
+        blocks(end+1, 1) = "<p>" + string(format(parts(k))) + "</p>"; %#ok<AGROW>
+        k = k + 1;
+    end
+end
+html = strjoin(blocks, newline);
+end
+
+function tf = joins_without_space(before, after)
+left = double(char(before));
+right = double(char(after));
+tf = ~isempty(left) && ~isempty(right) && ...
+    ((is_cjk(left(end)) && is_cjk(right(1))) || ...
+    is_cjk_punctuation(left(end)) || is_cjk_punctuation(right(1)));
+end
+
+function tf = is_cjk(code)
+% Chinese and Japanese characters and full-width forms, as the export tool
+% reads them.
+ranges = [
+    0x2E80 0x2FDF; 0x3001 0x303F; 0x3040 0x30FF; 0x3100 0x312F
+    0x31A0 0x31FF; 0x3400 0x4DBF; 0x4E00 0x9FFF; 0xF900 0xFAFF
+    0xFE30 0xFE4F; 0xFF01 0xFF60; 0xFFE0 0xFFE6];
+tf = any(code >= ranges(:, 1) & code <= ranges(:, 2));
+end
+
+function tf = is_cjk_punctuation(code)
+ranges = [
+    0x3001 0x3003; 0x3008 0x3011; 0x3014 0x301F; 0x30FB 0x30FB
+    0xFE30 0xFE4F; 0xFF01 0xFF0F; 0xFF1A 0xFF20; 0xFF3B 0xFF40
+    0xFF5B 0xFF65; 0x00B7 0x00B7; 0x2014 0x2014; 0x2018 0x2019
+    0x201C 0x201D; 0x2026 0x2026];
+tf = any(code >= ranges(:, 1) & code <= ranges(:, 2));
 end
 
 function skip = is_private_or_hidden_block(line)
@@ -1710,7 +1932,7 @@ end
 
 function summary = member_summary(comment_lines, name)
 if isempty(comment_lines)
-    summary = "Member " + string(name) + ".";
+    summary = string(sprintf(page_text().ui.member, name));
     return
 end
 
@@ -1729,8 +1951,9 @@ same_module = api_entries(string({api_entries.module}) == string(entry.module) &
     string({api_entries.name}) ~= string(entry.name));
 same_module = same_module(1:min(numel(same_module), 12));
 module_link = api_ref_href(entry.module, module_entries, "ref");
+heading = "<h2 id=""see-also"">" + string(html_escape(page_text().sections.see_also)) + "</h2>";
 if isempty(same_module)
-    html = "<h2 id=""see-also"">See Also</h2><p><a href=""" + module_link + """>" + ...
+    html = heading + "<p><a href=""" + module_link + """>" + ...
         string(html_escape(entry.module)) + "</a></p>";
     html = char(html);
     return
@@ -1742,7 +1965,7 @@ for k = 1:numel(same_module)
         string(html_escape(api_display_name(same_module(k).name, entry.module))) + "</code></a></li>";
 end
 html = char(strjoin([
-    "<h2 id=""see-also"">See Also</h2>"
+    heading
     "<p><a href=""" + module_link + """>" + string(html_escape(entry.module)) + "</a></p>"
     "<ul class=""api-related"">"
     items
@@ -1773,7 +1996,7 @@ for k = 1:numel(entries)
     label = api_display_name(entry.name, current_module);
     summary_html = format_inline_doc_html(summary, link_entries, context);
     cards(k) = "<article class=""api-card""><div class=""api-kind"">" + ...
-        string(html_escape(entry.kind)) + "</div><h3><a href=""" + ...
+        string(html_escape(kind_label(entry.kind))) + "</div><h3><a href=""" + ...
         api_ref_href(entry.name, entries, context) + """><code>" + ...
         string(html_escape(label)) + "</code></a></h3><p>" + ...
         string(summary_html) + "</p></article>";
@@ -1798,13 +2021,14 @@ end
 end
 
 function summary = fallback_entry_summary(entry)
+txt = page_text();
 switch string(entry.kind)
     case "module"
-        summary = module_summary(entry.name);
+        summary = txt.module_summary(entry.name);
     case "class"
-        summary = "Class in " + string(entry.module) + ".";
+        summary = string(sprintf(txt.ui.class_in, entry.module));
     otherwise
-        summary = "Function in " + string(entry.module) + ".";
+        summary = string(sprintf(txt.ui.function_in, entry.module));
 end
 end
 
@@ -1832,11 +2056,10 @@ if isempty(entries)
 end
 
 html = char(html);
-[protected_matches, starts, ends] = regexp(html, '(?s)<pre(?=[\s>]).*?</pre>|<a(?=[\s>]).*?</a>|\\\(.*?\\\)|\\\[.*?\\\]', 'match', 'start', 'end');
-for k = numel(protected_matches):-1:1
-    placeholder = sprintf('__COPP_PROTECTED_HTML_%04d__', k);
-    html = [html(1:starts(k)-1), placeholder, html(ends(k)+1:end)];
-end
+% The head holds the page title, the style sheet and scripts: no links there.
+[html, protected_matches] = protect_html(html, {}, ...
+    ['(?s)<head(?=[\s>]).*?</head>|<style(?=[\s>]).*?</style>|<script(?=[\s>]).*?</script>|', ...
+    '<pre(?=[\s>]).*?</pre>|<a(?=[\s>]).*?</a>|\\\(.*?\\\)|\\\[.*?\\\]']);
 
 aliases = api_link_aliases(entries, context);
 labels = string({aliases.label});
@@ -1849,13 +2072,30 @@ for idx = reshape(order, 1, [])
     replacement = "<a class=""api-link"" href=""" + string(aliases(idx).href) + """>" + ...
         string(html_escape(label)) + "</a>";
     pattern = ['(?<![A-Za-z0-9_.])', regexptranslate('escape', char(label)), '(?![A-Za-z0-9_.])'];
-    html = regexprep(html, pattern, char(replacement));
+    linked = regexprep(html, pattern, char(replacement));
+    if ~strcmp(linked, html)
+        % Protect the new links, so a shorter label such as a method name
+        % cannot match inside their href anchors.
+        [html, protected_matches] = protect_html(linked, protected_matches, '(?s)<a(?=[\s>]).*?</a>');
+    end
 end
 
-for k = 1:numel(protected_matches)
+for k = numel(protected_matches):-1:1
     placeholder = sprintf('__COPP_PROTECTED_HTML_%04d__', k);
     html = strrep(html, placeholder, protected_matches{k});
 end
+end
+
+function [html, protected_matches] = protect_html(html, protected_matches, pattern)
+% Replace each match of PATTERN with a numbered placeholder and append the
+% match to PROTECTED_MATCHES; link_api_references restores them at the end.
+[matches, starts, ends] = regexp(html, pattern, 'match', 'start', 'end');
+offset = numel(protected_matches);
+for k = numel(matches):-1:1
+    placeholder = sprintf('__COPP_PROTECTED_HTML_%04d__', offset + k);
+    html = [html(1:starts(k)-1), placeholder, html(ends(k)+1:end)];
+end
+protected_matches = [protected_matches, matches];
 end
 
 function aliases = api_link_aliases(entries, context)
@@ -1904,6 +2144,7 @@ ambiguous_short_names = [
     "interpolation"
     "clarabel"
     "diag"
+    "space"
     ];
 
 for k = 1:numel(entries)
@@ -1987,14 +2228,14 @@ html = regexprep(html, ...
 end
 
 function paragraphs = prose_paragraphs_from_help(help_text, api_name)
-lines = splitlines(string(help_text));
+lines = strip(splitlines(string(help_text)), "right");
 paragraphs = strings(0, 1);
 buffer = strings(0, 1);
 for k = 1:numel(lines)
-    line = strip(lines(k));
-    if line == ""
+    line = lines(k);
+    if strip(line) == ""
         if ~isempty(buffer)
-            paragraphs(end+1, 1) = strjoin(buffer, " "); %#ok<AGROW>
+            paragraphs(end+1, 1) = join_paragraph_lines(buffer); %#ok<AGROW>
             buffer = strings(0, 1);
         end
     else
@@ -2002,7 +2243,7 @@ for k = 1:numel(lines)
     end
 end
 if ~isempty(buffer)
-    paragraphs(end+1, 1) = strjoin(buffer, " ");
+    paragraphs(end+1, 1) = join_paragraph_lines(buffer);
 end
 
 if ~isempty(paragraphs)
@@ -2026,48 +2267,7 @@ end
 
 function skip = skip_internal_doc_paragraph(paragraph)
 text = lower(string(paragraph));
-patterns = [
-    "native handle"
-    "native_id"
-    "mex gateway"
-    "c abi"
-    "zero-copy"
-    "raw native"
-    "registry id"
-    "coppPath"
-    ];
-skip = any(contains(text, lower(patterns)));
-end
-
-function paragraphs = default_description_for_api(entry)
-name = string(entry.name);
-kind = string(entry.kind);
-paragraphs = strings(0, 1);
-
-if contains(name, ".solver.") && endsWith(name, ".Problem")
-    namespace = extractBefore(name, strlength(name) - strlength(".Problem") + 1);
-    if contains(name, "copp2_")
-        paragraphs(end+1, 1) = "Use this Problem object to bind a copp.Robot, COPP objective descriptors, a closed station interval, and boundary values for a = (ds/dt)^2 before calling " + namespace + ".solve.";
-    elseif contains(name, "topp2_") || contains(name, "reach_set2")
-        paragraphs(end+1, 1) = "Use this Problem object to bind a copp.Robot, a closed station interval, and boundary values for a = (ds/dt)^2 before calling " + namespace + ".solve or a reach-set helper in the same namespace.";
-    elseif contains(name, "copp3_")
-        paragraphs(end+1, 1) = "Use this Problem object to bind a third-order copp.Robot, COPP objective descriptors, an a_linearization seed, boundary values, and stationary-node options before calling " + namespace + ".solve.";
-    else
-        paragraphs(end+1, 1) = "Use this Problem object to bind a third-order copp.Robot, an a_linearization seed, boundary values, and stationary-node options before calling " + namespace + ".solve.";
-    end
-    paragraphs(end+1, 1) = "Problem objects are lightweight MATLAB descriptors. They keep references to user-owned objects and validate shape/index contracts at construction time.";
-elseif contains(name, ".solver.") && endsWith(name, ".Options")
-    namespace = extractBefore(name, strlength(name) - strlength(".Options") + 1);
-    paragraphs(end+1, 1) = "Use this Options object to override numerical tolerances, sampling counts, verbosity, or backend policy for " + namespace + " calls.";
-    paragraphs(end+1, 1) = "Default construction is usually a good first choice; set name-value arguments only when a solve needs different precision, diagnostics, or refinement behavior.";
-elseif contains(name, ".solver.") && (endsWith(name, ".solve") || endsWith(name, ".solve_expert"))
-    namespace = extractBefore(name, strlength(name) - strlength("." + last_api_part(name)) + 1);
-    paragraphs(end+1, 1) = "Call this function after constructing the matching " + namespace + ".Problem and options object. Normal solve functions return accepted profiles directly; expert variants return diagnostic Result objects.";
-elseif kind == "class"
-    paragraphs(end+1, 1) = "This MATLAB class is part of the public COPP API. Use its constructor, properties, and documented methods from the same package namespace.";
-elseif kind == "function"
-    paragraphs(end+1, 1) = "This MATLAB function is part of the public COPP API. See Syntax and Arguments for accepted inputs and returned values.";
-end
+skip = any(contains(text, lower(page_text().internal)));
 end
 
 function paragraph = clean_api_prose_paragraph(paragraph)
@@ -2096,9 +2296,7 @@ end
 end
 
 function examples = extract_help_examples(help_text)
-lines = splitlines(string(help_text));
-comment_lines = strip(lines);
-examples = examples_from_comment_lines(comment_lines);
+examples = examples_from_comment_lines(splitlines(string(help_text)));
 end
 
 function examples = default_examples_for_api(api_name)
@@ -2162,7 +2360,7 @@ switch solver_name
             "ExampleCommon.setup_path();"
             "ctx = ExampleCommon.second_order_context();"
             "problem = copp.solver." + solver_name + ".Problem( ..."
-            "    ctx.robot, ..."
+            "    {ctx.instance, ctx.constraints}, ..."
             "    idx_s_interval=ctx.idx_s_interval, ..."
             "    a_boundary=ctx.a_boundary);"], newline);
     case "copp2_socp"
@@ -2171,7 +2369,7 @@ switch solver_name
             "ctx = ExampleCommon.second_order_context();"
             "objectives = ExampleCommon.convex_objectives(ctx.dim);"
             "problem = copp.solver." + solver_name + ".Problem( ..."
-            "    ctx.robot, ..."
+            "    {ctx.instance, ctx.constraints}, ..."
             "    objectives, ..."
             "    idx_s_interval=ctx.idx_s_interval, ..."
             "    a_boundary=ctx.a_boundary);"], newline);
@@ -2179,9 +2377,9 @@ switch solver_name
         examples(end+1, 1) = strjoin([
             "ExampleCommon.setup_path();"
             "ctx = ExampleCommon.third_order_context();"
-            "a_seed = ExampleCommon.solve_topp2_seed(ctx.robot, ctx.n);"
+            "a_seed = ExampleCommon.solve_topp2_seed({ctx.instance, ctx.constraints}, ctx.n);"
             "problem = copp.solver." + solver_name + ".Problem( ..."
-            "    ctx.robot, ..."
+            "    {ctx.instance, ctx.constraints}, ..."
             "    a_seed, ..."
             "    idx_s_start=1, ..."
             "    a_boundary=ctx.a_boundary, ..."
@@ -2191,10 +2389,10 @@ switch solver_name
         examples(end+1, 1) = strjoin([
             "ExampleCommon.setup_path();"
             "ctx = ExampleCommon.third_order_context();"
-            "a_seed = ExampleCommon.solve_topp2_seed(ctx.robot, ctx.n);"
+            "a_seed = ExampleCommon.solve_topp2_seed({ctx.instance, ctx.constraints}, ctx.n);"
             "objectives = ExampleCommon.convex_objectives(ctx.dim);"
             "problem = copp.solver." + solver_name + ".Problem( ..."
-            "    ctx.robot, ..."
+            "    {ctx.instance, ctx.constraints}, ..."
             "    objectives, ..."
             "    a_seed, ..."
             "    idx_s_start=1, ..."
@@ -2240,7 +2438,7 @@ switch solver_name
         examples(end+1, 1) = strjoin([
             "ExampleCommon.setup_path();"
             "ctx = ExampleCommon.second_order_context();"
-            "problem = copp.solver.reach_set2.Problem(ctx.robot);"
+            "problem = copp.solver.reach_set2.Problem({ctx.instance, ctx.constraints});"
             "options = copp.solver.reach_set2.Options();"
             "reach_set = copp.solver.reach_set2." + member_name + "(problem, options);"], newline);
     case {"topp3_lp", "topp3_socp"}
@@ -2252,7 +2450,7 @@ switch solver_name
         examples(end+1, 1) = strjoin([
             "ExampleCommon.setup_path();"
             "ctx = ExampleCommon.third_order_context();"
-            "a_seed = ExampleCommon.solve_topp2_seed(ctx.robot, ctx.n);"
+            "a_seed = ExampleCommon.solve_topp2_seed({ctx.instance, ctx.constraints}, ctx.n);"
             "problem = " + solver_problem_call_line(solver_name) + ";"
             options_line
             output_line], newline);
@@ -2265,7 +2463,7 @@ switch solver_name
         examples(end+1, 1) = strjoin([
             "ExampleCommon.setup_path();"
             "ctx = ExampleCommon.third_order_context();"
-            "a_seed = ExampleCommon.solve_topp2_seed(ctx.robot, ctx.n);"
+            "a_seed = ExampleCommon.solve_topp2_seed({ctx.instance, ctx.constraints}, ctx.n);"
             "objectives = ExampleCommon.convex_objectives(ctx.dim);"
             "problem = " + solver_problem_call_line(solver_name) + ";"
             "options = copp.solver.copp3_socp.Options();"
@@ -2285,131 +2483,13 @@ function line = solver_problem_call_line(solver_name)
 solver_name = string(solver_name);
 switch solver_name
     case {"topp2_ra", "reach_set2"}
-        line = "copp.solver." + solver_name + ".Problem(ctx.robot, idx_s_interval=ctx.idx_s_interval, a_boundary=ctx.a_boundary)";
+        line = "copp.solver." + solver_name + ".Problem({ctx.instance, ctx.constraints}, idx_s_interval=ctx.idx_s_interval, a_boundary=ctx.a_boundary)";
     case "copp2_socp"
-        line = "copp.solver." + solver_name + ".Problem(ctx.robot, objectives, idx_s_interval=ctx.idx_s_interval, a_boundary=ctx.a_boundary)";
+        line = "copp.solver." + solver_name + ".Problem({ctx.instance, ctx.constraints}, objectives, idx_s_interval=ctx.idx_s_interval, a_boundary=ctx.a_boundary)";
     case {"topp3", "topp3_lp", "topp3_socp"}
-        line = "copp.solver." + solver_name + ".Problem(ctx.robot, a_seed, idx_s_start=1, a_boundary=ctx.a_boundary, b_boundary=ctx.b_boundary, num_stationary_max=ctx.num_stationary_max)";
+        line = "copp.solver." + solver_name + ".Problem({ctx.instance, ctx.constraints}, a_seed, idx_s_start=1, a_boundary=ctx.a_boundary, b_boundary=ctx.b_boundary, num_stationary_max=ctx.num_stationary_max)";
     otherwise
-        line = "copp.solver." + solver_name + ".Problem(ctx.robot, objectives, a_seed, idx_s_start=1, a_boundary=ctx.a_boundary, b_boundary=ctx.b_boundary, num_stationary_max=ctx.num_stationary_max)";
-end
-end
-
-function summary = api_variable_summary(name, role, api_name)
-name = string(name);
-role = string(role);
-api_name = string(api_name);
-switch lower(name)
-    case "s"
-        summary = "Station grid or path-parameter samples. Use a real finite vector; station-grid inputs are usually strictly increasing.";
-    case "a"
-        summary = "Second-order node profile. Element a(k) stores the squared path speed (ds/dt)^2 at station s(k).";
-    case "b"
-        summary = "Interval or edge acceleration profile. For TOPP2 interpolation this is an (N-1)-by-1 column vector.";
-    case "t_s"
-        summary = "Cumulative arrival time at each station, returned as an N-by-1 double column vector.";
-    case "t_final"
-        summary = "Final traversal time. This is the last element of the cumulative time grid.";
-    case "t0"
-        summary = "Initial time offset added to the cumulative arrival-time grid.";
-    case "t"
-        summary = "Time value or vector of time samples.";
-    case "t_sample"
-        summary = "User-provided time samples where \(s(t)\) should be evaluated.";
-    case "dt"
-        summary = "Uniform time step used to create sampling times from zero to the final traversal time.";
-    case "s_t"
-        summary = "Sampled path parameter values s(t).";
-    case "path"
-        summary = "A copp.Path object used to sample geometric path data.";
-    case "robot"
-        summary = "A copp.Robot object containing sampled path data, limits, and constraints.";
-    case "problem"
-        summary = "Problem struct or object for the selected solver namespace.";
-    case "objectives"
-        summary = "Objective descriptor or cell array of descriptors created by copp.objective functions.";
-    case "options"
-        summary = "Solver options struct or object for the selected solver namespace.";
-    case "settings"
-        summary = "Clarabel or solver settings object.";
-    case "result"
-        summary = "Structured solver result containing the optimized profile and solver metadata.";
-    case "profile"
-        summary = "Third-order profile object containing a, b, and stationary-node metadata.";
-    case "waypoints"
-        summary = "Waypoint matrix whose columns are path samples. MATLAB APIs use dim-by-N layout.";
-    case "q"
-        summary = "Path position samples, returned as a dim-by-N matrix.";
-    case "dq"
-        summary = "First derivative of the path with respect to the path parameter.";
-    case "ddq"
-        summary = "Second derivative of the path with respect to the path parameter.";
-    case "dddq"
-        summary = "Third derivative of the path with respect to the path parameter.";
-    case "q_expr"
-        summary = "Symbolic or CasADi expression defining the geometric path.";
-    case "symbol"
-        summary = "Scalar symbolic or CasADi variable used as the path parameter.";
-    case "s_range"
-        summary = "Two-element vector [s_min, s_max] defining the valid path range.";
-    case "idx_s_interval"
-        summary = "Closed 1-based station interval [idx_s_start, idx_s_final] covered by the problem.";
-    case "idx_s_start"
-        summary = "1-based start station for third-order problems. The covered interval runs from this station through the stored profile length.";
-    case "a_boundary"
-        summary = "Endpoint squared-speed values [a_start, a_final] for the selected station interval.";
-    case "b_boundary"
-        summary = "Endpoint path-acceleration values [b_start, b_final] for third-order profiles.";
-    case "a_linearization"
-        summary = "Seed a(s) profile used to linearize third-order constraints.";
-    case "a_linearization_floor"
-        summary = "Positive floor applied to a_linearization when forming third-order linearization data.";
-    case "b_linearization"
-        summary = "Optional b(s) profile paired with a_linearization. Empty selects direct linearization; the a and b of a previously solved third-order profile select adaptive linearization.";
-    case "tolerance"
-        summary = "Absolute waypoint-fitting tolerance in input units: a scalar for every selected axis, or one value per entry of axes.";
-    case "axes"
-        summary = "1-based waypoint rows allowed to deviate within tolerance. Empty selects every row.";
-    case "parameters"
-        summary = "Optional strictly increasing path parameter of each waypoint column. Empty assigns the columns uniformly on [0, 1].";
-    case "max_refinements"
-        summary = "Maximum number of adaptive knot-refinement passes used by waypoint fitting.";
-    case "max_segments"
-        summary = "Maximum number of polynomial spans used by the fitted axes.";
-    case "report"
-        summary = "Waypoint-fitting report struct, or [] for paths not built by Path.from_waypoints_fitting.";
-    case "succeeded"
-        summary = "Whether force_positive_a adjusted the profile successfully. False is not an error.";
-    case {"e1", "e2", "e3"}
-        summary = "Maximum first-, second-, or third-order constraint violation. Values <= 0 are feasible; NaN means the range is unavailable.";
-    case "num_stationary"
-        summary = "Stationary interval counts [start, end] of a third-order profile.";
-    case "num_stationary_max"
-        summary = "Maximum number of stationary nodes allowed by the third-order profile descriptor.";
-    case "include_final"
-        summary = "Whether sampling helpers should include the final time sample exactly.";
-    case "verbosity"
-        summary = "Diagnostic verbosity. Common values are silent, summary, debug, and trace.";
-    case "has_a"
-        summary = "Whether a second-order expert result contains an accepted a profile.";
-    case "has_profile"
-        summary = "Whether a third-order expert result contains an accepted Profile3rd.";
-    case "solver_status"
-        summary = "Backend solver status normalized to a lower-snake-case MATLAB string.";
-    case "objective_value"
-        summary = "Weighted COPP objective value reported by the solver when available.";
-    case "objective_terms"
-        summary = "Per-objective unweighted values reported by expert solver results.";
-    case "dim"
-        summary = "Positive integer path or robot dimension.";
-    otherwise
-        if role == "output"
-            summary = "Returned value from " + api_name + ". See Description for its shape and meaning.";
-        elseif role == "name-value"
-            summary = "Name-value option for " + api_name + ".";
-        else
-            summary = "Input value for " + api_name + ". See Description for accepted shape and constraints.";
-        end
+        line = "copp.solver." + solver_name + ".Problem({ctx.instance, ctx.constraints}, objectives, a_seed, idx_s_start=1, a_boundary=ctx.a_boundary, b_boundary=ctx.b_boundary, num_stationary_max=ctx.num_stationary_max)";
 end
 end
 
@@ -2423,7 +2503,7 @@ lines = splitlines(string(help_text));
 lines = strip(lines);
 lines(lines == "") = [];
 if isempty(lines)
-    summary = "MATLAB help for " + string(api_name) + ".";
+    summary = string(sprintf(page_text().ui.help_for, api_name));
     return
 end
 
@@ -2454,8 +2534,9 @@ else
     html = regexprep(html, '(<h2\s+id="[^"]+">)', [home_html, newline, '$1'], 'once');
 end
 
+home = pages(string({pages.name}) == "overview");
 html = regexprep(html, '<title>.*?</title>', ...
-    '<title>COPP for MATLAB - COPP MATLAB Reference</title>', 'once');
+    ['<title>', html_escape(home.title), html_escape(page_text().ui.title_suffix), '</title>'], 'once');
 html = link_api_references(html, link_entries, "root");
 if math_renderer ~= "none" && has_inline_mathjax(html) && isempty(regexp(html, 'tex-chtml\.js', 'once'))
     html = inject_mathjax(html, math_renderer);
@@ -2483,29 +2564,32 @@ for k = 1:numel(guide_names)
     if isempty(idx)
         continue
     end
-    guide_cards(end+1, 1) = "<article class=""api-card""><div class=""api-kind"">guide</div><h3><a href=""" + ...
+    guide_cards(end+1, 1) = "<article class=""api-card""><div class=""api-kind"">" + ...
+        string(html_escape(kind_label("guide"))) + "</div><h3><a href=""" + ...
         page_names(idx) + ".html""><code>" + string(html_escape(page_titles(idx))) + "</code></a></h3><p>" + ...
         string(format_inline_doc_html(page_subtitles(idx), link_entries, "root")) + "</p></article>"; %#ok<AGROW>
 end
 
 namespace_entries = module_entries(string({module_entries.module}) == "copp");
 namespace_html = api_entry_grid_html(namespace_entries, "root", "copp", link_entries);
+ui = page_text().ui;
 if strlength(namespace_html) == 0
-    namespace_html = "<p>No generated API namespaces are available.</p>";
+    namespace_html = "<p>" + string(html_escape(ui.no_namespaces)) + "</p>";
 end
 
 html = char(strjoin([
     "<section class=""home-reference"">"
-    "<h2 id=""start-here"">Start Here</h2>"
+    "<h2 id=""start-here"">" + string(html_escape(ui.start_here)) + "</h2>"
     "<div class=""api-grid"">"
     guide_cards
     "</div>"
-    "<h2 id=""api-namespaces"">API Namespaces</h2>"
+    "<h2 id=""api-namespaces"">" + string(html_escape(ui.api_namespaces)) + "</h2>"
     string(namespace_html)
     "</section>"], newline));
 end
 
 function write_helptoc(output_dir, pages, api_entries, module_entries)
+txt = page_text();
 page_names = string({pages.name});
 page_titles = string({pages.title});
 
@@ -2513,8 +2597,8 @@ lines = strings(0, 1);
 lines(end+1) = "<?xml version=""1.0"" encoding=""utf-8""?>";
 lines(end+1) = "<toc version=""2.0"">";
 lines(end+1) = "  <tocitem target=""index.html"">COPP MATLAB";
-lines(end+1) = "    <tocitem target=""index.html"" image=""HelpIcon.GETTING_STARTED"">Getting Started</tocitem>";
-lines(end+1) = "    <tocitem target=""path.html"" image=""HelpIcon.USER_GUIDE"">User Guide";
+lines(end+1) = "    <tocitem target=""index.html"" image=""HelpIcon.GETTING_STARTED"">" + xml_escape(txt.ui.getting_started) + "</tocitem>";
+lines(end+1) = "    <tocitem target=""path.html"" image=""HelpIcon.USER_GUIDE"">" + xml_escape(txt.ui.user_guide);
 
 for k = 1:numel(page_names)
     if page_names(k) == "overview" || page_names(k) == "api_reference"
@@ -2525,21 +2609,21 @@ for k = 1:numel(page_names)
 end
 
 lines(end+1) = "    </tocitem>";
-lines(end+1) = "    <tocitem target=""api_reference.html"" image=""HelpIcon.FUNCTION"">API Reference";
+lines(end+1) = "    <tocitem target=""api_reference.html"" image=""HelpIcon.FUNCTION"">" + xml_escape(txt.ui.api_reference);
 
 category_items = [
-    "Core Package", "api_reference.html#1"
-    "Options and Diagnostics", "api_reference.html#5"
-    "Objective Descriptors", "api_reference.html#4"
-    "Second-Order Solvers", "api_reference.html#6"
-    "Third-Order Solvers", "api_reference.html#7"
-    "Interpolation", "api_reference.html#8"
+    "core_package", "api_reference.html#1"
+    "options_and_diagnostics", "api_reference.html#5"
+    "objective_descriptors", "api_reference.html#4"
+    "second_order_solvers", "api_reference.html#6"
+    "third_order_solvers", "api_reference.html#7"
+    "interpolation", "api_reference.html#8"
     ];
 
 for category_index = 1:size(category_items, 1)
     category = category_items(category_index, 1);
     category_line = "      <tocitem target=""" + xml_escape(category_items(category_index, 2)) + """>" + ...
-        xml_escape(category);
+        xml_escape(txt.categories.(category));
     lines(end+1) = category_line; %#ok<AGROW>
 
     category_modules = module_entries(string({module_entries.category}) == category);

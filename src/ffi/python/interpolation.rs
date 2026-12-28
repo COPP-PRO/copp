@@ -13,6 +13,12 @@ use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+// The docstring of the Python module `copp_py.interpolation`, which takes it
+// from `_native._doc_interpolation`.
+/// Profile interpolation and time-parameter conversion utilities.
+#[pymodule(submodule, name = "_doc_interpolation")]
+mod interpolation_doc {}
+
 /// Register interpolation functions on the native [`PyModule`].
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyProfile3rd>()?;
@@ -25,15 +31,37 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(t_to_s_topp3_uniform, m)?)?;
     m.add_function(wrap_pyfunction!(t_to_s_topp3_samples, m)?)?;
     m.add_function(wrap_pyfunction!(t_to_s_topp3, m)?)?;
+    m.add_wrapped(pyo3::wrap_pymodule!(interpolation_doc))?;
     Ok(())
 }
 
-/// Python-owned third-order TOPP/COPP profile.
+/// Node-based third-order TOPP/COPP profile.
 ///
-/// The object stores node profiles `a = (ds/dt)^2` and `b = dds/dt`, plus
-/// stationary boundary interval counts. It owns copies of the input arrays so
-/// later mutation of user-provided NumPy arrays cannot silently change solver
-/// inputs.
+/// The object stores the node profiles ``a = (ds/dt)^2`` and ``b = dds/dt``
+/// and the numbers of stationary intervals at both ends. It owns copies of
+/// the input arrays, so later changes of the NumPy arrays passed in do not
+/// change it. Third-order interpolation and the TOPP3/COPP3 solvers use it.
+///
+/// Parameters
+/// ----------
+/// a : ArrayLike
+///     One-dimensional profile ``a = (ds/dt)^2`` convertible to float64.
+/// b : ArrayLike
+///     One-dimensional profile ``b = dds/dt`` convertible to float64, with the
+///     same length as ``a``.
+/// num_stationary : tuple[int, int], default=(0, 0)
+///     Numbers of stationary intervals ``(start, end)`` at the two ends.
+///
+/// Examples
+/// --------
+/// >>> import numpy as np
+/// >>> import copp_py as copp
+/// >>> profile = copp.Profile3rd(
+/// ...     np.array([1.0, 1.0, 1.0], dtype=np.float64),
+/// ...     np.array([0.0, 0.0, 0.0], dtype=np.float64),
+/// ... )
+/// >>> profile.num_stationary
+/// (0, 0)
 #[pyclass(name = "Profile3rd", module = "copp_py._native", skip_from_py_object)]
 #[derive(Clone)]
 pub(crate) struct PyProfile3rd {
@@ -93,19 +121,19 @@ impl PyProfile3rd {
         })
     }
 
-    /// Return a copy of the node profile `a = (ds/dt)^2`.
+    /// Return a copy of the node profile ``a = (ds/dt)^2``.
     #[getter]
     fn a<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.a.clone())
     }
 
-    /// Return a copy of the node profile `b = dds/dt`.
+    /// Return a copy of the node profile ``b = dds/dt``.
     #[getter]
     fn b<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.b.clone())
     }
 
-    /// Return stationary boundary interval counts as `(start, end)`.
+    /// Return stationary boundary interval counts as ``(start, end)``.
     #[getter]
     fn num_stationary(&self) -> (usize, usize) {
         self.num_stationary
@@ -123,14 +151,11 @@ impl PyProfile3rd {
         self.num_stationary.1
     }
 
-    /// Post-process the stored `(a, b)` profile in place so that interpolated
-    /// `a(s)` stays strictly positive per interval.
+    /// Adjust the stored ``a`` and ``b`` in place before time integration.
     ///
-    /// Thin wrapper over the Rust core helper
-    /// [`force_positive_a`](crate::copp::copp3::interpolation::force_positive_a):
-    /// a numerical safety pass for profiles whose `a` values may touch zero
-    /// between stations due to finite precision, applied before timing
-    /// integration (`s_to_t_topp3`).
+    /// Use this if rounding makes interpolated ``a(s)`` reach or cross zero
+    /// inside a motion interval. Zero parameter speed at a start or end station is valid.
+    /// Recheck the adjusted profile with ``Constraints.exceed_topp3``.
     ///
     /// Parameters
     /// ----------
@@ -138,20 +163,23 @@ impl PyProfile3rd {
     ///     Strictly increasing station grid with the same length as the
     ///     profile (at least 4 entries).
     /// a_min : float, default=1e-12
-    ///     Lower floor used when lifting near-zero interior `a` values.
+    ///     Nonnegative value used with the interval's endpoint values to
+    ///     choose a local repair target for interpolated ``a(s)``.
     ///
     /// Returns
     /// -------
     /// bool
-    ///     ``True`` when the in-place adjustment succeeds.
+    ///     ``True`` if no attempted local repair reported a failure. The first
+    ///     and last motion intervals are skipped, so ``s_to_t_topp3`` can still
+    ///     raise an error. On ``False``, other intervals may already have been adjusted.
     ///
     /// Raises
     /// ------
     /// ValueError
     ///     If ``s`` cannot be converted to a one-dimensional float64 array.
     /// CoppError
-    ///     If the COPP core rejects the grid, profile, stationary counts, or
-    ///     numeric finiteness requirements.
+    ///     If the COPP core rejects the grid, the profile, or the stationary
+    ///     counts, for example because a value is not finite.
     #[pyo3(signature = (s, a_min = 1.0e-12), text_signature = "(s, a_min=1e-12)")]
     fn force_positive_a(&mut self, s: &Bound<'_, PyAny>, a_min: f64) -> PyResult<bool> {
         let s = array_like_to_vec_f64("s", s)?;
@@ -182,9 +210,10 @@ impl PyProfile3rd {
     /// Return a compact representation for interactive Python sessions.
     fn __repr__(&self) -> String {
         format!(
-            "Profile3rd(len={}, num_stationary={:?})",
+            "Profile3rd(len={}, num_stationary=({}, {}))",
             self.a.len(),
-            self.num_stationary
+            self.num_stationary.0,
+            self.num_stationary.1
         )
     }
 }
@@ -243,7 +272,7 @@ impl PyProfile3rd {
 /// >>> import copp_py as copp
 /// >>> s = np.array([0.0, 0.5, 1.0], dtype=np.float64)
 /// >>> a = np.array([1.0, 1.0, 1.0], dtype=np.float64)
-/// >>> copp.a_to_b_topp2(s, a)
+/// >>> copp.interpolation.a_to_b_topp2(s, a)
 /// array([0., 0.])
 #[pyfunction]
 fn a_to_b_topp2<'py>(
@@ -271,7 +300,7 @@ fn a_to_b_topp2<'py>(
 /// a : ArrayLike
 ///     One-dimensional node profile convertible to float64 with
 ///     ``len(a) == len(s)``. Values must be finite and non-negative. Each interval must have a
-///     positive finite speed denominator.
+///     positive finite parameter-speed denominator.
 /// t0 : float, default=0.0
 ///     Initial time assigned to ``s[0]``.
 ///
@@ -308,8 +337,20 @@ fn s_to_t_topp2<'py>(
 
 /// Sample the inverse TOPP2/COPP2 mapping ``s(t)`` on a uniform time grid.
 ///
-/// This explicit entry point is preferred over the compatibility wrapper
-/// [`t_to_s_topp2`] when the query grid is generated from a time step.
+/// The arguments are those of the uniform mode of ``t_to_s_topp2``, but
+/// ``dt`` is required and there is no ``t_sample``. This explicit entry point
+/// is preferred over the compatibility wrapper ``t_to_s_topp2`` when the
+/// query grid is generated from a time step.
+///
+/// Examples
+/// --------
+/// >>> import numpy as np
+/// >>> import copp_py as copp
+/// >>> s = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+/// >>> a = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+/// >>> _, t_s = copp.interpolation.s_to_t_topp2(s, a)
+/// >>> copp.interpolation.t_to_s_topp2_uniform(s, a, t_s, 0.25)
+/// array([0.  , 0.25, 0.5 , 0.75, 1.  ])
 #[pyfunction]
 #[pyo3(signature = (s, a, t_s, dt, *, t0 = 0.0, include_final = true))]
 fn t_to_s_topp2_uniform<'py>(
@@ -330,8 +371,10 @@ fn t_to_s_topp2_uniform<'py>(
 
 /// Sample the inverse TOPP2/COPP2 mapping ``s(t)`` at explicit query times.
 ///
-/// This explicit entry point is preferred over the compatibility wrapper
-/// [`t_to_s_topp2`] when the query grid is supplied by the caller.
+/// ``t_sample`` must be one-dimensional, finite, non-empty, and strictly
+/// increasing. The other arguments are those of ``t_to_s_topp2``. This
+/// explicit entry point is preferred over the compatibility wrapper
+/// ``t_to_s_topp2`` when the caller supplies the query grid.
 #[pyfunction]
 #[pyo3(signature = (s, a, t_s, t_sample))]
 fn t_to_s_topp2_samples<'py>(
@@ -351,8 +394,8 @@ fn t_to_s_topp2_samples<'py>(
 
 /// Compatibility wrapper for sampling inverse TOPP2/COPP2 mappings.
 ///
-/// New code should prefer [`t_to_s_topp2_uniform`] or
-/// [`t_to_s_topp2_samples`], which avoid mutually exclusive keyword modes.
+/// New code should prefer ``t_to_s_topp2_uniform`` or
+/// ``t_to_s_topp2_samples``, which avoid mutually exclusive keyword modes.
 ///
 /// Exactly one sampling mode must be selected:
 ///
@@ -360,7 +403,8 @@ fn t_to_s_topp2_samples<'py>(
 /// - pass ``t_sample`` for an explicit strictly increasing nonuniform time
 ///   grid.
 ///
-/// Out-of-range query times are returned as ``NaN`` by the COPP core.
+/// At query times outside the range of ``t_s``, the returned ``s(t)`` is
+/// ``NaN``.
 ///
 /// Parameters
 /// ----------
@@ -407,8 +451,8 @@ fn t_to_s_topp2_samples<'py>(
 /// >>> import copp_py as copp
 /// >>> s = np.array([0.0, 0.5, 1.0], dtype=np.float64)
 /// >>> a = np.array([1.0, 1.0, 1.0], dtype=np.float64)
-/// >>> _, t_s = copp.s_to_t_topp2(s, a)
-/// >>> copp.t_to_s_topp2_uniform(s, a, t_s, 0.25)
+/// >>> _, t_s = copp.interpolation.s_to_t_topp2(s, a)
+/// >>> copp.interpolation.t_to_s_topp2_uniform(s, a, t_s, 0.25)
 /// array([0.  , 0.25, 0.5 , 0.75, 1.  ])
 #[pyfunction]
 #[pyo3(signature = (s, a, t_s, *, t0 = 0.0, dt = None, include_final = true, t_sample = None))]
@@ -528,8 +572,23 @@ fn s_to_t_topp3<'py>(
 
 /// Sample the inverse TOPP3/COPP3 mapping ``s(t)`` on a uniform time grid.
 ///
-/// This explicit entry point is preferred over the compatibility wrapper
-/// [`t_to_s_topp3`] when the query grid is generated from a time step.
+/// The arguments are those of the uniform mode of ``t_to_s_topp3``, but
+/// ``dt`` is required and there is no ``t_sample``. This explicit entry point
+/// is preferred over the compatibility wrapper ``t_to_s_topp3`` when the
+/// query grid is generated from a time step.
+///
+/// Examples
+/// --------
+/// >>> import numpy as np
+/// >>> import copp_py as copp
+/// >>> s = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+/// >>> profile = copp.Profile3rd(
+/// ...     np.array([1.0, 1.0, 1.0], dtype=np.float64),
+/// ...     np.array([0.0, 0.0, 0.0], dtype=np.float64),
+/// ... )
+/// >>> _, t_s = copp.interpolation.s_to_t_topp3(s, profile)
+/// >>> copp.interpolation.t_to_s_topp3_uniform(s, profile, t_s, 0.25)
+/// array([0.  , 0.25, 0.5 , 0.75, 1.  ])
 #[pyfunction]
 #[pyo3(signature = (s, profile, t_s, dt, *, t0 = 0.0, include_final = true))]
 fn t_to_s_topp3_uniform<'py>(
@@ -549,8 +608,10 @@ fn t_to_s_topp3_uniform<'py>(
 
 /// Sample the inverse TOPP3/COPP3 mapping ``s(t)`` at explicit query times.
 ///
-/// This explicit entry point is preferred over the compatibility wrapper
-/// [`t_to_s_topp3`] when the query grid is supplied by the caller.
+/// ``t_sample`` must be one-dimensional, finite, non-empty, and strictly
+/// increasing. The other arguments are those of ``t_to_s_topp3``. This
+/// explicit entry point is preferred over the compatibility wrapper
+/// ``t_to_s_topp3`` when the caller supplies the query grid.
 #[pyfunction]
 #[pyo3(signature = (s, profile, t_s, t_sample))]
 fn t_to_s_topp3_samples<'py>(
@@ -569,8 +630,8 @@ fn t_to_s_topp3_samples<'py>(
 
 /// Compatibility wrapper for sampling inverse TOPP3/COPP3 mappings.
 ///
-/// New code should prefer [`t_to_s_topp3_uniform`] or
-/// [`t_to_s_topp3_samples`], which avoid mutually exclusive keyword modes.
+/// New code should prefer ``t_to_s_topp3_uniform`` or
+/// ``t_to_s_topp3_samples``, which avoid mutually exclusive keyword modes.
 ///
 /// Exactly one sampling mode must be selected:
 ///
@@ -578,7 +639,8 @@ fn t_to_s_topp3_samples<'py>(
 /// - pass ``t_sample`` for an explicit strictly increasing nonuniform time
 ///   grid.
 ///
-/// Out-of-range query times are returned as ``NaN`` by the COPP core.
+/// At query times outside the range of ``t_s``, the returned ``s(t)`` is
+/// ``NaN``.
 ///
 /// Parameters
 /// ----------

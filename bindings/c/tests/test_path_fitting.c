@@ -267,6 +267,113 @@ static int run_fitting_failure_test(void)
     {
         return 1;
     }
+
+    {
+        const double dup_waypoints[DIM * 3] = {
+            0.0, 0.0,
+            0.0, 0.0,
+            1.0, 0.5,
+        };
+        const double corner_waypoints[DIM * 3] = {
+            0.0, 0.0,
+            1.0, 0.0,
+            1.0, 1.0,
+        };
+        struct CoppPathOptions dup_opts;
+        struct CoppPath *dup_path = NULL;
+        struct CoppRobot *robot = NULL;
+        struct CoppSpace joints;
+        struct CoppPathInstance *instance = NULL;
+        double tol = 0.0;
+        const double s_bad[3] = {0.0, 0.5, 1.0};
+        const double q_bad[DIM * 3] = {0.0, 0.0, 1.0, 0.0, 1.0, 1.0};
+        const double dq_bad[DIM * 3] = {1.0, 0.0, 0.0, 1.0, 0.0, 1.0};
+        const double ddq_bad[DIM * 3] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        const struct CoppMatrixViewF64 no_dddq = {NULL, 0, 0, COPP_MATRIX_LAYOUT_COLUMN_MAJOR, 0};
+
+        assert(COPP_STATUS_PATH_DUPLICATE_WAYPOINT == 310);
+        assert(COPP_STATUS_PATH_NON_FINITE_WAYPOINT == 311);
+        (void)corner_waypoints;
+
+        if (expect_ok(copp_path_default_options(0.0, 1.0, &dup_opts), "copp_path_default_options dup") ||
+            expect_status(copp_path_from_waypoints_interpolating(
+                              COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(dup_waypoints, DIM, 3),
+                              dup_opts,
+                              &dup_path),
+                          COPP_STATUS_PATH_DUPLICATE_WAYPOINT,
+                          "copp_path_from_waypoints_interpolating duplicate"))
+        {
+            copp_path_free(dup_path);
+            return 1;
+        }
+        {
+            const double nan_waypoints[DIM * 2] = {
+                0.0, 0.0,
+                NAN, 1.0,
+            };
+            struct CoppSmoothingOptions fit_opts;
+            struct CoppPath *bad_fit = NULL;
+            if (expect_ok(copp_smoothing_default_options(&fit_opts), "copp_smoothing_default_options fit check") ||
+                expect_status(copp_path_from_waypoints_fitting(
+                                  COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(dup_waypoints, DIM, 3),
+                                  fit_opts,
+                                  &bad_fit),
+                              COPP_STATUS_PATH_DUPLICATE_WAYPOINT,
+                              "copp_path_from_waypoints_fitting duplicate") ||
+                expect_status(copp_path_from_waypoints_fitting(
+                                  COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(nan_waypoints, DIM, 2),
+                                  fit_opts,
+                                  &bad_fit),
+                              COPP_STATUS_PATH_NON_FINITE_WAYPOINT,
+                              "copp_path_from_waypoints_fitting nonfinite"))
+            {
+                copp_path_free(bad_fit);
+                return 1;
+            }
+        }
+
+        if (expect_ok(copp_robot_create(DIM, NULL, NULL, &robot), "copp_robot_create regularity") ||
+            expect_ok(copp_robot_config(robot, &joints), "copp_robot_config regularity") ||
+            expect_ok(copp_robot_track_derivatives(
+                          robot,
+                          joints,
+                          COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(q_bad, DIM, 3),
+                          COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(dq_bad, DIM, 3),
+                          COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(ddq_bad, DIM, 3),
+                          no_dddq,
+                          (struct CoppSliceF64){s_bad, 3},
+                          &instance),
+                      "copp_robot_track_derivatives bad") ||
+            expect_ok(copp_path_instance_path_regularity_tol(instance, &tol),
+                      "copp_path_instance_path_regularity_tol"))
+        {
+            copp_path_instance_free(instance);
+            copp_robot_free(robot);
+            return 1;
+        }
+        assert(fabs(tol - 0.2) < 1e-12);
+        if (expect_ok(copp_path_instance_set_path_regularity_tol(instance, 0.05),
+                      "copp_path_instance_set_path_regularity_tol") ||
+            expect_ok(copp_path_instance_path_regularity_tol(instance, &tol),
+                      "copp_path_instance_path_regularity_tol updated"))
+        {
+            copp_path_instance_free(instance);
+            copp_robot_free(robot);
+            return 1;
+        }
+        assert(fabs(tol - 0.05) < 1e-12);
+
+        if (expect_status(copp_path_instance_check_path_regularity(instance, 0, 2, 2, 0.1),
+                          COPP_STATUS_SOLVER_INVALID_INPUT,
+                          "copp_path_instance_check_path_regularity corner"))
+        {
+            copp_path_instance_free(instance);
+            copp_robot_free(robot);
+            return 1;
+        }
+        copp_path_instance_free(instance);
+        copp_robot_free(robot);
+    }
     return 0;
 }
 

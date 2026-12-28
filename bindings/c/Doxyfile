@@ -27,6 +27,7 @@ EXAMPLE_RECURSIVE      = YES
 
 GENERATE_HTML          = YES
 HTML_OUTPUT            = html
+OBFUSCATE_EMAILS       = NO
 GENERATE_LATEX         = NO
 GENERATE_XML           = NO
 GENERATE_TREEVIEW      = YES
@@ -50,7 +51,7 @@ MULTILINE_CPP_IS_BRIEF = NO
 # Doxygen understands formulas written as \f$ ... \f$ or \f[ ... \f].
 # Use MathJax in HTML output so formulas render cleanly in browsers.
 USE_MATHJAX            = YES
-MATHJAX_RELPATH        = https://cdn.jsdelivr.net/npm/mathjax@3/es5
+MATHJAX_RELPATH        = https://cdn.jsdelivr.net/npm/mathjax@2
 FORMULA_FONTSIZE       = 10
 
 WARNINGS               = YES

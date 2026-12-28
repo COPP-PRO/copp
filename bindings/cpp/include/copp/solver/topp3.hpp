@@ -14,13 +14,9 @@
 namespace copp::solver::topp3
 {
 
-    /// User-supplied upper bound for stationary boundary intervals.
+    /// Upper bounds on stationary interval counts at the start and end.
     ///
-    /// The Rust builder derives the effective stationary counts from
-    /// `Boundary3` and this upper bound during immediate linearization.
-    ///
-    /// Stationary intervals are counted in path segments, not nodes. For
-    /// example, `both(1)` allows one zero-speed interval at each boundary.
+    /// Counts refer to intervals. For example, `both(1)` allows one stationary interval at each end.
     struct StationaryBounds
     {
         std::size_t start = 1;
@@ -32,92 +28,100 @@ namespace copp::solver::topp3
         }
     };
 
-    /// Prepared TOPP3 problem descriptor.
+    /// TOPP3 problem.
     ///
-    /// Construction borrows a `ConstraintsRef`, owns a copy of
-    /// `a_linearization`, infers `idx_s_final`, and immediately asks Rust to
-    /// linearize third-order constraints into the underlying constraint cache.
-    /// The owning `Robot` or `Constraints` object must outlive this problem and
-    /// solver calls using it.
+    /// Supply a path instance with its constraints or constraints alone through `ProblemInput`. Keep the referenced objects alive. Destroying or assigning to one of them makes subsequent solves throw `copp::Error`.
     ///
-    /// By default every third-order row of a station is linearized directly at
-    /// `a_linearization[k]`. Passing a non-empty `b_linearization` selects
-    /// adaptive anchoring (Rust `LinearizationModeTopp3::GivenFeasibleAdaptive`):
-    /// each row is anchored where it is nearly active at the feasible state
-    /// `(a_linearization, b_linearization)`. This requires `a_linearization`
-    /// and `b_linearization` to be the `a` and `b` of the same previously
-    /// solved third-order profile, with equal length; a TOPP2 profile
-    /// discretizes `b` differently and must not be used. Prefer it when `a`
-    /// spans a wide range over the window, and especially when `a` can approach
-    /// zero (around `1e-10`): anchoring both rows of one axis at the same small
-    /// `a_linearization[k]` cancels `b` and `c` and leaves
-    /// `a[k] <= 3 * a_linearization[k]`. On profiles well away from zero the
-    /// default direct linearization is cheaper and nearly identical.
+    /// The problem copies `a_linearization`, one reference squared parameter speed per station. Its length sets the station count. If you supply `b_linearization`, use `a` and `b` from the same feasible third-order profile. Interval accelerations from TOPP2 are not valid here.
+    ///
+    /// A nonempty `amax_substitute` replaces the upper bound on squared parameter speed at each station without changing the original constraints. Read `idx_s_final` for the final station index.
     ///
     /// @code
     /// auto profile = copp::solver::topp3_socp::solve(problem, options);
     /// copp::solver::topp3::Problem refined{
-    ///     constraints.ref(), profile.a, 0, boundary, 1, 1.0e-10, profile.b};
+    ///     {instance, constraints}, profile.a, 0, boundary, 1, 1.0e-10, profile.b};
     /// @endcode
     class COPP_API Problem
     {
     public:
-        /// Prepare a third-order problem and immediately linearize constraints.
+        /// Construct a third-order problem.
         ///
-        /// @param constraints Borrowed constraint buffer. The owner must outlive
-        /// this problem and all solver calls.
-        /// @param a_linearization Node profile used for linearizing jerk
-        /// constraints.
+        /// @param input A path instance with its constraints, as
+        /// `copp::ProblemInput{instance, constraints}`, or constraints alone; borrowed.
+        /// @param a_linearization Reference squared parameter speeds, one per station.
         /// @param idx_s_start Global station id of `a_linearization[0]`.
-        /// @param boundary Endpoint values for `a = dot{s}^2` and `b = ddot{s}`.
+        /// @param boundary Endpoint values for @f$a = \dot{s}^2@f$ and @f$b = \ddot{s}@f$.
         /// @param num_stationary_max Upper bounds for inferred stationary
         /// boundary intervals.
-        /// @param a_linearization_floor Lower numerical floor applied by Rust.
-        /// @param b_linearization Optional node profile `b = ddot{s}` paired
-        /// with `a_linearization`. Empty (default) selects direct
-        /// linearization; non-empty selects adaptive anchoring and must have
-        /// the same length as `a_linearization`. The values are copied.
-        /// @throws copp::Error if the interval, boundary, or linearization is invalid.
+        /// @param a_linearization_floor Positive lower bound on reference values.
+        /// @param b_linearization Optional reference accelerations @f$b = \ddot{s}@f$. Empty by default. Otherwise, supply as many values as in `a_linearization`. The values are copied.
+        /// @param amax_substitute Optional first-order upper bounds
+        /// @f$a_k \le a_k^{\max}@f$ that replace those of the rows on the
+        /// stations of the problem. Empty (default) keeps the bounds of the
+        /// rows; non-empty must have one value per station, the same length as
+        /// `a_linearization`, with no `NaN` or negative value. The values are
+        /// copied.
+        /// @param path_regularity_tol Tolerance of the path regularity check:
+        /// finite and not negative, or infinite to skip the check.
+        /// `std::nullopt` (default) uses the tolerance of the path instance;
+        /// without a path instance there is no check.
+        /// @throws copp::Error if the interval, boundary, reference, or
+        /// `amax_substitute` is invalid, the path instance of `input` does not
+        /// have the stations of the problem, the path is not regular or the
+        /// tolerance is invalid while there is a path instance, or `input`
+        /// refers to a moved-from or destroyed object.
         Problem(
-            ConstraintsRef constraints,
+            ProblemInput input,
             Span<const double> a_linearization,
             std::size_t idx_s_start = 0,
             Boundary3 boundary = {},
             StationaryBounds num_stationary_max = {},
             double a_linearization_floor = 1.0e-10,
-            Span<const double> b_linearization = {});
+            Span<const double> b_linearization = {},
+            Span<const double> amax_substitute = {},
+            std::optional<double> path_regularity_tol = std::nullopt);
 
+        /// Same as the main constructor, with the same stationary bound at
+        /// both ends.
         Problem(
-            ConstraintsRef constraints,
+            ProblemInput input,
             Span<const double> a_linearization,
             std::size_t idx_s_start,
             Boundary3 boundary,
             std::size_t symmetric_num_stationary_max,
             double a_linearization_floor = 1.0e-10,
-            Span<const double> b_linearization = {});
+            Span<const double> b_linearization = {},
+            Span<const double> amax_substitute = {},
+            std::optional<double> path_regularity_tol = std::nullopt);
 
-        ConstraintsRef constraints() const noexcept { return constraints_; }
+        /// The rows the problem reads.
+        ProblemInput input() const noexcept { return input_; }
         const std::vector<double> &a_linearization() const noexcept { return a_linearization_; }
-        /// Copied `b_linearization`; empty when direct linearization is used.
+        /// Copy of `b_linearization`, empty if omitted.
         const std::vector<double> &b_linearization() const noexcept { return b_linearization_; }
+        /// Copied `amax_substitute`; empty when the bounds of the rows are used.
+        const std::vector<double> &amax_substitute() const noexcept { return amax_substitute_; }
         std::size_t idx_s_start() const noexcept { return idx_s_start_; }
         std::size_t idx_s_final() const noexcept { return idx_s_final_; }
         Boundary3 boundary() const noexcept { return boundary_; }
         StationaryBounds num_stationary_max() const noexcept { return num_stationary_max_; }
         StationaryBounds num_stationary() const noexcept { return num_stationary_; }
         double a_linearization_floor() const noexcept { return a_linearization_floor_; }
+        std::optional<double> path_regularity_tol() const noexcept { return path_regularity_tol_; }
         std::size_t s_len() const noexcept { return a_linearization_.size(); }
 
     private:
-        ConstraintsRef constraints_;
+        ProblemInput input_;
         std::vector<double> a_linearization_;
         std::vector<double> b_linearization_;
+        std::vector<double> amax_substitute_;
         std::size_t idx_s_start_ = 0;
         std::size_t idx_s_final_ = 0;
         Boundary3 boundary_;
         StationaryBounds num_stationary_max_;
         StationaryBounds num_stationary_;
         double a_linearization_floor_ = 1.0e-10;
+        std::optional<double> path_regularity_tol_;
     };
 
     /// Expert third-order Clarabel result.
@@ -148,6 +152,64 @@ namespace copp::solver::topp3
         std::vector<double> objective_terms;
 
         bool has_profile() const noexcept { return profile.has_value(); }
+    };
+
+    /// Settings of sequential convex programming (SCP), the outer iteration
+    /// that `copp::solver::scp::Solver` runs.
+    ///
+    /// `max_iterations` limits the number of third-order solves per call, including the first. Each solver has separate iteration settings.
+    ///
+    /// Set `objective_rel_tol` to check the relative change in the objective between
+    /// successive solves. The run stops after `consecutive_hits` consecutive changes
+    /// within tolerance or after `max_iterations` solves. Neither condition guarantees optimality.
+    ///
+    /// The values are checked when a run starts: a run with
+    /// `max_iterations` or `consecutive_hits` zero, or with
+    /// `objective_rel_tol` negative or not finite, throws `copp::Error` with
+    /// `copp::Status::invalid_input`.
+    struct ScpOptions
+    {
+        /// Largest number of third-order solves, at least one. The default
+        /// does a single solve.
+        std::size_t max_iterations = 1;
+        /// Relative tolerance of the objective change, finite and not
+        /// negative; `0.0` asks for equal objective values. `std::nullopt`
+        /// turns this stopping rule off, and the run does `max_iterations`
+        /// solves.
+        std::optional<double> objective_rel_tol = 1.0e-4;
+        /// Number of hits in a row that stops the run, at least one. It has
+        /// no effect when `objective_rel_tol` is `std::nullopt`.
+        std::size_t consecutive_hits = 1;
+        /// Use the initial reference as the upper bound on squared parameter speed throughout this call.
+        ///
+        /// When `true`, the reference replaces the original upper bounds. Check that `a_ref` is suitable, as higher values can relax speed limits. The original constraints remain unchanged.
+        bool amax_substitute = false;
+    };
+
+    /// Why an SCP run stopped; neither reason proves that the profile is
+    /// optimal.
+    enum class ScpStopReason
+    {
+        /// The run did `ScpOptions::max_iterations` third-order solves.
+        IterationLimit = 0,
+        /// The objective changed by at most `ScpOptions::objective_rel_tol`
+        /// in `ScpOptions::consecutive_hits` comparisons in a row.
+        ObjectiveTolerance = 1,
+    };
+
+    /// The result of an SCP run.
+    ///
+    /// When a solve of the run fails, the run throws `copp::Error`; it never
+    /// returns the profile of an earlier solve instead.
+    struct ScpResult
+    {
+        /// Profile of the last third-order solve.
+        Profile3rd profile;
+        /// Number of third-order solves, without the TOPP2-RA solve that
+        /// creates a missing reference.
+        std::size_t iterations = 0;
+        /// Why the run stopped.
+        ScpStopReason stop_reason = ScpStopReason::IterationLimit;
     };
 
 } // namespace copp::solver::topp3

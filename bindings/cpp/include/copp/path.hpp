@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -22,7 +23,7 @@ namespace copp
         /// This is an implementation hook for other C++ facade translation
         /// units. Public users should not call it; it intentionally returns
         /// `void*` so public headers do not expose generated `cxx` bridge types.
-        COPP_API const void *path_handle(const Path &path) noexcept;
+        const void *path_handle(const Path &path) noexcept;
     } // namespace detail
 
     /// Third-order forward-mode automatic-differentiation scalar.
@@ -290,61 +291,75 @@ namespace copp
 
     /// Policy for evaluating a path outside its configured `s` range.
     ///
-    /// This is forwarded to the Rust path evaluator. Use `Clamp` for plotting
+    /// Use `Clamp` for plotting
     /// or UI previews; use `Error` for solver input so invalid station grids are
     /// caught early.
     enum class OutOfRangeMode
     {
-        /// Throw `copp::Error` when any query sample is outside `[s_min, s_max]`.
+        /// Throw `copp::Error` for samples outside the path domain.
+        ///
+        /// The path domain is @f$[s_{\min},s_{\max}]@f$.
         Error,
         /// Clamp out-of-range query samples to the nearest endpoint.
         Clamp,
     };
 
+    /// Policy for assigning parameters along waypoint splines.
+    enum class Parametrization : std::uint8_t
+    {
+        /// Distribute waypoints uniformly over the path domain.
+        ///
+        /// The path domain is @f$[s_{\min},s_{\max}]@f$.
+        Uniform = 0,
+    };
+
     /// Configuration for waypoint spline construction.
     ///
-    /// The first C++ Path milestone supports the common waypoint-spline case only.
-    /// Defaults match Rust/Python:
+    /// Default values
     ///
     /// - quintic spline (`order = 5`)
     /// - uniform waypoint parametrization
-    /// - parameter range `[0, 1]`
+    /// - parameter range @f$[0,1]@f$
     /// - out-of-range queries are errors
-    ///
     struct SplineConfig
     {
         std::size_t order = 5;
         double s_min = 0.0;
         double s_max = 1.0;
         OutOfRangeMode out_of_range = OutOfRangeMode::Error;
-        /// Optional boundary derivatives at `s_min`.
+        Parametrization parametrization = Parametrization::Uniform;
+        /// Optional boundary derivatives at `s_min`, scaled by the waypoint step.
         ///
-        /// Shape is `(dim, m)` where `m = (order - 1) / 2`. Column `r` stores
-        /// the `(r + 1)`-th derivative value at the endpoint. `std::nullopt`
-        /// means zero boundary derivatives, matching Rust/Python/C defaults.
+        /// Shape is `(dim, m)` where `m = (order - 1) / 2`. Column `r` (0-based)
+        /// stores the `(r + 1)`-th derivative with respect to `s`, multiplied by
+        /// `h^(r+1) / (r+1)!`, where `h = (s_max - s_min) / (n_points - 1)` is
+        /// the parameter step between adjacent waypoints. For `order = 5`,
+        /// column 0 is @f$h\,\frac{\mathrm{d}q}{\mathrm{d}s}@f$ and column 1 is @f$\frac{h^2}{2}\,\frac{\mathrm{d}^2 q}{\mathrm{d}s^2}@f$.
+        ///
+        /// The default `std::nullopt` specifies zero boundary derivatives.
         std::optional<Matrix> start_state;
-        /// Optional boundary derivatives at `s_max`; same shape convention as
+        /// Optional boundary derivatives at `s_max`; same shape and scaling as
         /// `start_state`.
         std::optional<Matrix> end_state;
     };
 
     /// Configuration for tolerance-bounded waypoint fitting.
     ///
-    /// Used by `Path::from_waypoints_fitting`; mirrors Rust
-    /// `copp::path::SmoothingConfig`. Error is the absolute deviation of
+    /// Used by `Path::from_waypoints_fitting`. Error is the absolute deviation of
     /// each selected axis from the input polyline at the same parameter, in
     /// input units, over the complete parameter domain. No kinematics, angle
     /// unwrapping, nearest-point search, or unit conversion is performed.
     ///
-    /// Defaults match Rust/Python:
+    /// Default values
     ///
     /// - fit every input row
     /// - absolute tolerance `1e-3` on each selected row
-    /// - waypoint parameters uniform on `[0, 1]`
+    /// - waypoint parameters uniform on @f$[0,1]@f$
     /// - at most 20 refinement passes and 20000 selected-axis spans
     /// - out-of-range queries are errors
     ///
-    /// @warning Unstable API; see `Path::from_waypoints_fitting`.
+    /// <b>API compatibility.</b> This configuration may change in future releases.
+    /// See @ref copp::Path::from_waypoints_fitting "Path::from_waypoints_fitting".
     struct SmoothingConfig
     {
         /// Absolute tolerance applied to every selected axis when
@@ -362,7 +377,7 @@ namespace copp
         std::optional<std::vector<std::size_t>> axes;
         /// Optional common parameter per waypoint column: finite, strictly
         /// increasing, one entry per column. The first and last entries become
-        /// the path range. `std::nullopt` assigns columns uniformly on `[0, 1]`.
+        /// the path range. `std::nullopt` assigns columns uniformly on @f$[0,1]@f$.
         std::optional<std::vector<double>> parameters;
         /// Maximum number of adaptive knot-refinement passes.
         std::size_t max_refinements = 20;
@@ -374,8 +389,7 @@ namespace copp
 
     /// Diagnostics recorded while constructing a fitted waypoint path.
     ///
-    /// Returned by `Path::smoothing_report()`; mirrors Rust
-    /// `copp::path::SmoothingReport`. `axes`, `segments`, and
+    /// Returned by `Path::smoothing_report()`. `axes`, `segments`, and
     /// `interpolated_segments` describe the final representation, while
     /// `refinements`, `fitting_rows`, and `checked_intervals` are cumulative
     /// work counters. None of these values is an optimality or run-time
@@ -417,11 +431,10 @@ namespace copp
         std::optional<Matrix> dddq;
     };
 
-    /// Geometric path wrapper backed by Rust `Path`.
+    /// A geometric path.
     ///
-    /// `Path` owns a Rust-side path handle through the `cxx` bridge. It is movable
-    /// but not copyable. The C++ public API exposes RAII ownership and throws
-    /// `copp::Error` on construction or evaluation failure.
+    /// `Path` manages the path lifetime through RAII. It is movable but not copyable.
+    /// Construction and evaluation failures throw `copp::Error`.
     class COPP_API Path
     {
     public:
@@ -433,17 +446,14 @@ namespace copp
         /// `waypoints` is a `(dim x n_points)` matrix where each column is one
         /// waypoint. At least one dimension and two waypoint columns are required.
         ///
-        /// Column-major views can cross the bridge directly. Row-major views are
-        /// accepted for convenience and copied once into column-major storage before
-        /// calling Rust.
+        /// Column-major views can be used directly. Row-major input is copied once into column-major storage.
         ///
-        /// The input view only needs to remain valid during this call; the returned
-        /// `Path` owns the constructed Rust path.
+        /// The input view only needs to remain valid during this call. The returned `Path` stores its own data.
         ///
-        /// @param waypoints Borrowed waypoint matrix.
+        /// @param waypoints Borrowed waypoint matrix. Consecutive columns must differ.
         /// @param config Spline order, parameter range, and out-of-range policy.
         /// @return Movable owning `Path`.
-        /// @throws copp::Error on invalid shape, invalid config, or Rust spline
+        /// @throws copp::Error on invalid shape, invalid config, or spline
         /// construction failure.
         ///
         /// @code
@@ -463,11 +473,6 @@ namespace copp
         /// Each inner list is one waypoint vector. The example below creates a
         /// two-dimensional path through three waypoints:
         ///
-        /// @param waypoints Outer list of waypoint vectors, not matrix rows.
-        /// @param config Spline construction options.
-        /// @return Movable owning `Path`.
-        /// @throws copp::Error if the waypoint list is empty, ragged, or invalid.
-        ///
         /// @code
         /// auto path = copp::Path::from_waypoints({
         ///     {0.0, 0.0},
@@ -475,6 +480,11 @@ namespace copp
         ///     {1.0, 1.0},
         /// });
         /// @endcode
+        ///
+        /// @param waypoints Outer list of waypoint vectors, not matrix rows.
+        /// @param config Spline construction options.
+        /// @return Movable owning `Path`.
+        /// @throws copp::Error if the waypoint list is empty, ragged, or invalid.
         static Path from_waypoints(
             std::initializer_list<std::initializer_list<double>> waypoints,
             SplineConfig config = {});
@@ -499,16 +509,15 @@ namespace copp
         /// required. Row-major views are copied once into column-major storage;
         /// the view only needs to remain valid during this call.
         ///
-        /// @warning Unstable API: the waypoint interpolation and fitting
-        /// constructor families (all `from_waypoints*` overloads) may change
-        /// names, signatures, configuration types, and method-selection
-        /// interfaces in future releases as more algorithms are added.
+        /// <b>API compatibility.</b> As more interpolation and fitting algorithms are added,
+        /// the names, signatures, configuration types and method selection interfaces
+        /// of all `from_waypoints*` overloads may change in future releases.
         ///
-        /// @param waypoints Borrowed waypoint matrix.
+        /// @param waypoints Borrowed waypoint matrix. Consecutive columns must differ.
         /// @param config Spline order, parameter range, boundary states, and
         /// out-of-range policy.
         /// @return Movable owning `Path`.
-        /// @throws copp::Error on invalid shape, invalid config, or Rust spline
+        /// @throws copp::Error on invalid shape, invalid config, or spline
         /// construction failure.
         ///
         /// @code
@@ -530,7 +539,7 @@ namespace copp
         ///
         /// Each inner list is one waypoint vector, not a matrix row.
         ///
-        /// @warning Unstable API; see the `MatrixView` overload.
+        /// <b>API compatibility.</b> This overload may change along with the `MatrixView` overload.
         ///
         /// @code
         /// auto path = copp::Path::from_waypoints_interpolating({
@@ -552,24 +561,20 @@ namespace copp
 
         /// Build a tolerance-bounded fitted path from waypoint positions.
         ///
-        /// Adjacent waypoint columns form a reference polyline under one common
-        /// parameter. The result uses adaptive nonuniform C4 quintic B-splines
-        /// and does **not** pass through interior waypoints: selected axes may
-        /// deviate from the polyline within their tolerances, while endpoint
-        /// positions are retained. The absolute error at the same parameter is
-        /// numerically audited over every complete reference interval.
-        /// Unselected axes keep C4 quintic interpolation through all columns.
-        /// Inspect the achieved bounds with `smoothing_report()`.
+        /// Adjacent waypoint columns define the reference polyline. The fitted path is C4 continuous.
+        /// Selected axes may deviate from the polyline within their tolerances at the same parameter.
+        /// Endpoint positions are preserved. Unselected axes pass through all waypoints.
+        /// Use `smoothing_report()` to read the achieved error bounds.
         ///
         /// Fitting is geometric preprocessing, not time parameterization; path
         /// derivatives remain derivatives with respect to `s`.
         ///
-        /// @warning Unstable API: the waypoint interpolation and fitting
-        /// constructor families (all `from_waypoints*` overloads) may change
-        /// names, signatures, configuration types, and method-selection
-        /// interfaces in future releases as more algorithms are added.
+        /// <b>API compatibility.</b> As more interpolation and fitting algorithms are added,
+        /// the names, signatures, configuration types and method selection interfaces
+        /// of all `from_waypoints*` overloads may change in future releases.
         ///
-        /// @param waypoints Borrowed `(dim x n_points)` waypoint matrix.
+        /// @param waypoints Borrowed `(dim x n_points)` waypoint matrix. Consecutive
+        /// columns must differ.
         /// @param config Tolerances, axis selection, parameters, and budgets.
         /// @return Movable owning `Path` with a populated `smoothing_report()`.
         /// @throws copp::Error on invalid shape or configuration, or when the
@@ -592,7 +597,7 @@ namespace copp
         ///
         /// Each inner list is one waypoint vector, not a matrix row.
         ///
-        /// @warning Unstable API; see the `MatrixView` overload.
+        /// <b>API compatibility.</b> This overload may change along with the `MatrixView` overload.
         static Path from_waypoints_fitting(
             std::initializer_list<std::initializer_list<double>> waypoints,
             SmoothingConfig config = {});
@@ -606,17 +611,15 @@ namespace copp
 
         /// Build a path from a scalar-parametric formula.
         ///
-        /// The callback receives a seeded `Jet3` value and returns one `Jet3`
-        /// per path dimension. The dimension is inferred by probing the
-        /// callback once at the midpoint of `[s_min, s_max]`. Derivatives up to
-        /// third order are propagated by `Jet3` arithmetic.
+        /// The callback takes a `Jet3` path parameter and returns one `Jet3` per path dimension.
+        /// It must have a fixed output dimension and be valid throughout @f$[s_{\min},s_{\max}]@f$, including at construction.
         ///
         /// @param parametric Function from scalar `s` to a vector-valued path.
         /// @param s_min Lower bound of the valid path range.
         /// @param s_max Upper bound of the valid path range.
         /// @return Movable owning `Path`.
         /// @throws copp::Error if the callback is empty, returns zero or
-        /// inconsistent dimension, throws during probing/evaluation, or the
+        /// inconsistent dimension, throws during construction or evaluation, or the
         /// range is invalid.
         static Path from_parametric(
             PathParametric parametric,
@@ -680,7 +683,7 @@ namespace copp
         /// must satisfy finite `s_min < s_max`.
         ///
         /// A third-order evaluator can also be used by TOPP2/COPP2 workflows;
-        /// the facade requests only the derivatives that each solver needs.
+        /// the interface requests only the derivatives that each solver needs.
         static Path from_evaluator_3rd(
             std::size_t dim,
             double s_min,
@@ -691,6 +694,105 @@ namespace copp
             double s_min,
             double s_max,
             PathEvaluator3rd evaluator,
+            NoThrowTag);
+
+        /// Build an exact straight-line path between two points.
+        ///
+        /// On @f$[s_{\min},s_{\max}]@f$ the position goes linearly from `start` to `end`:
+        /// the first derivative is the constant `(end - start) / (s_max - s_min)`,
+        /// and the second and third derivatives are zero. Use it, or
+        /// `from_polyline_legs`, for the legs of a polyline when the motion stops
+        /// at every corner. Each leg is then planned as its own path, from rest to
+        /// rest: corners and reversals stay exact.
+        ///
+        /// @param start First end point, with `dim` finite values.
+        /// @param end Second end point, with as many values as `start`; it must
+        /// differ from `start`.
+        /// @param s_min Lower bound of the path-parameter range.
+        /// @param s_max Upper bound of the path-parameter range, with
+        /// `s_min < s_max`.
+        /// @param out_of_range Policy for parameters outside @f$[s_{\min},s_{\max}]@f$.
+        /// @return Movable owning `Path` with derivatives up to the third order.
+        /// @throws copp::Error if `start` is empty, the two points differ in
+        /// length or are equal, a value is not finite, or the range is invalid.
+        ///
+        /// @code
+        /// std::vector<double> start{0.0, 0.0};
+        /// std::vector<double> end{1.0, 0.5};
+        /// auto leg = copp::Path::from_line_segment(start, end);
+        /// @endcode
+        static Path from_line_segment(
+            Span<const double> start,
+            Span<const double> end,
+            double s_min = 0.0,
+            double s_max = 1.0,
+            OutOfRangeMode out_of_range = OutOfRangeMode::Error);
+        static Expected<Path> from_line_segment(
+            Span<const double> start,
+            Span<const double> end,
+            double s_min,
+            double s_max,
+            OutOfRangeMode out_of_range,
+            NoThrowTag);
+        static Expected<Path> from_line_segment(
+            Span<const double> start,
+            Span<const double> end,
+            NoThrowTag);
+
+        /// Build an exact straight-line path between two points in list notation.
+        ///
+        /// @code
+        /// auto leg = copp::Path::from_line_segment({0.0, 0.0}, {1.0, 0.5});
+        /// @endcode
+        static Path from_line_segment(
+            std::initializer_list<double> start,
+            std::initializer_list<double> end,
+            double s_min = 0.0,
+            double s_max = 1.0,
+            OutOfRangeMode out_of_range = OutOfRangeMode::Error);
+        static Expected<Path> from_line_segment(
+            std::initializer_list<double> start,
+            std::initializer_list<double> end,
+            double s_min,
+            double s_max,
+            OutOfRangeMode out_of_range,
+            NoThrowTag);
+        static Expected<Path> from_line_segment(
+            std::initializer_list<double> start,
+            std::initializer_list<double> end,
+            NoThrowTag);
+
+        /// Split a polyline into exact straight-line paths, one per leg.
+        ///
+        /// Each pair of consecutive waypoints @f$(p_k, p_{k+1})@f$ becomes one
+        /// `Path` on the arc-length interval @f$[s_k, s_{k+1}]@f$, with
+        /// @f$s_0 = 0@f$ and @f$s_{k+1} = s_k + \|p_{k+1} - p_k\|@f$. On every leg
+        /// the first derivative has unit norm, and the second and third
+        /// derivatives are zero. Plan each leg as its own path, from rest to
+        /// rest: corners and reversals of the polyline then stay exact.
+        ///
+        /// @param waypoints Borrowed `(dim x n_points)` waypoint matrix; each
+        /// column is one waypoint.
+        /// @return One path per leg, in the order of the waypoints:
+        /// `n_points - 1` paths.
+        /// @throws copp::Error if the matrix has no coordinates or fewer than
+        /// two waypoints, a value is not finite, or two consecutive waypoints
+        /// are equal.
+        ///
+        /// @code
+        /// auto waypoints = copp::Matrix::from_columns({{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}});
+        /// std::vector<copp::Path> legs = copp::Path::from_polyline_legs(waypoints.view());
+        /// @endcode
+        static std::vector<Path> from_polyline_legs(MatrixView waypoints);
+        static Expected<std::vector<Path>> from_polyline_legs(MatrixView waypoints, NoThrowTag);
+
+        /// Split a polyline in waypoint-list notation into straight-line paths.
+        ///
+        /// Each inner list is one waypoint vector, not a matrix row.
+        static std::vector<Path> from_polyline_legs(
+            std::initializer_list<std::initializer_list<double>> waypoints);
+        static Expected<std::vector<Path>> from_polyline_legs(
+            std::initializer_list<std::initializer_list<double>> waypoints,
             NoThrowTag);
 
         Path(Path &&) noexcept;
@@ -705,9 +807,11 @@ namespace copp
         /// @return Number of generalized coordinates in `q(s)`.
         std::size_t dim() const;
 
-        /// Return the valid path-parameter interval `(s_min, s_max)`.
+        /// Return the closed interval of valid path parameters.
         ///
-        /// @return Pair `{s_min, s_max}`.
+        /// The path domain is @f$[s_{\min},s_{\max}]@f$.
+        ///
+        /// @return The endpoints `std::pair<double, double>{s_min, s_max}`.
         std::pair<double, double> s_range() const;
 
         /// Evaluate position samples only.
@@ -880,6 +984,58 @@ namespace copp
     {
         return detail::expected_from(
             [&] { return from_evaluator_3rd(dim, s_min, s_max, std::move(evaluator)); });
+    }
+
+    inline Expected<Path> Path::from_line_segment(
+        Span<const double> start,
+        Span<const double> end,
+        double s_min,
+        double s_max,
+        OutOfRangeMode out_of_range,
+        NoThrowTag)
+    {
+        return detail::expected_from(
+            [&] { return from_line_segment(start, end, s_min, s_max, out_of_range); });
+    }
+
+    inline Expected<Path> Path::from_line_segment(
+        Span<const double> start,
+        Span<const double> end,
+        NoThrowTag tag)
+    {
+        return from_line_segment(start, end, 0.0, 1.0, OutOfRangeMode::Error, tag);
+    }
+
+    inline Expected<Path> Path::from_line_segment(
+        std::initializer_list<double> start,
+        std::initializer_list<double> end,
+        double s_min,
+        double s_max,
+        OutOfRangeMode out_of_range,
+        NoThrowTag)
+    {
+        return detail::expected_from(
+            [&] { return from_line_segment(start, end, s_min, s_max, out_of_range); });
+    }
+
+    inline Expected<Path> Path::from_line_segment(
+        std::initializer_list<double> start,
+        std::initializer_list<double> end,
+        NoThrowTag tag)
+    {
+        return from_line_segment(start, end, 0.0, 1.0, OutOfRangeMode::Error, tag);
+    }
+
+    inline Expected<std::vector<Path>> Path::from_polyline_legs(MatrixView waypoints, NoThrowTag)
+    {
+        return detail::expected_from([&] { return from_polyline_legs(waypoints); });
+    }
+
+    inline Expected<std::vector<Path>> Path::from_polyline_legs(
+        std::initializer_list<std::initializer_list<double>> waypoints,
+        NoThrowTag)
+    {
+        return detail::expected_from([&] { return from_polyline_legs(waypoints); });
     }
 
     inline Expected<PathDerivatives> Path::evaluate_q(Span<const double> s, NoThrowTag) const

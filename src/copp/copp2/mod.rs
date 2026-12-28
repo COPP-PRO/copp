@@ -6,12 +6,11 @@
 //! - **Convex-Objective Path Parameterization (COPP2)** APIs.
 //!
 //! # Contents
-//! - `formulation`: validated problem data models and builders.
-//! - `dp2`: **Dynamic Programming (DP)** family backend for
-//!   **Reachability Analysis (RA)**.
-//! - `opt2`: optimization backends, including
+//! - [`formulation`]: validated problem data models and builders.
+//! - [`dp2`]: dynamic programming backends, including **Reachability Analysis (RA)** for TOPP2.
+//! - [`opt2`]: optimization backends, including
 //!   **Second-Order Cone Programming (SOCP)** formulations on Clarabel.
-//! - `interpolation`: profile conversion and `s(t)` / `t(s)` mapping utilities.
+//! - [`interpolation`]: profile conversion and `s(t)` / `t(s)` mapping utilities.
 //!
 //! # Export policy
 //! This module re-exports public APIs from all submodules for user-facing convenience.
@@ -24,7 +23,7 @@ pub(crate) mod opt2;
 /// Crate-internal stable facade for second-order APIs.
 ///
 /// `lib.rs` should import from this module instead of deep internal paths
-/// (e.g. `dp2::reach_set2`, `opt2::copp2_socp`) to avoid breakage when
+/// (e.g. [`dp2::reach_set2`], [`opt2::copp2_socp`]) to avoid breakage when
 /// internal `mod.rs` layouts are refactored.
 pub(crate) mod stable {
     pub(crate) mod basic {

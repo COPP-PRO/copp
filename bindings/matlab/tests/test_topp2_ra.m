@@ -5,9 +5,11 @@ classdef test_topp2_ra < matlab.unittest.TestCase
     % first supported end-to-end workflow:
     %   1. query the native library version,
     %   2. construct and inspect a waypoint Path,
-    %   3. construct a Robot and fill its station-indexed data,
-    %   4. add velocity and acceleration limits,
-    %   5. solve a TOPP2-RA problem.
+    %   3. construct a robot model and a limit set with velocity and
+    %      acceleration limits,
+    %   4. track a path on a grid of stations, which gives a path instance,
+    %   5. turn the limits into constraint rows on its stations,
+    %   6. solve a TOPP2-RA problem on the path instance and its rows.
     %
     % The examples use MATLAB's public 1-based station indices. The MEX gateway
     % converts those indices to the native 0-based representation.
@@ -47,28 +49,38 @@ classdef test_topp2_ra < matlab.unittest.TestCase
             % This mirrors the small C++ TOPP2-RA smoke test: a 1D path with
             % three stations, unit velocity and acceleration limits, and
             % rest-to-rest boundary values a(1)=a(3)=0.
-            robot = copp.Robot(1, 3);
-            cleaner = onCleanup(@() robot.release());
+            % The limit set holds the limits: here -1 <= dq/dt <= 1 and
+            % -1 <= d2q/dt2 <= 1. A scalar bound is the same for every joint
+            % and every station.
+            robot = copp.Robot(1);
+            limits = copp.LimitSet(robot);
+            limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+                .with_component_velocity(1, -1) ...
+                .with_component_acceleration(1, -1));
+            testCase.verifyFalse(limits.is_empty);
 
-            % Station grid. append_s requires a strictly increasing finite
-            % vector. Public station ids are now 1, 2, and 3.
+            % Station grid: a strictly increasing finite vector. Public
+            % station ids are 1, 2, and 3. q, dq/ds, and d2q/ds2 are dim-by-N;
+            % for q(s)=s in one dimension, q = [0, 0.5, 1], dq = [1, 1, 1],
+            % and ddq = [0, 0, 0].
             s = [0; 0.5; 1.0];
-            robot.append_s(s);
+            instance = robot.track(robot.config(), ...
+                struct('q', [0, 0.5, 1.0], 'dq', [1, 1, 1], 'ddq', [0, 0, 0]), s);
+            cleaner = onCleanup(@() instance.release());
+            testCase.verifyEqual(instance.len, 3);
+            testCase.verifyEqual(instance.idx_s_start, 1);
+            testCase.verifyEqual(instance.s, s, AbsTol=0);
+            testCase.verifyTrue(isequal(instance.source, robot.config()));
 
-            % q, dq/ds, and d2q/ds2 are dim-by-N. For q(s)=s in one dimension,
-            % q = [0, 0.5, 1], dq = [1, 1, 1], and ddq = [0, 0, 0].
-            robot.set_q_2nd([0, 0.5, 1.0], [1, 1, 1], [0, 0, 0]);
+            % generate_constraints turns the limits into rows on every station.
+            constraints = instance.generate_constraints(limits);
+            testCase.verifyEqual(constraints.idx_s_range, [1, 3]);
 
-            % Scalar-looking one-element vectors are broadcast over the whole
-            % stored station interval by default. Equivalent explicit spelling:
-            %   robot.add_velocity_limits(1, -1, start_idx_s=1, length=3)
-            robot.add_velocity_limits(1, -1);
-            robot.add_acceleration_limits(1, -1);
-
-            % Problem stores a borrowed reference to robot. idx_s_interval is a
-            % closed 1-based MATLAB interval, so [1, 3] covers all stations.
+            % Problem stores borrowed references to the instance and the rows.
+            % idx_s_interval is a closed 1-based MATLAB interval, so [1, 3]
+            % covers all stations.
             problem = copp.solver.topp2_ra.Problem( ...
-                robot, ...
+                {instance, constraints}, ...
                 idx_s_interval=[1, 3], ...
                 a_boundary=[0, 0]);
             options = copp.solver.topp2_ra.Options();
@@ -86,10 +98,55 @@ classdef test_topp2_ra < matlab.unittest.TestCase
             testCase.verifyTrue(all(isfinite(a)));
             testCase.verifyLessThanOrEqual(a(2), 1.0 + 1e-10);
 
-            % Releasing the robot invalidates existing Problem descriptors that
-            % refer to it. This test only checks the Robot lifecycle flag.
+            % The rows alone give the same profile, without the check of the
+            % path regularity.
+            a_rows = copp.solver.topp2_ra.solve( ...
+                copp.solver.topp2_ra.Problem(constraints), options);
+            testCase.verifyEqual(a_rows, a, AbsTol=0);
+
+            % Releasing the instance invalidates existing Problem descriptors
+            % that refer to it.
             clear cleaner
-            testCase.verifyFalse(robot.is_valid());
+            testCase.verifyFalse(instance.is_valid());
+            testCase.verifyError( ...
+                @() copp.solver.topp2_ra.solve(problem, options), ...
+                'copp:InvalidHandle');
+        end
+
+        function comparison_tolerances_allow_one_zero_and_require_eps(testCase)
+            constructors = {@copp.solver.topp2_ra.Options, @copp.solver.reach_set2.Options};
+            for k = 1:numel(constructors)
+                make = constructors{k};
+                opts = make(a_cmp_abs_tol=0, a_cmp_rel_tol=eps);
+                testCase.verifyEqual([opts.a_cmp_abs_tol, opts.a_cmp_rel_tol], [0, eps]);
+                testCase.verifyError(@() set_tolerance(opts, 'a_cmp_rel_tol', eps/2), ...
+                    'copp:InvalidArgument');
+
+                opts = make(a_cmp_abs_tol=eps, a_cmp_rel_tol=0);
+                testCase.verifyEqual([opts.a_cmp_abs_tol, opts.a_cmp_rel_tol], [eps, 0]);
+                testCase.verifyError(@() set_tolerance(opts, 'a_cmp_abs_tol', eps/2), ...
+                    'copp:InvalidArgument');
+                testCase.verifyError(@() make(a_cmp_abs_tol=0, a_cmp_rel_tol=0), ...
+                    'copp:InvalidArgument');
+                testCase.verifyError(@() make(a_cmp_abs_tol=eps/2, a_cmp_rel_tol=eps/2), ...
+                    'copp:InvalidArgument');
+            end
+        end
+
+        function topp2_ra_options_normalize_verbosity_case_insensitively(testCase)
+            opts_upper = copp.solver.topp2_ra.Options(verbosity="SUMMARY");
+            testCase.verifyEqual(opts_upper.verbosity, "summary");
+            opts_enum = copp.solver.topp2_ra.Options(verbosity=copp.diag.Verbosity.debug);
+            testCase.verifyEqual(opts_enum.verbosity, "debug");
+            opts_enum.verbosity = 'TRACE';
+            testCase.verifyEqual(opts_enum.verbosity, "trace");
+            testCase.verifyError( ...
+                @() copp.solver.topp2_ra.Options(verbosity="unknown"), ...
+                'copp:InvalidArgument');
         end
     end
+end
+
+function set_tolerance(opts, name, value)
+opts.(name) = value;
 end

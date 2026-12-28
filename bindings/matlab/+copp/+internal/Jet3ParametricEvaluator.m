@@ -85,6 +85,11 @@ classdef Jet3ParametricEvaluator
                     "%s callback returned inconsistent Jet3 component shapes.", char(context));
             end
 
+            if ~isreal(q) || ~isreal(dq) || ~isreal(ddq) || ~isreal(dddq)
+                error("copp:InvalidArgument", ...
+                    "%s callback returned complex values; outputs must be real.", char(context));
+            end
+
             q = double(q(:));
             dq = double(dq(:));
             ddq = double(ddq(:));

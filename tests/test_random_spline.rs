@@ -9,12 +9,13 @@
 
 use copp::diag::CoppError;
 use copp::path::{Path, SplineConfig};
-use copp::robot::{Robot, RobotTorque};
+use copp::robot::{KinematicLimits, LimitSet, PointMass, Robot};
 use copp::solver::{copp2_socp::*, copp3_socp::*, topp2_ra::*, topp3_lp::*, topp3_socp::*};
 use itertools::izip;
 use nalgebra::DMatrix;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::sync::Arc;
 use std::time::Instant;
 
 struct TestConfig {
@@ -41,14 +42,14 @@ fn make_random_waypoints(dim: usize, num_waypoints: usize, rng: &mut StdRng) -> 
     waypoints
 }
 
-/// Build a random path and corresponding robot constraints for one experiment.
+/// Build a random path, its uniform `s` grid, a point-mass robot, and its limits
+/// for one experiment.
 ///
-/// The path is sampled on a uniform `s` grid, then velocity/acceleration/jerk bounds
-/// are randomized around configured nominal limits.
+/// The velocity/acceleration/jerk bounds are randomized around configured nominal limits.
 fn make_random_robot(
     config: &TestConfig,
     rng: &mut StdRng,
-) -> Result<(Robot<usize>, Path), CoppError> {
+) -> Result<(Robot, KinematicLimits, Arc<Path>, Vec<f64>), CoppError> {
     let waypoints = make_random_waypoints(config.dim, config.num_waypoints, rng);
     let path = Path::from_waypoints_interpolating(&waypoints, SplineConfig::default())?;
 
@@ -56,7 +57,7 @@ fn make_random_robot(
         .map(|j| j as f64 / (config.s_len - 1) as f64)
         .collect();
 
-    let mut robot = Robot::with_capacity(config.dim, config.s_len);
+    let robot = Robot::new(config.dim)?.with_dynamics(PointMass::new(config.dim))?;
     let vel_max = (0..config.dim)
         .map(|_| config.velocity_max * rng.random_range(0.9..1.1))
         .collect::<Vec<_>>();
@@ -77,26 +78,12 @@ fn make_random_robot(
     let jerk_min = (0..config.dim)
         .map(|_| -config.jerk_max * rng.random_range(0.9..1.1))
         .collect::<Vec<_>>();
-    robot
-        .with_s(s.as_slice())?
-        .with_q_from_path_3rd(&path, 0, config.s_len)?
-        .with_axial_velocity(
-            (vel_max.as_slice(), config.s_len),
-            (vel_min.as_slice(), config.s_len),
-            0,
-        )?
-        .with_axial_acceleration(
-            (acc_max.as_slice(), config.s_len),
-            (acc_min.as_slice(), config.s_len),
-            0,
-        )?
-        .with_axial_jerk(
-            (jerk_max.as_slice(), config.s_len),
-            (jerk_min.as_slice(), config.s_len),
-            0,
-        )?;
+    let limits = KinematicLimits::new()
+        .with_component_velocity(vel_max, vel_min)
+        .with_component_acceleration(acc_max, acc_min)
+        .with_component_jerk(jerk_max, jerk_min);
 
-    Ok((robot, path))
+    Ok((robot, limits, Arc::new(path), s))
 }
 
 /// Compute sample mean and sample standard deviation.
@@ -122,21 +109,19 @@ fn mean_std(xs: &[f64]) -> (f64, f64) {
 /// maps them to torque via inverse dynamics, and integrates squared torque
 /// with a trapezoid-like quadratic interpolation term.
 fn thermal_energy_2(
-    robot: &Robot<usize>,
+    s: &[f64],
     path: &Path,
     normalize: &[f64],
     a: &[f64],
 ) -> Result<f64, CoppError> {
-    let s = robot.constraints.s_vec(0, robot.constraints.len())?;
-    let t_s = s_to_t_topp2(&s, a, 0.0)?.1;
-    let path_derivs = path.evaluate_up_to_2nd(&s)?;
-    let dim = robot.dim();
-    let robot_torque = robot.dim();
+    let t_s = s_to_t_topp2(s, a, 0.0)?.1;
+    let path_derivs = path.evaluate_up_to_2nd(s)?;
+    let dim = path.dim();
     let mut tau_left = vec![0.0; dim];
     let mut tau_right = vec![0.0; dim];
     let mut dqt = vec![0.0; dim];
     let mut ddqt = vec![0.0; dim];
-    let b = a_to_b_topp2(&s, a)?;
+    let b = a_to_b_topp2(s, a)?;
     let mut energy = 0.0;
     for (k, (t_pair, a_pair, &b)) in izip!(t_s.windows(2), a.windows(2), b.iter()).enumerate() {
         let a_left = a_pair[0];
@@ -172,12 +157,8 @@ fn thermal_energy_2(
         {
             *ddqt = dqs * b + ddqs * a_left;
         }
-        robot_torque.inverse_dynamics(
-            &path_derivs.q.column(k).as_slice()[0..dim],
-            &dqt,
-            &ddqt,
-            &mut tau_left,
-        )?;
+        // A point mass: tau = ddq.
+        tau_left.copy_from_slice(&ddqt);
 
         for (dqt, &dqs) in dqt.iter_mut().zip(
             path_derivs
@@ -210,12 +191,7 @@ fn thermal_energy_2(
         {
             *ddqt = dqs * b + ddqs * a_right;
         }
-        robot_torque.inverse_dynamics(
-            &path_derivs.q.column(k + 1).as_slice()[0..dim],
-            &dqt,
-            &ddqt,
-            &mut tau_right,
-        )?;
+        tau_right.copy_from_slice(&ddqt);
 
         let dt = t_pair[1] - t_pair[0];
         for (tau_left, tau_right, normalize) in izip!(&tau_left, &tau_right, normalize.iter()) {
@@ -233,17 +209,15 @@ fn thermal_energy_2(
 /// Similar to `thermal_energy_2`, but time reconstruction uses 3rd-order mapping
 /// and stationary-segment information.
 fn thermal_energy_3(
-    robot: &Robot<usize>,
+    s: &[f64],
     path: &Path,
     normalize: &[f64],
     profile: Topp3ProfileRef<'_>,
 ) -> Result<f64, CoppError> {
     let (a, b, num_stationary) = profile;
-    let s = robot.constraints.s_vec(0, robot.constraints.len())?;
-    let t_s = s_to_t_topp3(&s, (a, b, num_stationary), 0.0)?.1;
-    let path_derivs = path.evaluate_up_to_2nd(&s)?;
-    let dim = robot.dim();
-    let robot_torque = robot.dim();
+    let t_s = s_to_t_topp3(s, (a, b, num_stationary), 0.0)?.1;
+    let path_derivs = path.evaluate_up_to_2nd(s)?;
+    let dim = path.dim();
     let mut tau_left = vec![0.0; dim];
     let mut tau_right = vec![0.0; dim];
     let mut dqt = vec![0.0; dim];
@@ -287,12 +261,8 @@ fn thermal_energy_3(
         {
             *ddqt = dqs * b_left + ddqs * a_left;
         }
-        robot_torque.inverse_dynamics(
-            &path_derivs.q.column(k).as_slice()[0..dim],
-            &dqt,
-            &ddqt,
-            &mut tau_left,
-        )?;
+        // A point mass: tau = ddq.
+        tau_left.copy_from_slice(&ddqt);
 
         for (dqt, &dqs) in dqt.iter_mut().zip(
             path_derivs
@@ -325,12 +295,7 @@ fn thermal_energy_3(
         {
             *ddqt = dqs * b_right + ddqs * a_right;
         }
-        robot_torque.inverse_dynamics(
-            &path_derivs.q.column(k + 1).as_slice()[0..dim],
-            &dqt,
-            &ddqt,
-            &mut tau_right,
-        )?;
+        tau_right.copy_from_slice(&ddqt);
 
         let dt = t_pair[1] - t_pair[0];
         for (tau_left, tau_right, normalize) in izip!(&tau_left, &tau_right, normalize.iter()) {
@@ -347,21 +312,6 @@ mod tests {
     use super::*;
     use copp::solver::copp2_socp::copp2_socp;
 
-    /// Conditions: release, --include-ignored, CPU = Intel(R) Core(TM) Ultra 9 285K.
-    /// ==== Summary over 100 experiments ====
-    /// Tc(ms) mean/std:
-    ///   TOPP2-RA   : mean = 0.615425, std = 0.244409
-    ///   COPP2-SOCP : mean = 149.969964, std = 9.364334
-    ///   TOPP3-LP   : mean = 327.074029, std = 28.893341
-    ///   TOPP3-SOCP : mean = 289.654071, std = 12.862133
-    ///   COPP3-SOCP : mean = 285.004302, std = 13.471264
-    /// Tf(s) mean/std:
-    ///   TOPP2-RA   : mean = 40.903420, std = 1.378671
-    ///   COPP2-SOCP : mean = 40.900039, std = 1.378613
-    ///   TOPP3-LP   : mean = 41.422945, std = 1.381874
-    ///   TOPP3-SOCP : mean = 41.418608, std = 1.381202
-    ///   COPP3-SOCP : mean = 41.418608, std = 1.381202
-    ///
     /// Compares runtime (`Tc`) and final traversal time (`Tf`) under a pure
     /// time-optimal objective.
     #[test]
@@ -399,14 +349,18 @@ mod tests {
         let mut tf_copp3_socp_vec = Vec::with_capacity(config.n_exp);
 
         for i_exp in 0..config.n_exp {
-            let (mut robot, _) = make_random_robot(&config, &mut rng)?;
-            let s = robot.constraints.s_vec(0, robot.constraints.len())?;
+            let (robot, limits, path, s) = make_random_robot(&config, &mut rng)?;
+            let instance = robot.track(robot.config(), path, &s)?;
+            let constraints = instance.generate_constraints(
+                LimitSet::new(&robot).add_kinematic(robot.config(), limits)?,
+            )?;
 
             // Test TOPP2-RA
             let start = Instant::now();
             let a_topp2_ra = {
                 let problem =
-                    Topp2ProblemBuilder::new(&robot, idx_s_interval, a_boundary).build()?;
+                    Topp2ProblemBuilder::new((&instance, &constraints), idx_s_interval, a_boundary)
+                        .build()?;
                 let options = ReachSet2OptionsBuilder::new().build()?;
                 topp2_ra(&problem, &options)?
             };
@@ -416,9 +370,13 @@ mod tests {
             // Test COPP2-SOCP
             let start = Instant::now();
             let a_copp2_socp = {
-                let problem =
-                    Copp2ProblemBuilder::new(&robot, idx_s_interval, a_boundary, &objectives)
-                        .build()?;
+                let problem = Copp2ProblemBuilder::new(
+                    (&instance, &constraints),
+                    idx_s_interval,
+                    a_boundary,
+                    &objectives,
+                )
+                .build()?;
                 let options = ClarabelOptionsBuilder::new()
                     .allow_almost_solved(true)
                     .allow_max_time(true)
@@ -433,7 +391,7 @@ mod tests {
             let start = Instant::now();
             let (a_topp3_lp, b_topp3_lp, num_stat_topp3_lp) = {
                 let problem = Topp3ProblemBuilder::new(
-                    &mut robot,
+                    (&instance, &constraints),
                     idx_s_start,
                     &a_topp2_ra,
                     a_boundary,
@@ -456,7 +414,7 @@ mod tests {
             let start = Instant::now();
             let (a_topp3_socp, b_topp3_socp, num_stat_topp3_socp) = {
                 let problem = Topp3ProblemBuilder::new(
-                    &mut robot,
+                    (&instance, &constraints),
                     idx_s_start,
                     &a_topp2_ra,
                     a_boundary,
@@ -479,7 +437,7 @@ mod tests {
             let start = Instant::now();
             let (a_copp3_socp, b_copp3_socp, num_stat_copp3_socp) = {
                 let problem = Copp3ProblemBuilder::new(
-                    &mut robot,
+                    (&instance, &constraints),
                     &objectives,
                     idx_s_start,
                     &a_topp2_ra,
@@ -550,21 +508,6 @@ mod tests {
         Ok(())
     }
 
-    /// Conditions: release, --include-ignored, CPU = Intel(R) Core(TM) Ultra 9 285K.
-    /// ==== Summary over 100 experiments ====
-    // Tc(ms) mean/std:
-    //   TOPP2-RA   : mean = 0.534700, std = 0.069296
-    //   COPP2-SOCP : mean = 270.059250, std = 52.073677
-    //   TOPP3-LP   : mean = 348.000000, std = 9.326314
-    //   TOPP3-SOCP : mean = 301.227000, std = 12.938498
-    //   COPP3-SOCP : mean = 301.227000, std = 12.938498
-    // Obj mean/std:
-    //   TOPP2-RA   : mean = 217.444861, std = 12.462360
-    //   COPP2-SOCP : mean = 96.517354, std = 3.641154
-    //   TOPP3-LP   : mean = 211.611085, std = 12.367224
-    //   TOPP3-SOCP : mean = 211.974066, std = 12.323865
-    //   COPP3-SOCP : mean = 96.634962, std = 3.613264
-    ///
     /// Uses convex objective `Obj = Time + weight_energy * ThermalEnergy`.
     /// TOPP methods in this test still optimize time directly; the reported `Obj`
     /// is computed during post-evaluation for comparison.
@@ -579,7 +522,7 @@ mod tests {
             acceleration_max: 5.0,
             jerk_max: 50.0,
             seed: 20260414,
-            n_exp: 2,
+            n_exp: 100,
         };
         let normalize = vec![1.0; config.dim];
         let weight_energy = 0.2;
@@ -608,28 +551,36 @@ mod tests {
         let mut obj_copp3_socp_vec = Vec::with_capacity(config.n_exp);
 
         for i_exp in 0..config.n_exp {
-            let (mut robot, path) = make_random_robot(&config, &mut rng)?;
-            let s = robot.constraints.s_vec(0, robot.constraints.len())?;
+            let (robot, limits, path, s) = make_random_robot(&config, &mut rng)?;
+            let instance = robot.track(robot.config(), Arc::clone(&path), &s)?;
+            let constraints = instance.generate_constraints(
+                LimitSet::new(&robot).add_kinematic(robot.config(), limits)?,
+            )?;
 
             // Test TOPP2-RA
             let start = Instant::now();
             let a_topp2_ra = {
                 let problem =
-                    Topp2ProblemBuilder::new(&robot, idx_s_interval, a_boundary).build()?;
+                    Topp2ProblemBuilder::new((&instance, &constraints), idx_s_interval, a_boundary)
+                        .build()?;
                 let options = ReachSet2OptionsBuilder::new().build()?;
                 topp2_ra(&problem, &options)?
             };
             let tc_topp2_ra = start.elapsed();
             let tf_topp2_ra = s_to_t_topp2(&s, &a_topp2_ra, 0.0)?.0;
-            let energy_topp2_ra = thermal_energy_2(&robot, &path, &normalize, &a_topp2_ra)?;
+            let energy_topp2_ra = thermal_energy_2(&s, &path, &normalize, &a_topp2_ra)?;
             let obj_topp2_ra = tf_topp2_ra + weight_energy * energy_topp2_ra;
 
             // Test COPP2-SOCP
             let start = Instant::now();
             let a_copp2_socp = {
-                let problem =
-                    Copp2ProblemBuilder::new(&robot, idx_s_interval, a_boundary, &objectives)
-                        .build()?;
+                let problem = Copp2ProblemBuilder::new(
+                    (&instance, &constraints),
+                    idx_s_interval,
+                    a_boundary,
+                    &objectives,
+                )
+                .build()?;
                 let options = ClarabelOptionsBuilder::new()
                     .allow_almost_solved(true)
                     .allow_max_time(true)
@@ -639,14 +590,14 @@ mod tests {
             };
             let tc_copp2_socp = start.elapsed();
             let tf_copp2_socp = s_to_t_topp2(&s, &a_copp2_socp, 0.0)?.0;
-            let energy_copp2_socp = thermal_energy_2(&robot, &path, &normalize, &a_copp2_socp)?;
+            let energy_copp2_socp = thermal_energy_2(&s, &path, &normalize, &a_copp2_socp)?;
             let obj_copp2_socp = tf_copp2_socp + weight_energy * energy_copp2_socp;
 
             // Test TOPP3-LP
             let start = Instant::now();
             let (a_topp3_lp, b_topp3_lp, num_stat_topp3_lp) = {
                 let problem = Topp3ProblemBuilder::new(
-                    &mut robot,
+                    (&instance, &constraints),
                     idx_s_start,
                     &a_topp2_ra,
                     a_boundary,
@@ -665,7 +616,7 @@ mod tests {
             let tf_topp3_lp =
                 s_to_t_topp3(&s, (&a_topp3_lp, &b_topp3_lp, num_stat_topp3_lp), 0.0)?.0;
             let energy_topp3_lp = thermal_energy_3(
-                &robot,
+                &s,
                 &path,
                 &normalize,
                 (&a_topp3_lp, &b_topp3_lp, num_stat_topp3_lp),
@@ -676,7 +627,7 @@ mod tests {
             let start = Instant::now();
             let (a_topp3_socp, b_topp3_socp, num_stat_topp3_socp) = {
                 let problem = Topp3ProblemBuilder::new(
-                    &mut robot,
+                    (&instance, &constraints),
                     idx_s_start,
                     &a_topp2_ra,
                     a_boundary,
@@ -695,7 +646,7 @@ mod tests {
             let tf_topp3_socp =
                 s_to_t_topp3(&s, (&a_topp3_socp, &b_topp3_socp, num_stat_topp3_socp), 0.0)?.0;
             let energy_topp3_socp = thermal_energy_3(
-                &robot,
+                &s,
                 &path,
                 &normalize,
                 (&a_topp3_socp, &b_topp3_socp, num_stat_topp3_socp),
@@ -706,7 +657,7 @@ mod tests {
             let start = Instant::now();
             let (a_copp3_socp, b_copp3_socp, num_stat_copp3_socp) = {
                 let problem = Copp3ProblemBuilder::new(
-                    &mut robot,
+                    (&instance, &constraints),
                     &objectives,
                     idx_s_start,
                     &a_topp2_ra,
@@ -726,7 +677,7 @@ mod tests {
             let tf_copp3_socp =
                 s_to_t_topp3(&s, (&a_copp3_socp, &b_copp3_socp, num_stat_copp3_socp), 0.0)?.0;
             let energy_copp3_socp = thermal_energy_3(
-                &robot,
+                &s,
                 &path,
                 &normalize,
                 (&a_copp3_socp, &b_copp3_socp, num_stat_copp3_socp),

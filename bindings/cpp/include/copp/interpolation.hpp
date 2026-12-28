@@ -10,8 +10,8 @@ namespace copp
 
     /// Borrowed third-order TOPP/COPP profile view.
     ///
-    /// `Profile3rdRef` mirrors Rust's `Topp3ProfileRef`: it borrows node-based
-    /// `a(s) = dot{s}^2` and `b(s) = ddot{s}` arrays plus the effective
+    /// `Profile3rdRef` references the station
+    /// @f$a(s) = \dot{s}^2@f$ and @f$b(s) = \ddot{s}@f$ arrays plus the effective
     /// stationary interval counts at the beginning and end. The referenced
     /// arrays are not copied and must outlive the call that consumes this view.
     ///
@@ -60,11 +60,8 @@ namespace copp
 
     /// Owned third-order TOPP/COPP profile.
     ///
-    /// `a` and `b` are both node-based and must have the same length as the
-    /// station grid `s` used for interpolation. Public fields intentionally stay
-    /// writable to match the lightweight Rust/Python storage style; constructors
-    /// validate the initial shape, while direct later edits are the user's
-    /// responsibility.
+    /// `a` and `b` each have one value per station in the interpolation grid `s`.
+    /// The constructor validates both lengths. If you edit these fields, keep their lengths consistent with the grid.
     struct COPP_API Profile3rd
     {
         std::vector<double> a;
@@ -101,22 +98,20 @@ namespace copp
         /// Borrow one segment as the two-node profile `idx_s..=idx_s+1`.
         Profile3rdRef segment(std::size_t idx_s) const;
 
-        /// Adjust `a` and `b` in place so interpolated `a(s)` stays strictly
-        /// positive on every interval.
+        /// Adjust `a` and `b` in place before time integration.
         ///
-        /// A profile whose `a` touches zero at or between stations can have an
-        /// interpolated `a(s)` that dips to or below zero inside an interval.
-        /// Call this before `interpolation::s_to_t_topp3` on such profiles.
-        /// The adjustment rewrites `a` and `b` without knowing
-        /// the acceleration and jerk limits, so re-check the result with
-        /// `ConstraintsRef::exceed_topp3` afterwards.
+        /// Use this if rounding makes interpolated `a(s)` reach or cross zero
+        /// inside a motion interval. Zero parameter speed at a start or end station is
+        /// valid. Recheck the adjusted profile against the original limits
+        /// with `Constraints::exceed_topp3`.
         ///
         /// @param s Strictly increasing station grid with `s.size() == len()`
         /// and at least four stations.
         /// @param a_min Nonnegative lower target for interpolated `a`.
-        /// @return `true` when every interval was adjusted successfully;
-        /// `false` when the adjustment failed for some interval (not an error;
-        /// other intervals may still have been adjusted).
+        /// @return `true` if no attempted local repair reported a failure. The
+        /// first and last motion intervals are skipped. Time integration with
+        /// `s_to_t_topp3` can still fail. On `false`, other intervals may
+        /// already have been adjusted.
         /// @throws copp::Error on invalid input: length mismatch, fewer than
         /// four stations, negative `a` or `a_min`, non-finite values,
         /// non-increasing `s`, or stationary counts that leave no motion
@@ -172,7 +167,7 @@ namespace copp::interpolation
 
     /// Compute segment profile `b` from node profile `a`.
     ///
-    /// For every segment `[s[k], s[k + 1]]`, this returns
+    /// For every segment @f$[s_k,s_{k+1}]@f$, this returns
     /// `b[k] = 0.5 * (a[k + 1] - a[k]) / (s[k + 1] - s[k])`.
     ///
     /// @param s Strictly increasing station grid of length `N`.
@@ -188,21 +183,23 @@ namespace copp::interpolation
         return detail::expected_from([&] { return a_to_b_topp2(s, a); });
     }
 
-    /// Convert a second-order path profile `a(s) = ds/dt squared` to `t(s)`.
+    /// Compute station arrival times from a second-order profile.
     ///
-    /// Input requirements mirror the Rust/Python APIs:
+    /// The input is the squared parameter speed @f$a(s) = \dot{s}^2@f$. The output is `t(s)`.
+    ///
+    /// Input requirements
     ///
     /// - `s.size() >= 2`
     /// - `a.size() == s.size()`
     /// - `s` is strictly increasing
     /// - all values are finite
-    /// - each segment has a positive finite speed denominator
+    /// - each segment has a positive finite parameter-speed denominator
     ///
     /// The default API throws `copp::Error` when validation or interpolation
     /// fails. The returned vector owns its data.
     ///
     /// @param s Strictly increasing station grid.
-    /// @param a Node profile `a[k] = (ds/dt)^2`.
+    /// @param a Node profile @f$a[k] = \left(\frac{\mathrm{d}s}{\mathrm{d}t}\right)^2@f$.
     /// @param t0 Initial time offset.
     /// @return Cumulative time samples `t_s` and final time.
     ///
@@ -231,7 +228,7 @@ namespace copp::interpolation
     /// Sample the inverse TOPP2 mapping `s(t)` on a uniform time grid.
     ///
     /// `t_s` is normally returned by `s_to_t_topp2`. Out-of-range generated
-    /// samples are represented as `NaN` by the Rust core. If
+    /// samples are represented as `NaN`. If
     /// `options.include_final` is true, the final station is appended when the
     /// uniform grid does not land exactly on it.
     COPP_API std::vector<double> t_to_s_topp2_uniform(
@@ -343,7 +340,7 @@ namespace copp::interpolation
     /// Sample the inverse TOPP3 mapping `s(t)` on a uniform time grid.
     ///
     /// `t_s` is normally returned by `s_to_t_topp3`. Generated out-of-range
-    /// samples are represented as `NaN` by the Rust core.
+    /// samples are represented as `NaN`.
     COPP_API std::vector<double> t_to_s_topp3_uniform(
         Span<const double> s,
         const Profile3rd &profile,
@@ -406,7 +403,7 @@ namespace copp::interpolation
     /// @param profile Node-based third-order profile.
     /// @param t_s Cumulative time samples returned by `s_to_t_topp3`.
     /// @param t_sample Explicit query times. Values outside the interpolation
-    /// domain are returned as `NaN`, matching Rust/Python.
+    /// domain are returned as `NaN`.
     /// @return Interpolated station samples `s(t_sample)`.
     COPP_API std::vector<double> t_to_s_topp3_samples(
         Span<const double> s,

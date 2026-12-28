@@ -12,11 +12,7 @@ mod path;
 mod robot;
 mod solver;
 
-/// Runtime module documentation exposed as `copp_py._native.__doc__`.
-///
-/// The public pure-Python facade re-exports this module, but setting the native
-/// module doc keeps `help(copp_py._native)` and direct debugging sessions
-/// useful.
+// Runtime module documentation exposed as `copp_py._native.__doc__`.
 const MODULE_DOC: &str = r#"Python bindings for copp-py.
 
 The public package is intended to be imported as:
@@ -35,7 +31,7 @@ importing this module directly.
 Numerical inputs accept NumPy-compatible ArrayLike values and are copied into
 contiguous float64 buffers at the wrapper boundary. Python-level format errors,
 such as invalid array dimensionality or mutually exclusive keyword arguments,
-are reported as ValueError. Errors returned by the Rust COPP core are reported
+are reported as ValueError. Errors returned by the COPP core are reported
 as copp.CoppError and typed subclasses such as copp.PathError and
 copp.ConstraintError.
 "#;
@@ -51,10 +47,31 @@ fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Initialize the compiled Python extension [`PyModule`].
+// The docstring of the Python module `copp_py`, which takes it from
+// `_native._doc_package`.
+/// Python interface for copp-py.
 ///
-/// All Python-facing classes and functions are registered here. The function is
-/// called by CPython when importing `copp_py._native`.
+/// Import the package as::
+///
+///     import copp_py as copp
+///
+/// The public package follows the Rust crate layout. Core modeling types are
+/// available through focused namespaces such as ``copp.path``, ``copp.robot``,
+/// ``copp.constraints``, ``copp.objective``, ``copp.interpolation``, and
+/// ``copp.clarabel``. Solver entry points live under ``copp.solver`` with one
+/// module per algorithm, for example ``copp.solver.topp2_ra.solve`` and
+/// ``copp.solver.copp3_socp.solve``.
+///
+/// A few frequently used core types are also re-exported at the package root for
+/// interactive use. Solver-specific problem, option, result, and function names
+/// are intentionally kept inside their algorithm modules.
+#[pymodule(submodule, name = "_doc_package")]
+mod package_doc {}
+
+// Initialize the compiled Python extension module.
+//
+// All Python-facing classes and functions are registered here. The function is
+// called by CPython when importing `copp_py._native`.
 #[pymodule]
 #[pyo3(name = "_native")]
 pub fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -67,5 +84,6 @@ pub fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     objective::register(m)?;
     robot::register(m)?;
     solver::register(m)?;
+    m.add_wrapped(pyo3::wrap_pymodule!(package_doc))?;
     Ok(())
 }

@@ -9,7 +9,7 @@ namespace copp::solver::reach_set2
     using Problem = copp::solver::topp2_ra::Problem;
     using ReachSet = copp::solver::topp2_ra::ReachSet;
 
-    /// Compute backward-only TOPP2 reachable intervals.
+    /// Return squared speed bounds for the specified terminal state.
     inline ReachSet backward(const Problem &problem, const Options &options = {})
     {
         return copp::solver::topp2_ra::reach_set_backward(problem, options);
@@ -23,7 +23,7 @@ namespace copp::solver::reach_set2
         return backward(problem, Options{}, tag);
     }
 
-    /// Compute bidirectional TOPP2 reachable intervals, enforcing both boundaries.
+    /// Return squared speed bounds for the specified initial and terminal states.
     inline ReachSet bidirectional(const Problem &problem, const Options &options = {})
     {
         return copp::solver::topp2_ra::reach_set_bidirectional(problem, options);

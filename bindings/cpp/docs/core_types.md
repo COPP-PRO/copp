@@ -1,26 +1,12 @@
-\page cpp_core_types Core Types, Ownership, And Errors
+\page cpp_core_types Core Types
 
-This page describes the low-level C++ types that all higher-level modules use.
-They are intentionally small: the C++ facade owns C++ storage at the boundary,
-borrows user buffers only for the duration of a call, and hides the private
-Rust/C++ bridge behind `.cpp` files.
+[`<copp/core.hpp>`](@ref core.hpp)
 
-## Include
+`copp::Matrix` owns its data. A `Span`, `MatrixView` or `MatrixRef` is a view. Copies of a view refer to the same memory. Keep the buffer alive while using a view. Reallocating the underlying storage invalidates existing views. For the objects a planning problem borrows, see @ref cpp_problem_input "problem inputs".
 
-```cpp
-#include <copp/core.hpp>
-```
+# `Span<T>`
 
-Most applications can include only:
-
-```cpp
-#include <copp/copp.hpp>
-```
-
-## `Span<T>`
-
-`copp::Span<T>` is a C++17-compatible subset of `std::span`.  It is a borrowed
-view of contiguous memory and does not allocate, copy, or own the data.
+`copp::Span<T>` provides a C++17-compatible subset of `std::span`. It borrows contiguous storage without allocating or copying data. Construct a view from a vector, a pointer and element count, or a fixed-size array.
 
 ```cpp
 std::vector<double> s{0.0, 0.5, 1.0};
@@ -31,14 +17,13 @@ double raw[] = {1.0, 2.0, 3.0};
 copp::Span<const double> from_array{raw};
 ```
 
-Input spans must remain alive only for the call that consumes them, unless a
-type explicitly documents longer borrowing.  Problem classes copy the arrays
-they need, so temporary vectors are safe at construction sites.
+Unless documented otherwise, an input `Span` and its data need to remain valid only for the duration of the call.
+Problem constructors copy the arrays they need,
+so they accept temporary vectors.
 
-## Matrices
+# Matrices
 
-COPP's internal Rust storage is column-major, and the C++ `copp::Matrix` follows
-the same rule:
+[`copp::Matrix`](@ref copp::Matrix) uses column-major storage. Elements in each column are contiguous. Row and column indices start at zero.
 
 ```cpp
 copp::Matrix m(2, 3);
@@ -47,15 +32,15 @@ m(1, 0) = 1.0;
 double first_column_second_row = m(1, 0);
 ```
 
-The physical index is:
+The offset of row @f$i@f$, column @f$j@f$ from the start of the matrix, measured in elements, is
 
 @f[
 \text{offset}(i, j) = i + j \cdot \text{rows}.
 @f]
 
-`copp::MatrixView` borrows input matrices.  Column-major data can usually cross
-the bridge without reshaping; row-major data is accepted and copied once into
-column-major storage when Rust needs contiguous columns.
+[`copp::MatrixView`](@ref copp::MatrixView) borrows an input matrix. Column-major data can usually be used directly. When a function requires contiguous columns, the C++ interface copies row-major data once into column-major storage.
+
+The storage order preserves the meaning of the rows and columns. The following matrix has three rows and two columns. Each column supplies one three-dimensional point to the path interpolator.
 
 ```cpp
 std::vector<double> row_major{
@@ -68,7 +53,7 @@ auto view = copp::MatrixView::row_major(row_major.data(), 3, 2);
 auto path = copp::Path::from_waypoints_interpolating(view);
 ```
 
-`copp::MatrixRef` is a writable borrowed matrix used by C++ callbacks:
+A callback can write directly into the caller's matrix through [`copp::MatrixRef`](@ref copp::MatrixRef). This evaluator writes the position and its first two path derivatives for each sample in the corresponding column.
 
 ```cpp
 auto evaluator = [](copp::Span<const double> s,
@@ -85,7 +70,7 @@ auto evaluator = [](copp::Span<const double> s,
 
 ## Initializer Helpers
 
-`Matrix::from_rows` is convenient for ordinary tabular data:
+[`Matrix::from_rows`](@ref copp::Matrix::from_rows) accepts one row at a time. The two rows below give the first and second coordinates of three points.
 
 ```cpp
 auto table = copp::Matrix::from_rows({
@@ -94,8 +79,7 @@ auto table = copp::Matrix::from_rows({
 });
 ```
 
-`Matrix::from_columns` is convenient for waypoints because each waypoint is one
-column in COPP:
+Given the coordinate vector of each point, use [`Matrix::from_columns`](@ref copp::Matrix::from_columns) to construct the same matrix with one waypoint per column.
 
 ```cpp
 auto waypoints = copp::Matrix::from_columns({
@@ -107,20 +91,22 @@ auto waypoints = copp::Matrix::from_columns({
 
 ## Eigen Adapter
 
+To enable them when building the COPP C++ library, install Eigen3 and configure the library with `-DCOPP_CPP_WITH_EIGEN=ON`. Linking the installed CMake target propagates the Eigen dependency and compile definitions to the application.
+
 When Eigen support is enabled, `copp/eigen.hpp` provides adapters instead of
-changing the core return type.  Solver outputs still return `copp::Matrix`, and
+changing the core return type.  Solver outputs still return [`copp::Matrix`](@ref copp::Matrix), and
 Eigen users can map or view the storage explicitly.
 
 ```cpp
 #include <copp/eigen.hpp>
 
 Eigen::MatrixXd q = Eigen::MatrixXd::Zero(2, 3);
-auto view = copp::eigen::view(q);
+auto view = copp::eigen::matrix_view(q);
 ```
 
 This keeps the public ABI stable whether Eigen is present or disabled.
 
-## Errors And No-Throw Calls
+# Errors And No-Throw Calls
 
 The primary C++ API throws `copp::Error`:
 
@@ -132,8 +118,7 @@ try {
 }
 ```
 
-Selected APIs also provide a no-throw overload with `copp::no_throw` as the
-final argument:
+Some functions also provide a no-throw overload. Pass [`copp::no_throw`](@ref copp::no_throw) as the last argument to obtain a `copp::Expected<T>`. Check for success before reading the value or error.
 
 ```cpp
 auto result = copp::Path::from_waypoints_interpolating({{0.0}, {1.0}}, copp::no_throw);
@@ -145,16 +130,14 @@ if (!result) {
 auto path = std::move(result).value();
 ```
 
-The no-throw form uses `copp::Expected<T>`, a small C++17 expected-like type.
+On failure, `error()` provides the error information. On success, `value()` gives access to the result of type `T`. The example uses `std::move` to extract the move-only `Path`.
 
-## Ownership Summary
+# Ownership and Lifetimes
 
-- `Path`, `Robot`, `Constraints`, solver `Problem` objects, profiles, matrices,
-  and result structs use RAII.
-- `ConstraintsRef`, `Span`, `MatrixView`, `MatrixRef`, and `Profile3rdRef` are
-  borrowed views.
-- `Robot::constraints()` and non-const `Constraints::ref()` return borrowed
-  views.  The owning object must outlive the solver call.
-- Returned vectors and matrices own their memory.
-- The C++ facade calls Rust through a private `cxx` bridge, not through the
-  public C ABI.
+`Path`, `Robot`, `PathInstance`, `LimitSet`, `Constraints`, `TorqueCoefficients`, solver `Problem` objects, profiles, matrices and result structs manage resources through RAII. Returned vectors and matrices own their storage.
+
+- <b>Moving and copying</b> `Path`, `Robot`, `PathInstance` and `Constraints` are move-only. `LimitSet` and `TorqueCoefficients` are copyable.
+- <b>Sharing</b> A `PathInstance` created from a continuous path shares the underlying model and path with `Robot` and `Path`. The instance remains valid after both objects are destroyed. `LimitSet` and `Constraints` can also outlive the original robot.
+- <b>Borrowing</b> `ProblemInput`, `Span`, `MatrixView`, `MatrixRef` and `Profile3rdRef` are borrowed views. A solver `Problem` borrows the supplied path instance, constraints and torque coefficients through `ProblemInput`. Keep those objects alive while using the problem. Solving with invalidated inputs throws `copp::Error`. See @ref cpp_problem_input "problem inputs" for the conditions that invalidate a view.
+
+The C++ API is independent of the C ABI. C++ applications only need to link the C++ library.

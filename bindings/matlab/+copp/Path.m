@@ -14,8 +14,9 @@ classdef Path < handle
     % layout and differs from Python's common sample-major layout.
     %
     % Indexing note:
-    %   Path itself does not expose station indices. Robot and solver APIs use
-    %   1-based MATLAB station indices at the public boundary.
+    %   Path itself does not expose station indices. PathInstance,
+    %   Constraints, and solver APIs use 1-based MATLAB station indices at the
+    %   public boundary.
 
     properties (Access = private)
         %NATIVE_ID Registry id for the native CoppPath handle.
@@ -27,7 +28,7 @@ classdef Path < handle
     end
 
     properties (Dependent)
-        %DIM Robot/path dimension.
+        %DIM Path dimension.
         %
         % This is the number of rows in q(s). For waypoint paths it equals the
         % number of rows in the dim-by-N waypoint matrix passed to
@@ -53,14 +54,62 @@ classdef Path < handle
     end
 
     methods (Static)
+        function obj = from_line_segment(start, finish, opts)
+            %FROM_LINE_SEGMENT Build a straight path between distinct points.
+            %
+            % P = copp.Path.from_line_segment(START, FINISH) interpolates
+            % two finite vectors of the same length exactly. Set s_range=[A,B]
+            % to change the increasing parameter interval from [0,1].
+            % out_of_range_mode="error" rejects samples outside this interval.
+            % Use out_of_range_mode="clamp" to clamp them to its endpoints.
+            arguments
+                start {mustBeNumeric, mustBeReal, mustBeVector, mustBeFinite}
+                finish {mustBeNumeric, mustBeReal, mustBeVector, mustBeFinite}
+                opts.s_range (1,2) {mustBeNumeric, mustBeReal, mustBeFinite} = [0, 1]
+                opts.out_of_range_mode (1,1) string {mustBeMember(opts.out_of_range_mode, ["error", "clamp"])} = "error"
+            end
+            id = copp.internal.copp_mex('path_from_line_segment', ...
+                double(start), double(finish), double(opts.s_range(1)), ...
+                double(opts.s_range(2)), char(opts.out_of_range_mode));
+            obj = copp.Path.from_native_id(id);
+        end
+
+        function paths = from_polyline_legs(waypoints)
+            %FROM_POLYLINE_LEGS Preserve sharp corners and reversals.
+            %
+            % PATHS = copp.Path.from_polyline_legs(WAYPOINTS) returns an
+            % (N-1)-by-1 cell array of straight paths for a dim-by-N matrix.
+            % Each leg uses its interval of cumulative arc length starting
+            % at zero for the first leg. Consecutive points must differ.
+            arguments
+                waypoints {mustBeNumeric, mustBeReal, mustBeFinite}
+            end
+            ids = copp.internal.copp_mex('path_from_polyline_legs', double(waypoints));
+            try
+                paths = cell(size(ids));
+                for k = 1:numel(ids)
+                    paths{k} = copp.Path.from_native_id(ids(k));
+                    ids(k) = 0;
+                end
+            catch exception
+                for k = 1:numel(ids)
+                    if ids(k) ~= 0
+                        copp.internal.copp_mex('release', ids(k));
+                    end
+                end
+                rethrow(exception);
+            end
+        end
+
         function obj = from_waypoints_interpolating(waypoints, opts)
             %FROM_WAYPOINTS_INTERPOLATING Construct an interpolating waypoint spline path.
             %
             % OBJ = copp.Path.from_waypoints_interpolating(WAYPOINTS)
             % builds a quintic spline over s in [0, 1] that passes through
             % every waypoint. WAYPOINTS must be a real finite dim-by-N matrix
-            % with each column storing one waypoint q(:, k). At least enough
-            % waypoints for the selected native spline order must be provided.
+            % with each column storing one waypoint q(:, k). Consecutive columns
+            % must differ. At least enough waypoints for the selected native
+            % spline order must be provided.
             %
             % Name-value options:
             %   s_range:
@@ -71,11 +120,18 @@ classdef Path < handle
             %   out_of_range_mode:
             %       "error" to reject out-of-range evaluation, or "clamp" to
             %       clamp query values into s_range.
+            %   parametrization:
+            %       Waypoint parameter assignment policy. Currently only
+            %       "uniform" is supported.
             %   start_state, end_state:
-            %       Optional dim-by-K boundary derivative matrices. Column j
-            %       stores the j-th boundary derivative. Empty arrays request
-            %       zero boundary derivatives from the native default path
-            %       options.
+            %       Optional dim-by-K boundary derivative matrices at s_min and
+            %       s_max, with K = (order - 1) / 2. Column j stores the j-th
+            %       derivative with respect to s, multiplied by
+            %       h^j / factorial(j), where h = (s_max - s_min) / (N - 1) is
+            %       the parameter step between adjacent waypoints. For order 5
+            %       the columns are h * dq/ds and h^2 / 2 * d2q/ds2. Empty
+            %       arrays request zero boundary derivatives from the native
+            %       default path options.
             %
             % Use Path.from_waypoints_fitting instead when the path only needs
             % to stay within a tolerance of the waypoints. Path.from_waypoints
@@ -94,6 +150,7 @@ classdef Path < handle
                 opts.s_range (1,2) {mustBeNumeric, mustBeReal, mustBeFinite} = [0, 1]
                 opts.order (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 5
                 opts.out_of_range_mode (1,1) string {mustBeMember(opts.out_of_range_mode, ["error", "clamp"])} = "error"
+                opts.parametrization (1,1) string {mustBeMember(opts.parametrization, ["uniform"])} = "uniform"
                 opts.start_state {mustBeNumeric, mustBeReal, mustBeFinite} = []
                 opts.end_state {mustBeNumeric, mustBeReal, mustBeFinite} = []
             end
@@ -106,7 +163,8 @@ classdef Path < handle
                 double(opts.order), ...
                 char(opts.out_of_range_mode), ...
                 double(opts.start_state), ...
-                double(opts.end_state));
+                double(opts.end_state), ...
+                char(opts.parametrization));
             obj = copp.Path.from_native_id(id);
         end
 
@@ -133,11 +191,18 @@ classdef Path < handle
             %   out_of_range_mode:
             %       "error" to reject out-of-range evaluation, or "clamp" to
             %       clamp query values into s_range.
+            %   parametrization:
+            %       Waypoint parameter assignment policy. Currently only
+            %       "uniform" is supported.
             %   start_state, end_state:
-            %       Optional dim-by-K boundary derivative matrices. Column j
-            %       stores the j-th boundary derivative. Empty arrays request
-            %       zero boundary derivatives from the native default path
-            %       options.
+            %       Optional dim-by-K boundary derivative matrices at s_min and
+            %       s_max, with K = (order - 1) / 2. Column j stores the j-th
+            %       derivative with respect to s, multiplied by
+            %       h^j / factorial(j), where h = (s_max - s_min) / (N - 1) is
+            %       the parameter step between adjacent waypoints. For order 5
+            %       the columns are h * dq/ds and h^2 / 2 * d2q/ds2. Empty
+            %       arrays request zero boundary derivatives from the native
+            %       default path options.
             %
             % The returned object owns the native path handle. release() may be
             % called explicitly, but ordinary MATLAB object cleanup is also
@@ -147,6 +212,7 @@ classdef Path < handle
                 opts.s_range (1,2) {mustBeNumeric, mustBeReal, mustBeFinite} = [0, 1]
                 opts.order (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 5
                 opts.out_of_range_mode (1,1) string {mustBeMember(opts.out_of_range_mode, ["error", "clamp"])} = "error"
+                opts.parametrization (1,1) string {mustBeMember(opts.parametrization, ["uniform"])} = "uniform"
                 opts.start_state {mustBeNumeric, mustBeReal, mustBeFinite} = []
                 opts.end_state {mustBeNumeric, mustBeReal, mustBeFinite} = []
             end
@@ -156,6 +222,7 @@ classdef Path < handle
                 s_range=opts.s_range, ...
                 order=opts.order, ...
                 out_of_range_mode=opts.out_of_range_mode, ...
+                parametrization=opts.parametrization, ...
                 start_state=opts.start_state, ...
                 end_state=opts.end_state);
         end
@@ -166,11 +233,12 @@ classdef Path < handle
             % OBJ = copp.Path.from_waypoints_fitting(WAYPOINTS) assigns each
             % column of the real finite dim-by-N matrix WAYPOINTS (N >= 2) a
             % common path parameter and joins adjacent columns linearly into a
-            % reference polyline. The selected axes are approximated by one
-            % adaptive nonuniform quintic B-spline with C4 continuity whose
-            % same-parameter absolute deviation from the reference polyline
-            % stays within each axis tolerance. The error is audited over every
-            % whole reference interval, not only at the waypoints.
+            % reference polyline. Consecutive columns must differ. The selected
+            % axes are approximated by one adaptive nonuniform quintic B-spline
+            % with C4 continuity whose same-parameter absolute deviation from
+            % the reference polyline stays within each axis tolerance. The error
+            % is audited over every whole reference interval, not only at the
+            % waypoints.
             %
             % Unlike Path.from_waypoints_interpolating, the fitted path does not
             % pass through interior waypoints: selected axes may deviate within
@@ -492,7 +560,10 @@ classdef Path < handle
                 s {mustBeNumeric, mustBeReal, mustBeFinite}
             end
 
-            [q, ~, ~] = obj.evaluate_up_to_2nd(s);
+            q = copp.internal.copp_mex( ...
+                'path_evaluate_q', ...
+                obj.native_id_for_mex(), ...
+                double(s));
         end
 
         function varargout = evaluate_up_to_2nd(obj, s)
@@ -772,7 +843,7 @@ classdef Path < handle
         end
     end
 
-    methods (Static, Hidden)
+    methods (Static, Access = private)
         function obj = from_native_id(native_id)
             %FROM_NATIVE_ID Wrap a MEX-created path registry id.
             %

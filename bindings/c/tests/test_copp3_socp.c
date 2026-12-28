@@ -7,6 +7,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "copp/copp.h"
 
@@ -14,7 +15,11 @@ static int expect_ok(enum CoppStatus status, const char *call)
 {
     if (status != COPP_STATUS_OK)
     {
-        fprintf(stderr, "%s failed: %s\n", call, copp_status_message(status));
+        fprintf(stderr,
+                "%s failed: %s (%s)\n",
+                call,
+                copp_status_message(status),
+                copp_last_error_message());
         return 1;
     }
     return 0;
@@ -76,15 +81,29 @@ int main(void)
 
     struct CoppPath *path = NULL;
     struct CoppRobot *robot = NULL;
+    struct CoppRobot *callback_robot = NULL;
+    struct CoppLimitSet *limits = NULL;
+    struct CoppLimitSet *callback_limits = NULL;
+    struct CoppPathInstance *instance = NULL;
+    struct CoppPathInstance *callback_instance = NULL;
+    struct CoppConstraints *constraints = NULL;
+    struct CoppConstraints *callback_constraints = NULL;
+    struct CoppTorqueCoefficients *coefficients = NULL;
+    struct CoppSpace joints;
+    struct CoppSpace callback_joints;
     struct CoppVecF64 a_seed = {NULL, 0, 0};
     struct CoppVecF64 t_s = {NULL, 0, 0};
     struct CoppProfile3rd profile = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
     struct CoppProfile3rd profile_tv = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
     struct CoppProfile3rd callback_profile = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
-    struct Copp3SocpResult expert_result = {0};
+    struct CoppProfile3rd rows_profile = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
+    struct CoppProfile3rd coefficients_profile = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
+    struct Copp3SocpResult expert_result;
     struct CoppPathOptions path_options;
+    struct CoppKinematicLimits kinematic = {0};
     struct Topp2RaOptions ra_options;
     struct CoppClarabelOptions socp_options;
+    memset(&expert_result, 0, sizeof(expert_result));
 
     struct CoppMatrixViewF64 waypoints_view =
         COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(waypoints, DIM, NUM_WAYPOINTS);
@@ -99,62 +118,66 @@ int main(void)
         return 1;
     }
 
-    status = copp_robot_create(DIM, NUM_POINTS, &robot);
+    status = copp_robot_create(DIM, copp_point_mass_dynamics, NULL, &robot);
     if (expect_ok(status, "copp_robot_create"))
     {
         copp_path_free(path);
         return 1;
     }
 
+    status = copp_robot_config(robot, &joints);
+    if (expect_ok(status, "copp_robot_config"))
+    {
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    status = copp_limit_set_create(robot, &limits);
+    if (expect_ok(status, "copp_limit_set_create"))
+    {
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+
+    /*
+     * Every joint i keeps vel_min[i] <= dq_i/dt <= vel_max[i],
+     * acc_min[i] <= d^2q_i/dt^2 <= acc_max[i], and
+     * jerk_min[i] <= d^3q_i/dt^3 <= jerk_max[i] at every station.
+     */
+    kinematic.component_velocity = copp_signed_bound(
+        copp_bound_per_component(vel_max, DIM),
+        copp_bound_per_component(vel_min, DIM));
+    kinematic.component_acceleration = copp_signed_bound(
+        copp_bound_per_component(acc_max, DIM),
+        copp_bound_per_component(acc_min, DIM));
+    kinematic.component_jerk = copp_signed_bound(
+        copp_bound_per_component(jerk_max, DIM),
+        copp_bound_per_component(jerk_min, DIM));
+    status = copp_limit_set_add_kinematic(limits, joints, &kinematic);
+    if (expect_ok(status, "copp_limit_set_add_kinematic"))
+    {
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+
     struct CoppSliceF64 s_slice = {s, NUM_POINTS};
-    status = copp_robot_append_s(robot, s_slice);
-    if (expect_ok(status, "copp_robot_append_s"))
+    status = copp_robot_track_path(robot, joints, path, s_slice, &instance);
+    if (expect_ok(status, "copp_robot_track_path"))
     {
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
-
-    status = copp_robot_sample_path_3rd(robot, path, 0, NUM_POINTS);
-    if (expect_ok(status, "copp_robot_sample_path_3rd"))
+    status = copp_path_instance_generate_constraints(instance, limits, &constraints);
+    if (expect_ok(status, "copp_path_instance_generate_constraints"))
     {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-
-    status = copp_add_axial_velocity_limits(
-        robot,
-        0,
-        NUM_POINTS,
-        (struct CoppSliceF64){vel_max, DIM},
-        (struct CoppSliceF64){vel_min, DIM});
-    if (expect_ok(status, "copp_add_axial_velocity_limits"))
-    {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-    status = copp_add_axial_acceleration_limits(
-        robot,
-        0,
-        NUM_POINTS,
-        (struct CoppSliceF64){acc_max, DIM},
-        (struct CoppSliceF64){acc_min, DIM});
-    if (expect_ok(status, "copp_add_axial_acceleration_limits"))
-    {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-    status = copp_add_axial_jerk_limits(
-        robot,
-        0,
-        NUM_POINTS,
-        (struct CoppSliceF64){jerk_max, DIM},
-        (struct CoppSliceF64){jerk_min, DIM});
-    if (expect_ok(status, "copp_add_axial_jerk_limits"))
-    {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -163,14 +186,20 @@ int main(void)
     status = topp2_ra_default_options(&ra_options);
     if (expect_ok(status, "topp2_ra_default_options"))
     {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
-    struct Topp2Problem topp2_problem = {robot, 0, NUM_POINTS - 1, 0.0, 0.0};
+    struct Topp2Problem topp2_problem = {instance, constraints, 0, NUM_POINTS - 1, 0.0, 0.0};
     status = topp2_ra(topp2_problem, ra_options, &a_seed);
     if (expect_ok(status, "topp2_ra"))
     {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -182,6 +211,9 @@ int main(void)
     if (expect_ok(status, "copp_clarabel_default_options"))
     {
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -195,7 +227,8 @@ int main(void)
         {COPP_OBJECTIVE_KIND_THERMAL_ENERGY, 0.1, empty, empty, normalize_slice},
     };
     struct Copp3Problem problem = {
-        robot,
+        instance,
+        constraints,
         0,
         (struct CoppSliceF64){a_seed.data, a_seed.len},
         0.0,
@@ -207,11 +240,15 @@ int main(void)
         1e-10,
         objectives,
         2,
+        empty,
     };
     status = copp3_socp(problem, socp_options, &profile);
     if (expect_ok(status, "copp3_socp thermal"))
     {
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -235,6 +272,9 @@ int main(void)
     {
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -250,6 +290,9 @@ int main(void)
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -277,6 +320,9 @@ int main(void)
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -284,41 +330,243 @@ int main(void)
     assert(profile_tv.a.len == NUM_POINTS);
     assert(profile_tv.b.len == NUM_POINTS);
 
-    status = copp_robot_set_inverse_dynamics(robot, point_inverse_dynamics, NULL);
-    if (expect_ok(status, "copp_robot_set_inverse_dynamics"))
+    /*
+     * The same robot with its inverse dynamics given by a callback of the
+     * test, which computes the same tau = ddq as copp_point_mass_dynamics,
+     * tracking the same path. A limit
+     * set belongs to one robot, so this robot gets a set of its own with the
+     * same limits.
+     */
+    status = copp_robot_create(DIM, point_inverse_dynamics, NULL, &callback_robot);
+    if (expect_ok(status, "copp_robot_create callback inverse_dynamics"))
     {
         copp_profile_3rd_free(profile_tv);
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
-    status = copp3_socp(problem, socp_options, &callback_profile);
-    if (expect_ok(status, "copp3_socp callback inverse_dynamics"))
+    status = copp_robot_config(callback_robot, &callback_joints);
+    if (expect_ok(status, "copp_robot_config callback inverse_dynamics"))
     {
+        copp_robot_free(callback_robot);
         copp_profile_3rd_free(profile_tv);
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    status = copp_limit_set_create(callback_robot, &callback_limits);
+    if (expect_ok(status, "copp_limit_set_create callback inverse_dynamics"))
+    {
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    status = copp_limit_set_add_kinematic(callback_limits, callback_joints, &kinematic);
+    if (expect_ok(status, "copp_limit_set_add_kinematic callback inverse_dynamics"))
+    {
+        copp_limit_set_free(callback_limits);
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    status = copp_robot_track_path(
+        callback_robot, callback_joints, path, s_slice, &callback_instance);
+    if (expect_ok(status, "copp_robot_track_path callback inverse_dynamics"))
+    {
+        copp_limit_set_free(callback_limits);
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    status = copp_path_instance_generate_constraints(
+        callback_instance, callback_limits, &callback_constraints);
+    if (expect_ok(status, "copp_path_instance_generate_constraints callback inverse_dynamics"))
+    {
+        copp_path_instance_free(callback_instance);
+        copp_limit_set_free(callback_limits);
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    struct Copp3Problem callback_problem = problem;
+    callback_problem.instance = callback_instance;
+    callback_problem.constraints = callback_constraints;
+    status = copp3_socp(callback_problem, socp_options, &callback_profile);
+    if (expect_ok(status, "copp3_socp callback inverse_dynamics"))
+    {
+        copp_constraints_free(callback_constraints);
+        copp_path_instance_free(callback_instance);
+        copp_limit_set_free(callback_limits);
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
     assert(callback_profile.a.len == NUM_POINTS);
     assert(callback_profile.b.len == NUM_POINTS);
-    copp_profile_3rd_free(callback_profile);
+
+    /*
+     * A problem that reads the constraint rows alone has no dynamics: a torque
+     * objective is rejected, while the time objective alone still solves.
+     */
+    struct Copp3Problem rows_problem = callback_problem;
+    rows_problem.instance = NULL;
+    status = copp3_socp(rows_problem, socp_options, &rows_profile);
+    assert(status == COPP_STATUS_SOLVER_INVALID_INPUT);
+    assert(rows_profile.a.data == NULL);
+    rows_problem.objectives = tv_objectives;
+    status = copp3_socp(rows_problem, socp_options, &rows_profile);
+    assert(status == COPP_STATUS_SOLVER_INVALID_INPUT);
+    assert(rows_profile.a.data == NULL);
+    rows_problem.num_objectives = 1;
+    status = copp3_socp(rows_problem, socp_options, &rows_profile);
+    if (expect_ok(status, "copp3_socp time objective on constraint rows"))
+    {
+        copp_profile_3rd_free(callback_profile);
+        copp_constraints_free(callback_constraints);
+        copp_path_instance_free(callback_instance);
+        copp_limit_set_free(callback_limits);
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    assert(rows_profile.a.len == NUM_POINTS);
+    assert(rows_profile.b.len == NUM_POINTS);
+    copp_profile_3rd_free(rows_profile);
+
+    /*
+     * With the torque coefficients of the path instance, the rows alone give
+     * the profile of the problem that has the instance.
+     */
+    status = copp_path_instance_torque_coefficients(
+        callback_instance, 0, NUM_POINTS, &coefficients);
+    if (expect_ok(status, "copp_path_instance_torque_coefficients"))
+    {
+        copp_profile_3rd_free(callback_profile);
+        copp_constraints_free(callback_constraints);
+        copp_path_instance_free(callback_instance);
+        copp_limit_set_free(callback_limits);
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    rows_problem.objectives = objectives;
+    rows_problem.num_objectives = 2;
+    rows_problem.torque_coefficients = coefficients;
+    status = copp3_socp(rows_problem, socp_options, &coefficients_profile);
+    if (expect_ok(status, "copp3_socp torque coefficients on constraint rows"))
+    {
+        copp_torque_coefficients_free(coefficients);
+        copp_profile_3rd_free(callback_profile);
+        copp_constraints_free(callback_constraints);
+        copp_path_instance_free(callback_instance);
+        copp_limit_set_free(callback_limits);
+        copp_robot_free(callback_robot);
+        copp_profile_3rd_free(profile_tv);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    assert(coefficients_profile.a.len == NUM_POINTS);
+    assert(coefficients_profile.b.len == NUM_POINTS);
+    for (size_t k = 0; k < NUM_POINTS; ++k)
+    {
+        assert(coefficients_profile.a.data[k] == callback_profile.a.data[k]);
+        assert(coefficients_profile.b.data[k] == callback_profile.b.data[k]);
+    }
+    copp_profile_3rd_free(coefficients_profile);
 
     printf("COPP3-SOCP C smoke test passed: t_final=%.17g, len=%zu, tv.len=%zu\n",
            t_final,
            profile.a.len,
            profile_tv.a.len);
 
+    copp_torque_coefficients_free(coefficients);
+    copp_profile_3rd_free(callback_profile);
+    copp_constraints_free(callback_constraints);
+    copp_path_instance_free(callback_instance);
+    copp_limit_set_free(callback_limits);
+    copp_robot_free(callback_robot);
     copp_profile_3rd_free(profile_tv);
     copp_vec_f64_free(t_s);
     copp_profile_3rd_free(profile);
     copp_vec_f64_free(a_seed);
+    copp_constraints_free(constraints);
+    copp_path_instance_free(instance);
+    copp_limit_set_free(limits);
     copp_robot_free(robot);
     copp_path_free(path);
     return 0;

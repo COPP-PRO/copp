@@ -48,37 +48,54 @@ ObjectiveDict = (
 
 
 class Time:
-    """Time objective ``weight * integral(dt)``.
+    """Time objective ``weight * integral(dt)``, the traversal time.
 
-    Public user code should construct this as ``copp.objective.Time(...)``.
+    Parameters
+    ----------
+    weight : float
+        Weight of the objective in the weighted sum.
     """
 
-    weight: float
-    """Objective weight."""
+    @property
+    def weight(self) -> float:
+        """Return the objective weight."""
+        ...
 
-    def __init__(self, weight: float) -> None:
-        """Construct a time objective."""
+    def __init__(self, weight: float = 1.0) -> None:
         ...
 
 
 class Linear:
     """Linear objective over profile variables.
 
-    Public user code should construct this as ``copp.objective.Linear(...)``.
-    For COPP2, ``alpha`` is node-based and must have length ``problem.s_len``;
-    ``beta`` is interval-based and must have length ``problem.s_len - 1``.
-    For COPP3, both ``alpha`` and ``beta`` are node-based and must have length
-    ``problem.s_len``.
+    In COPP2, ``alpha`` is node-based with length ``s_len``, while ``beta`` is
+    interval-based with length ``s_len - 1``. In COPP3, both arrays are
+    node-based with length ``s_len``. The solver checks the lengths.
+
+    Parameters
+    ----------
+    weight : float
+        Weight of the objective in the weighted sum.
+    alpha : ArrayLike
+        Coefficients of ``a``.
+    beta : ArrayLike
+        Coefficients of ``b``.
     """
 
-    weight: float
-    """Objective weight."""
+    @property
+    def weight(self) -> float:
+        """Return the objective weight."""
+        ...
 
-    alpha: NDArray[np.float64]
-    """Node-based coefficient for ``a``."""
+    @property
+    def alpha(self) -> NDArray[np.float64]:
+        """Return the coefficients of ``a``."""
+        ...
 
-    beta: NDArray[np.float64]
-    """Interval-based coefficient for ``b`` in COPP2."""
+    @property
+    def beta(self) -> NDArray[np.float64]:
+        """Return the coefficients of ``b``."""
+        ...
 
     def __init__(
         self,
@@ -86,46 +103,71 @@ class Linear:
         alpha: ArrayLike,
         beta: ArrayLike,
     ) -> None:
-        """Construct a linear objective."""
         ...
 
 
 class ThermalEnergy:
-    """Thermal-energy objective using the robot inverse-dynamics model.
+    """Thermal-energy objective of the joint torques.
 
-    Public user code should construct this as
-    ``copp.objective.ThermalEnergy(...)``.
+    The torques come from the inverse dynamics of the robot, so build the
+    problem on a path instance whose robot has inverse dynamics, or pass
+    ``torque_coefficients``. Each torque is multiplied by its entry of
+    ``normalize`` before squaring.
+
+    Parameters
+    ----------
+    weight : float
+        Weight of the objective in the weighted sum.
+    normalize : ArrayLike
+        Per-axis torque normalization with length ``robot.dim``.
     """
 
-    weight: float
-    """Objective weight."""
+    @property
+    def weight(self) -> float:
+        """Return the objective weight."""
+        ...
 
-    normalize: NDArray[np.float64]
-    """Per-axis torque normalization vector with length ``robot.dim``."""
+    @property
+    def normalize(self) -> NDArray[np.float64]:
+        """Return the per-axis torque normalization, of length ``robot.dim``."""
+        ...
 
     def __init__(self, weight: float, normalize: ArrayLike) -> None:
-        """Construct a thermal-energy objective."""
         ...
 
 
 class TotalVariationTorque:
     """Total-variation torque objective.
 
-    Public user code should construct this as
-    ``copp.objective.TotalVariationTorque(...)``.
-    This objective is supported by COPP2-SOCP and COPP3-SOCP.
+    The sum over the axes and the stations of the absolute torque change
+    between neighboring stations, each multiplied by its entry of
+    ``normalize``. COPP2-SOCP and COPP3-SOCP minimize it exactly. Solvers that
+    approximate it or do not support it say so in their own documentation.
+
+    Parameters
+    ----------
+    weight : float
+        Weight of the objective in the weighted sum.
+    normalize : ArrayLike
+        Per-axis torque normalization with length ``robot.dim``.
     """
 
-    weight: float
-    """Objective weight."""
-
-    normalize: NDArray[np.float64]
-    """Per-axis torque normalization vector with length ``robot.dim``."""
-
-    def __init__(self, weight: float, normalize: ArrayLike) -> None:
-        """Construct a total-variation torque objective."""
+    @property
+    def weight(self) -> float:
+        """Return the objective weight."""
         ...
 
+    @property
+    def normalize(self) -> NDArray[np.float64]:
+        """Return the per-axis torque normalization, of length ``robot.dim``."""
+        ...
+
+    def __init__(self, weight: float, normalize: ArrayLike) -> None:
+        ...
+
+
+Objective = Time | Linear | ThermalEnergy | TotalVariationTorque
+"""An objective object of ``copp.objective``."""
 
 ObjectiveLike = (
     Time

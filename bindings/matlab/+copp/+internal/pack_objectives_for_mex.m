@@ -30,11 +30,7 @@ weights = zeros(1, count);
 alpha_lengths = zeros(1, count);
 beta_lengths = zeros(1, count);
 normalize_lengths = zeros(1, count);
-alpha_data = zeros(0, 1);
-beta_data = zeros(0, 1);
-normalize_data = zeros(0, 1);
 normalized_items = cell(1, count);
-kind_names = strings(1, count);
 
 for i = 1:count
     objective = normalize_objective(items{i}, i);
@@ -44,16 +40,33 @@ for i = 1:count
     alpha_lengths(i) = numel(objective.alpha);
     beta_lengths(i) = numel(objective.beta);
     normalize_lengths(i) = numel(objective.normalize);
-    alpha_data = [alpha_data; objective.alpha]; %#ok<AGROW>
-    beta_data = [beta_data; objective.beta]; %#ok<AGROW>
-    normalize_data = [normalize_data; objective.normalize]; %#ok<AGROW>
     normalized_items{i} = objective;
-    kind_names(i) = objective.kind;
+end
+
+alpha_data = zeros(sum(alpha_lengths), 1);
+beta_data = zeros(sum(beta_lengths), 1);
+normalize_data = zeros(sum(normalize_lengths), 1);
+alpha_offset = 0;
+beta_offset = 0;
+normalize_offset = 0;
+for i = 1:count
+    objective = normalized_items{i};
+    if alpha_lengths(i) > 0
+        alpha_data(alpha_offset + (1:alpha_lengths(i))) = objective.alpha;
+        alpha_offset = alpha_offset + alpha_lengths(i);
+    end
+    if beta_lengths(i) > 0
+        beta_data(beta_offset + (1:beta_lengths(i))) = objective.beta;
+        beta_offset = beta_offset + beta_lengths(i);
+    end
+    if normalize_lengths(i) > 0
+        normalize_data(normalize_offset + (1:normalize_lengths(i))) = objective.normalize;
+        normalize_offset = normalize_offset + normalize_lengths(i);
+    end
 end
 
 packed = struct();
 packed.objectives = normalized_items;
-packed.kind_names = kind_names;
 packed.kinds = kinds;
 packed.weights = weights;
 packed.alpha_lengths = alpha_lengths;

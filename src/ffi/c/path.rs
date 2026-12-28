@@ -1,9 +1,13 @@
-//! C ABI wrappers for path construction, evaluation, and robot sampling.
+//! C ABI wrappers for path construction and evaluation.
 
-use crate::ffi::c::core::status::{clear_last_error, panic_to_status};
+use crate::ffi::c::core::borrow::{AtomicBorrow, ReadBorrowGuard};
+use crate::ffi::c::core::status::{
+    current_last_error_message_lossy, panic_to_status, set_last_error_message,
+};
+use crate::ffi::c::core::types::{check_distinct_outs, check_distinct_pair, checked_out_ptr};
 use crate::ffi::c::{
-    CoppMatrixF64, CoppMatrixViewF64, CoppRobot, CoppSliceF64, CoppSliceUsize, CoppStatus,
-    CoppVecF64, CoppVecUsize,
+    CoppMatrixF64, CoppMatrixViewF64, CoppSliceF64, CoppSliceUsize, CoppStatus, CoppVecF64,
+    CoppVecUsize,
 };
 use crate::path::{
     Jet3, OutOfRangeMode, Parametrization, Path, PathEvaluator2nd, PathEvaluator3rd,
@@ -11,23 +15,139 @@ use crate::path::{
 };
 use nalgebra::DMatrix;
 use std::{
+    cell::{RefCell, UnsafeCell},
     ffi::c_void,
+    ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::Mutex,
+    sync::{Arc, Mutex, TryLockError},
 };
+
+thread_local! {
+    static CALLBACK_FAILURE: RefCell<Option<(CoppStatus, String)>> = const { RefCell::new(None) };
+}
+
+/// Record the status of a failed C callback, so that the call that ran it
+/// reports this status instead of the generic error it caused.
+pub(crate) fn record_callback_failure(status: CoppStatus) -> String {
+    let detail = current_last_error_message_lossy()
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| status.message().to_string_lossy().into_owned());
+    let _ = CALLBACK_FAILURE.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some((status, detail.clone()));
+        }
+    });
+    detail
+}
+
+fn take_callback_failure() -> Option<(CoppStatus, String)> {
+    CALLBACK_FAILURE
+        .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+        .ok()
+        .flatten()
+}
+
+fn restore_callback_failure(previous: Option<(CoppStatus, String)>) {
+    let _ = CALLBACK_FAILURE.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = previous;
+        }
+    });
+}
+
+/// Run `run`, which may call C callbacks, and map its error.
+///
+/// When a callback failed during `run`, the error is reported with the status
+/// and message of that callback; otherwise `map_error` converts it.
+pub(crate) fn with_callback_scope<T, E>(
+    run: impl FnOnce() -> Result<T, E>,
+    map_error: impl FnOnce(E) -> CoppStatus,
+) -> Result<T, CoppStatus> {
+    let previous = take_callback_failure();
+    let outcome = run();
+    let callback_failure = take_callback_failure();
+    restore_callback_failure(previous);
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if let Some((status, detail)) = callback_failure {
+                set_last_error_message(status, detail);
+                Err(status)
+            } else {
+                Err(map_error(error))
+            }
+        }
+    }
+}
+
+fn resize_scratch_buffer<T: Clone>(
+    vec: &mut Vec<T>,
+    new_len: usize,
+    fill: T,
+) -> Result<(), crate::diag::PathError> {
+    if new_len > vec.len() {
+        vec.try_reserve(new_len - vec.len())
+            .map_err(|_| crate::diag::PathError::EvaluatorError {
+                message: format!("failed to allocate path callback scratch buffer of length {new_len}"),
+            })?;
+    }
+    vec.resize(new_len, fill);
+    Ok(())
+}
 
 /// Opaque C handle for a library-owned `Path`.
 ///
-/// Create with `copp_path_from_waypoints_interpolating`,
+/// Create with `copp_path_from_line_segment`, `copp_path_from_polyline_legs`,
+/// `copp_path_from_waypoints_interpolating`,
 /// `copp_path_from_waypoints_fitting`, `copp_path_from_parametric`,
 /// `copp_path_from_evaluator_2nd`, or `copp_path_from_evaluator_3rd` and
 /// release exactly once with `copp_path_free`. C callers must not inspect or
 /// allocate this type directly.
+///
+/// A path instance created by `copp_robot_track_path` shares the path, so the
+/// handle can be freed while such instances are still in use.
 pub struct CoppPath;
 
+// The path is shared with the path instances that track it, so freeing the
+// handle never invalidates an instance.
 struct CoppPathInner {
-    path: Path,
+    borrows: AtomicBorrow,
+    path: UnsafeCell<Arc<Path>>,
+}
+
+impl CoppPathInner {
+    #[inline]
+    fn new(path: Path) -> Self {
+        Self {
+            borrows: AtomicBorrow::new(),
+            path: UnsafeCell::new(Arc::new(path)),
+        }
+    }
+}
+
+pub(crate) struct CoppPathReadGuard<'a> {
+    path: *const Arc<Path>,
+    _guard: ReadBorrowGuard<'a>,
+}
+
+impl CoppPathReadGuard<'_> {
+    /// Share the path, for a path instance that tracks it.
+    pub(crate) fn shared(&self) -> Arc<Path> {
+        // SAFETY: Same borrow as `deref`.
+        Arc::clone(unsafe { &*self.path })
+    }
+}
+
+impl Deref for CoppPathReadGuard<'_> {
+    type Target = Path;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `_guard` holds a shared borrow token on `AtomicBorrow`, so
+        // no exclusive borrow or deallocation can occur while `self` is alive.
+        unsafe { &*self.path }
+    }
 }
 
 /// C-compatible third-order automatic-differentiation scalar.
@@ -141,8 +261,9 @@ struct CoppParametricPathEvaluator {
 }
 
 // SAFETY: Calls into the C callback are serialized by `scratch`. The callback
-// and `user_data` must remain valid until `copp_path_free`; any concurrent
-// access to the pointed-to user data outside COPP is the caller's responsibility.
+// and `user_data` must remain valid until the path is released (its handle and
+// every path instance that tracks it); any concurrent access to the
+// pointed-to user data outside COPP is the caller's responsibility.
 unsafe impl Send for CoppParametricPathEvaluator {}
 // SAFETY: Same reasoning as `Send`; shared evaluator references serialize
 // callback calls before touching the opaque C user data.
@@ -155,7 +276,9 @@ impl CoppParametricPathEvaluator {
         s: &[f64],
         buffers: &[&[f64]],
     ) -> Result<(), crate::diag::PathError> {
-        let expected = self.dim * s.len();
+        let Some(expected) = self.dim.checked_mul(s.len()) else {
+            return Err(crate::diag::PathError::DimensionMismatch);
+        };
         if buffers.iter().any(|buffer| buffer.len() != expected) {
             return Err(crate::diag::PathError::DimensionMismatch);
         }
@@ -163,10 +286,18 @@ impl CoppParametricPathEvaluator {
     }
 
     #[inline(always)]
-    fn scratch(&self) -> std::sync::MutexGuard<'_, CallbackScratch> {
-        self.scratch
-            .lock()
-            .unwrap_or_else(|_| std::panic::panic_any(CoppStatus::Panic))
+    fn try_scratch(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, CallbackScratch>, crate::diag::PathError> {
+        match self.scratch.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(crate::diag::PathError::EvaluatorError {
+                message: "reentrant or concurrent path callback invocation".to_string(),
+            }),
+            Err(TryLockError::Poisoned(_)) => Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback scratch state is poisoned".to_string(),
+            }),
+        }
     }
 
     fn evaluate_common(
@@ -178,36 +309,55 @@ impl CoppParametricPathEvaluator {
         mut dddq: Option<&mut [f64]>,
     ) -> Result<(), crate::diag::PathError> {
         {
-            let mut buffers = Vec::with_capacity(4);
-            buffers.push(&*q);
+            let mut buffers: [&[f64]; 4] = [&*q, &[], &[], &[]];
+            let mut count = 1usize;
             if let Some(buffer) = dq.as_deref() {
-                buffers.push(buffer);
+                buffers[count] = buffer;
+                count += 1;
             }
             if let Some(buffer) = ddq.as_deref() {
-                buffers.push(buffer);
+                buffers[count] = buffer;
+                count += 1;
             }
             if let Some(buffer) = dddq.as_deref() {
-                buffers.push(buffer);
+                buffers[count] = buffer;
+                count += 1;
             }
-            self.check_output_len(s, &buffers)?;
+            self.check_output_len(s, &buffers[..count])?;
         }
 
-        let mut scratch = self.scratch();
-        scratch.q_jet.resize(self.dim, CoppJet3::default());
+        let mut scratch = self.try_scratch()?;
+        resize_scratch_buffer(&mut scratch.q_jet, self.dim, CoppJet3::default())?;
 
         for (col, &s_value) in s.iter().enumerate() {
+            scratch.q_jet.fill(CoppJet3 {
+                v: f64::NAN,
+                d1: f64::NAN,
+                d2: f64::NAN,
+                d3: f64::NAN,
+            });
             let seed = CoppJet3::from(Jet3::seed(s_value));
-            // SAFETY: The C ABI contract requires the callback to remain valid
-            // until `copp_path_free` and to write exactly `dim` `CoppJet3`
-            // values into `q`.
-            let status = unsafe {
-                (self.evaluate)(self.user_data, self.dim, seed, scratch.q_jet.as_mut_ptr())
+            let status = {
+                // SAFETY: The C ABI contract requires the callback to remain valid
+                // until `copp_path_free` and to write exactly `dim` `CoppJet3`
+                // values into `q`.
+                unsafe {
+                    (self.evaluate)(self.user_data, self.dim, seed, scratch.q_jet.as_mut_ptr())
+                }
             };
             CoppCallbackPathEvaluator2nd::callback_status(status)?;
 
-            for row in 0..self.dim {
+            for (row, &jet) in scratch.q_jet.iter().enumerate().take(self.dim) {
+                if !jet.v.is_finite()
+                    || (dq.is_some() && !jet.d1.is_finite())
+                    || (ddq.is_some() && !jet.d2.is_finite())
+                    || (dddq.is_some() && !jet.d3.is_finite())
+                {
+                    return Err(crate::diag::PathError::EvaluatorError {
+                        message: "parametric path callback returned non-finite coordinates or derivatives".to_owned(),
+                    });
+                }
                 let idx = row + col * self.dim;
-                let jet = scratch.q_jet[row];
                 q[idx] = jet.v;
                 if let Some(buffer) = dq.as_deref_mut() {
                     buffer[idx] = jet.d1;
@@ -275,9 +425,10 @@ struct CoppCallbackPathEvaluator2nd {
 }
 
 // SAFETY: Calls into the C callback are serialized by `scratch`. The C ABI
-// contract requires the callback and `user_data` to remain valid until
-// `copp_path_free`; concurrent use of the pointed-to user data outside COPP
-// is still the caller's responsibility.
+// contract requires the callback and `user_data` to remain valid until the
+// path is released (its handle and every path instance that tracks it);
+// concurrent use of the pointed-to user data outside COPP is still the
+// caller's responsibility.
 unsafe impl Send for CoppCallbackPathEvaluator2nd {}
 // SAFETY: Same reasoning as `Send`; shared references serialize callback calls
 // before touching the opaque C user data.
@@ -290,7 +441,10 @@ impl CoppCallbackPathEvaluator2nd {
         s: &[f64],
         buffers: &[&[f64]],
     ) -> Result<(), crate::diag::PathError> {
-        let expected = self.dim * s.len();
+        let expected = self
+            .dim
+            .checked_mul(s.len())
+            .ok_or(crate::diag::PathError::DimensionMismatch)?;
         if buffers.iter().any(|buffer| buffer.len() != expected) {
             return Err(crate::diag::PathError::DimensionMismatch);
         }
@@ -298,10 +452,18 @@ impl CoppCallbackPathEvaluator2nd {
     }
 
     #[inline(always)]
-    fn scratch(&self) -> std::sync::MutexGuard<'_, CallbackScratch> {
-        self.scratch
-            .lock()
-            .unwrap_or_else(|_| std::panic::panic_any(CoppStatus::Panic))
+    fn try_scratch(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, CallbackScratch>, crate::diag::PathError> {
+        match self.scratch.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(crate::diag::PathError::EvaluatorError {
+                message: "reentrant or concurrent path callback invocation".to_string(),
+            }),
+            Err(TryLockError::Poisoned(_)) => Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback scratch state is poisoned".to_string(),
+            }),
+        }
     }
 
     #[inline(always)]
@@ -309,7 +471,8 @@ impl CoppCallbackPathEvaluator2nd {
         if status == CoppStatus::Ok {
             Ok(())
         } else {
-            std::panic::panic_any(status)
+            let detail = record_callback_failure(status);
+            Err(crate::diag::PathError::EvaluatorError { message: detail })
         }
     }
 }
@@ -322,23 +485,34 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator2nd {
 
     fn evaluate_q(&self, s: &[f64], q: &mut [f64]) -> Result<(), crate::diag::PathError> {
         self.check_output_len(s, &[q])?;
-        let mut scratch = self.scratch();
-        scratch.dq.resize(q.len(), 0.0);
-        scratch.ddq.resize(q.len(), 0.0);
-        // SAFETY: The C ABI contract requires the callback to remain valid
-        // until `copp_path_free` and to write exactly the provided buffers.
-        let status = unsafe {
-            (self.evaluate_2nd)(
-                self.user_data,
-                self.dim,
-                s.len(),
-                s.as_ptr(),
-                q.as_mut_ptr(),
-                scratch.dq.as_mut_ptr(),
-                scratch.ddq.as_mut_ptr(),
-            )
+        let mut scratch = self.try_scratch()?;
+        resize_scratch_buffer(&mut scratch.dq, q.len(), f64::NAN)?;
+        resize_scratch_buffer(&mut scratch.ddq, q.len(), f64::NAN)?;
+        q.fill(f64::NAN);
+        scratch.dq.fill(f64::NAN);
+        scratch.ddq.fill(f64::NAN);
+        let status = {
+            // SAFETY: The C ABI contract requires the callback to remain valid
+            // until `copp_path_free` and to write exactly the provided buffers.
+            unsafe {
+                (self.evaluate_2nd)(
+                    self.user_data,
+                    self.dim,
+                    s.len(),
+                    s.as_ptr(),
+                    q.as_mut_ptr(),
+                    scratch.dq.as_mut_ptr(),
+                    scratch.ddq.as_mut_ptr(),
+                )
+            }
         };
-        Self::callback_status(status)
+        Self::callback_status(status)?;
+        if q.iter().any(|v| !v.is_finite()) {
+            return Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback returned non-finite coordinates".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn evaluate_up_to_2nd(
@@ -349,21 +523,32 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator2nd {
         ddq: &mut [f64],
     ) -> Result<(), crate::diag::PathError> {
         self.check_output_len(s, &[q, dq, ddq])?;
-        let _scratch = self.scratch();
-        // SAFETY: The C ABI contract requires the callback to remain valid
-        // until `copp_path_free` and to write exactly the provided buffers.
-        let status = unsafe {
-            (self.evaluate_2nd)(
-                self.user_data,
-                self.dim,
-                s.len(),
-                s.as_ptr(),
-                q.as_mut_ptr(),
-                dq.as_mut_ptr(),
-                ddq.as_mut_ptr(),
-            )
+        let _scratch = self.try_scratch()?;
+        q.fill(f64::NAN);
+        dq.fill(f64::NAN);
+        ddq.fill(f64::NAN);
+        let status = {
+            // SAFETY: The C ABI contract requires the callback to remain valid
+            // until `copp_path_free` and to write exactly the provided buffers.
+            unsafe {
+                (self.evaluate_2nd)(
+                    self.user_data,
+                    self.dim,
+                    s.len(),
+                    s.as_ptr(),
+                    q.as_mut_ptr(),
+                    dq.as_mut_ptr(),
+                    ddq.as_mut_ptr(),
+                )
+            }
         };
-        Self::callback_status(status)
+        Self::callback_status(status)?;
+        if [q, dq, ddq].iter().any(|buf| buf.iter().any(|v| !v.is_finite())) {
+            return Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback returned non-finite coordinates or derivatives".to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -397,7 +582,10 @@ impl CoppCallbackPathEvaluator3rd {
         s: &[f64],
         buffers: &[&[f64]],
     ) -> Result<(), crate::diag::PathError> {
-        let expected = self.dim * s.len();
+        let expected = self
+            .dim
+            .checked_mul(s.len())
+            .ok_or(crate::diag::PathError::DimensionMismatch)?;
         if buffers.iter().any(|buffer| buffer.len() != expected) {
             return Err(crate::diag::PathError::DimensionMismatch);
         }
@@ -405,10 +593,18 @@ impl CoppCallbackPathEvaluator3rd {
     }
 
     #[inline(always)]
-    fn scratch(&self) -> std::sync::MutexGuard<'_, CallbackScratch> {
-        self.scratch
-            .lock()
-            .unwrap_or_else(|_| std::panic::panic_any(CoppStatus::Panic))
+    fn try_scratch(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, CallbackScratch>, crate::diag::PathError> {
+        match self.scratch.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(crate::diag::PathError::EvaluatorError {
+                message: "reentrant or concurrent path callback invocation".to_string(),
+            }),
+            Err(TryLockError::Poisoned(_)) => Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback scratch state is poisoned".to_string(),
+            }),
+        }
     }
 }
 
@@ -420,9 +616,12 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator3rd {
 
     fn evaluate_q(&self, s: &[f64], q: &mut [f64]) -> Result<(), crate::diag::PathError> {
         self.check_output_len(s, &[q])?;
-        let mut scratch = self.scratch();
-        scratch.dq.resize(q.len(), 0.0);
-        scratch.ddq.resize(q.len(), 0.0);
+        let mut scratch = self.try_scratch()?;
+        resize_scratch_buffer(&mut scratch.dq, q.len(), f64::NAN)?;
+        resize_scratch_buffer(&mut scratch.ddq, q.len(), f64::NAN)?;
+        q.fill(f64::NAN);
+        scratch.dq.fill(f64::NAN);
+        scratch.ddq.fill(f64::NAN);
         let status = if let Some(evaluate_2nd) = self.evaluate_2nd {
             // SAFETY: The C ABI contract requires the callback to remain valid
             // until `copp_path_free` and to write exactly the provided buffers.
@@ -438,7 +637,8 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator3rd {
                 )
             }
         } else {
-            scratch.dddq.resize(q.len(), 0.0);
+            resize_scratch_buffer(&mut scratch.dddq, q.len(), f64::NAN)?;
+            scratch.dddq.fill(f64::NAN);
             // SAFETY: Same callback contract as above; derivative buffers are
             // temporary because the caller only requested position.
             unsafe {
@@ -454,7 +654,13 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator3rd {
                 )
             }
         };
-        CoppCallbackPathEvaluator2nd::callback_status(status)
+        CoppCallbackPathEvaluator2nd::callback_status(status)?;
+        if q.iter().any(|v| !v.is_finite()) {
+            return Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback returned non-finite coordinates".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn evaluate_up_to_2nd(
@@ -465,7 +671,10 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator3rd {
         ddq: &mut [f64],
     ) -> Result<(), crate::diag::PathError> {
         self.check_output_len(s, &[q, dq, ddq])?;
-        let mut scratch = self.scratch();
+        let mut scratch = self.try_scratch()?;
+        q.fill(f64::NAN);
+        dq.fill(f64::NAN);
+        ddq.fill(f64::NAN);
         let status = if let Some(evaluate_2nd) = self.evaluate_2nd {
             // SAFETY: The C ABI contract requires the callback to remain valid
             // until `copp_path_free` and to write exactly the provided buffers.
@@ -481,7 +690,8 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator3rd {
                 )
             }
         } else {
-            scratch.dddq.resize(q.len(), 0.0);
+            resize_scratch_buffer(&mut scratch.dddq, q.len(), f64::NAN)?;
+            scratch.dddq.fill(f64::NAN);
             // SAFETY: Same callback contract as above; `dddq` is a temporary
             // buffer because the caller only requested derivatives up to 2nd.
             unsafe {
@@ -497,7 +707,13 @@ impl PathEvaluator2nd for CoppCallbackPathEvaluator3rd {
                 )
             }
         };
-        CoppCallbackPathEvaluator2nd::callback_status(status)
+        CoppCallbackPathEvaluator2nd::callback_status(status)?;
+        if [q, dq, ddq].iter().any(|buf| buf.iter().any(|v| !v.is_finite())) {
+            return Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback returned non-finite coordinates or derivatives".to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -511,33 +727,51 @@ impl PathEvaluator3rd for CoppCallbackPathEvaluator3rd {
         dddq: &mut [f64],
     ) -> Result<(), crate::diag::PathError> {
         self.check_output_len(s, &[q, dq, ddq, dddq])?;
-        let _scratch = self.scratch();
-        // SAFETY: The C ABI contract requires the callback to remain valid
-        // until `copp_path_free` and to write exactly the provided buffers.
-        let status = unsafe {
-            (self.evaluate_3rd)(
-                self.user_data,
-                self.dim,
-                s.len(),
-                s.as_ptr(),
-                q.as_mut_ptr(),
-                dq.as_mut_ptr(),
-                ddq.as_mut_ptr(),
-                dddq.as_mut_ptr(),
-            )
+        let _scratch = self.try_scratch()?;
+        q.fill(f64::NAN);
+        dq.fill(f64::NAN);
+        ddq.fill(f64::NAN);
+        dddq.fill(f64::NAN);
+        let status = {
+            // SAFETY: The C ABI contract requires the callback to remain valid
+            // until `copp_path_free` and to write exactly the provided buffers.
+            unsafe {
+                (self.evaluate_3rd)(
+                    self.user_data,
+                    self.dim,
+                    s.len(),
+                    s.as_ptr(),
+                    q.as_mut_ptr(),
+                    dq.as_mut_ptr(),
+                    ddq.as_mut_ptr(),
+                    dddq.as_mut_ptr(),
+                )
+            }
         };
-        CoppCallbackPathEvaluator2nd::callback_status(status)
+        CoppCallbackPathEvaluator2nd::callback_status(status)?;
+        if [q, dq, ddq, dddq]
+            .iter()
+            .any(|buf| buf.iter().any(|v| !v.is_finite()))
+        {
+            return Err(crate::diag::PathError::EvaluatorError {
+                message: "path callback returned non-finite coordinates or derivatives".to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
 /// C ABI path out-of-range behavior.
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoppPathOutOfRangeMode {
+pub struct CoppPathOutOfRangeMode(pub i32);
+
+#[allow(non_upper_case_globals)]
+impl CoppPathOutOfRangeMode {
     /// Return an error when a query parameter is outside `[s_min, s_max]`.
-    Error = 0,
+    pub const Error: Self = Self(0);
     /// Clamp query parameters into `[s_min, s_max]`.
-    Clamp = 1,
+    pub const Clamp: Self = Self(1);
 }
 
 impl TryFrom<CoppPathOutOfRangeMode> for OutOfRangeMode {
@@ -547,6 +781,16 @@ impl TryFrom<CoppPathOutOfRangeMode> for OutOfRangeMode {
         match mode {
             CoppPathOutOfRangeMode::Error => Ok(Self::Error),
             CoppPathOutOfRangeMode::Clamp => Ok(Self::Clamp),
+            other => {
+                set_last_error_message(
+                    CoppStatus::InvalidArgument,
+                    format!(
+                        "out_of_range_mode = {} is not a valid CoppPathOutOfRangeMode value",
+                        other.0
+                    ),
+                );
+                Err(CoppStatus::InvalidArgument)
+            }
         }
     }
 }
@@ -561,11 +805,14 @@ impl From<OutOfRangeMode> for CoppPathOutOfRangeMode {
 }
 
 /// C ABI waypoint-spline parametrization.
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoppPathParametrization {
+pub struct CoppPathParametrization(pub i32);
+
+#[allow(non_upper_case_globals)]
+impl CoppPathParametrization {
     /// Uniform parameter spacing between waypoints.
-    Uniform = 0,
+    pub const Uniform: Self = Self(0);
 }
 
 impl TryFrom<CoppPathParametrization> for Parametrization {
@@ -574,16 +821,33 @@ impl TryFrom<CoppPathParametrization> for Parametrization {
     fn try_from(parametrization: CoppPathParametrization) -> Result<Self, Self::Error> {
         match parametrization {
             CoppPathParametrization::Uniform => Ok(Self::Uniform),
+            other => {
+                set_last_error_message(
+                    CoppStatus::InvalidArgument,
+                    format!(
+                        "parametrization = {} is not a valid CoppPathParametrization value",
+                        other.0
+                    ),
+                );
+                Err(CoppStatus::InvalidArgument)
+            }
         }
     }
 }
 
 /// Options for waypoint spline path construction.
 ///
-/// `start_state` and `end_state` are optional matrix views of shape
-/// `dim x ((order - 1) / 2)`. Use an empty matrix view (`data = NULL`,
-/// `rows = cols = 0`), such as `COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(NULL, 0, 0)`
-/// from C, for zero boundary derivatives.
+/// `start_state` and `end_state` are optional matrix views of shape `dim x m`
+/// with `m = (order - 1) / 2`. They set the derivatives of the path at `s_min`
+/// and `s_max`. Column `r` (0-based) stores the `(r + 1)`-th derivative with
+/// respect to `s`, multiplied by `h^(r+1) / (r+1)!`, where
+/// `h = (s_max - s_min) / (n_points - 1)` is the parameter step between
+/// adjacent waypoints. For order 5, column 0 is `h * dq/ds` and column 1 is
+/// `h^2 / 2 * d^2q/ds^2`.
+///
+/// Use an empty matrix view (`data = NULL`, `rows = cols = 0`), such as
+/// `COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(NULL, 0, 0)` from C, for zero boundary
+/// derivatives.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CoppPathOptions {
@@ -597,9 +861,11 @@ pub struct CoppPathOptions {
     pub out_of_range_mode: CoppPathOutOfRangeMode,
     /// Waypoint parametrization mode.
     pub parametrization: CoppPathParametrization,
-    /// Boundary derivatives at `s_min`, or empty for zero boundary derivatives.
+    /// Scaled boundary derivatives at `s_min`, or empty for zero boundary
+    /// derivatives. See `CoppPathOptions` for the scaling.
     pub start_state: CoppMatrixViewF64,
-    /// Boundary derivatives at `s_max`, or empty for zero boundary derivatives.
+    /// Scaled boundary derivatives at `s_max`, or empty for zero boundary
+    /// derivatives. See `CoppPathOptions` for the scaling.
     pub end_state: CoppMatrixViewF64,
 }
 
@@ -746,14 +1012,24 @@ impl CoppSmoothingOptions {
         // SAFETY: Same input-slice contract as above.
         let parameters = unsafe { self.parameters.as_slice()? };
 
+        fn clone_fallible<T: Copy>(slice: &[T]) -> Result<Vec<T>, CoppStatus> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(slice.len())
+                .map_err(|_| CoppStatus::AllocationFailed)?;
+            out.extend_from_slice(slice);
+            Ok(out)
+        }
+
         Ok(SmoothingConfig {
             tolerance: if tolerance_per_axis.is_empty() {
                 SmoothingTolerance::Uniform(self.tolerance)
             } else {
-                SmoothingTolerance::PerAxis(tolerance_per_axis.to_vec())
+                SmoothingTolerance::PerAxis(clone_fallible(tolerance_per_axis)?)
             },
-            axes: (!axes.is_empty()).then(|| axes.to_vec()),
-            parameters: (!parameters.is_empty()).then(|| parameters.to_vec()),
+            axes: (!axes.is_empty()).then(|| clone_fallible(axes)).transpose()?,
+            parameters: (!parameters.is_empty())
+                .then(|| clone_fallible(parameters))
+                .transpose()?,
             max_refinements: self.max_refinements,
             max_segments: self.max_segments,
             out_of_range_mode: self.out_of_range_mode.try_into()?,
@@ -832,23 +1108,34 @@ impl CoppSmoothingReport {
 }
 
 impl CoppPath {
-    /// Borrow the wrapped path.
-    pub(crate) unsafe fn path<'a>(path: *const Self) -> Option<&'a Path> {
+    /// Borrow the wrapped path with shared access.
+    pub(crate) unsafe fn path<'a>(path: *const Self) -> Result<CoppPathReadGuard<'a>, CoppStatus> {
         if path.is_null() {
-            return None;
+            return Err(CoppStatus::NullPointer);
+        }
+        let inner_ptr = path.cast::<CoppPathInner>();
+        if !inner_ptr.is_aligned() {
+            set_last_error_message(CoppStatus::InvalidArgument, "`path` pointer is not aligned");
+            return Err(CoppStatus::InvalidArgument);
         }
 
-        // SAFETY: Non-null `CoppPath` handles returned by this module are
+        // SAFETY: Non-null, aligned `CoppPath` handles returned by this module are
         // pointers to `CoppPathInner` cast to the public opaque handle type.
-        let inner = unsafe { &*(path.cast::<CoppPathInner>()) };
-        Some(&inner.path)
+        let inner = unsafe { &*inner_ptr };
+        let guard = inner.borrows.try_read("CoppPath")?;
+        Ok(CoppPathReadGuard {
+            path: inner.path.get().cast_const(),
+            _guard: guard,
+        })
     }
 }
 
-/// Write default waypoint spline options into `out_options`.
+/// Write default waypoint spline options for the parameter range
+/// `[s_min, s_max]` into `out_options`.
 ///
-/// Defaults are quintic order 5, uniform parametrization, zero boundary
-/// derivatives, and out-of-range errors.
+/// `s_min` and `s_max` are stored as given; the path constructors that take
+/// the options check the range. The other defaults are quintic order 5,
+/// uniform parametrization, zero boundary derivatives, and out-of-range errors.
 ///
 /// # Safety
 /// `out_options` must be valid for one `CoppPathOptions` write.
@@ -859,15 +1146,15 @@ pub unsafe extern "C" fn copp_path_default_options(
     out_options: *mut CoppPathOptions,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_options.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_options = match checked_out_ptr(out_options) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
 
     match catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `out_options` was checked for null above and is expected to
-        // be valid for one write by the C ABI contract.
+        // SAFETY: `out_options` was validated via `checked_out_ptr` above.
         unsafe {
-            out_options.write(CoppPathOptions::default_for_range(s_min, s_max));
+            out_options.as_ptr().write(CoppPathOptions::default_for_range(s_min, s_max));
         }
         CoppStatus::Ok
     })) {
@@ -876,12 +1163,110 @@ pub unsafe extern "C" fn copp_path_default_options(
     }
 }
 
+/// Build an exact straight path from `start` to `end` over `[s_min, s_max]`.
+/// Use distinct finite points of the same positive dimension and a finite,
+/// increasing parameter interval. Release the result with `copp_path_free`.
+///
+/// # Safety
+/// The slices must be readable during the call. `out_path` must point to a
+/// writable pointer separate from the inputs. It receives null on failure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn copp_path_from_line_segment(
+    start: CoppSliceF64,
+    end: CoppSliceF64,
+    s_min: f64,
+    s_max: f64,
+    out_of_range_mode: CoppPathOutOfRangeMode,
+    out_path: *mut *mut CoppPath,
+) -> CoppStatus {
+    crate::ffi::c::core::status::clear_last_error();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let out = checked_out_ptr(out_path)?;
+        // SAFETY: Checked above. The caller supplies a separate writable slot.
+        unsafe { out.as_ptr().write(ptr::null_mut()) };
+        check_line_storage(start.len, 1)?;
+        // SAFETY: The caller keeps both input arrays readable throughout the call.
+        let (start, end) = unsafe { (start.as_slice()?, end.as_slice()?) };
+        let path = Path::from_line_segment(start, end, s_min, s_max, out_of_range_mode.try_into()?)
+            .map_err(|error| CoppStatus::from(&error))?;
+        let path = Box::new(CoppPathInner::new(path));
+        // SAFETY: The same slot now takes ownership of the handle.
+        unsafe { out.as_ptr().write(Box::into_raw(path).cast()) };
+        Ok(CoppStatus::Ok)
+    })) {
+        Ok(Ok(status)) | Ok(Err(status)) => status.into_ffi_status(),
+        Err(payload) => panic_to_status(payload).into_ffi_status(),
+    }
+}
+
+// Bound the combined storage for all legs before the path constructor allocates
+// its list and the coordinate vectors for each leg.
+fn check_line_storage(dim: usize, count: usize) -> Result<(), CoppStatus> {
+    let bytes = dim
+        .checked_mul(3 * size_of::<f64>())
+        .and_then(|n| n.checked_add(size_of::<Path>() + size_of::<CoppPathInner>()))
+        .and_then(|n| n.checked_mul(count));
+    crate::diag::check_alloc_bytes(bytes).map_err(|reason| {
+        set_last_error_message(CoppStatus::AllocationFailed, reason);
+        CoppStatus::AllocationFailed
+    })
+}
+
+/// Build one exact straight path per pair of consecutive columns of `waypoints`.
+/// Each path uses its own interval of cumulative arc length, starting at zero
+/// for the first leg. Sharp corners and reversals are preserved. Consecutive
+/// points must differ. Release each returned handle with `copp_path_free`.
+///
+/// # Safety
+/// The matrix must be readable for the call. `out_paths` must point to
+/// `num_paths` writable slots separate from the matrix. Pass exactly
+/// `waypoints.cols - 1` slots. On failure no slots are changed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn copp_path_from_polyline_legs(
+    waypoints: CoppMatrixViewF64,
+    out_paths: *mut *mut CoppPath,
+    num_paths: usize,
+) -> CoppStatus {
+    crate::ffi::c::core::status::clear_last_error();
+    match catch_unwind(AssertUnwindSafe(|| {
+        if num_paths == 0 || waypoints.cols.checked_sub(1) != Some(num_paths) {
+            set_last_error_message(
+                CoppStatus::InvalidArgument,
+                "expected one output slot per polyline leg and at least two points",
+            );
+            return Err(CoppStatus::InvalidArgument);
+        }
+        let out = checked_out_ptr(out_paths)?;
+        check_line_storage(waypoints.rows, num_paths)?;
+        // SAFETY: The caller keeps the described matrix readable for this call.
+        let points = unsafe { waypoints.as_input_matrix()? };
+        let legs = Path::from_polyline_legs_view(points.as_view())
+            .map_err(|error| CoppStatus::from(&error))?;
+        // Keep ownership until every handle is ready, including on unwind.
+        let mut handles = crate::diag::try_reserve_vec(num_paths).map_err(|reason| {
+            set_last_error_message(CoppStatus::AllocationFailed, reason);
+            CoppStatus::AllocationFailed
+        })?;
+        for leg in legs {
+            handles.push(Box::new(CoppPathInner::new(leg)));
+        }
+        for (i, handle) in handles.into_iter().enumerate() {
+            // SAFETY: Each adjacent pair owns exactly one checked output slot.
+            unsafe { out.as_ptr().add(i).write(Box::into_raw(handle).cast()) };
+        }
+        Ok(CoppStatus::Ok)
+    })) {
+        Ok(Ok(status)) | Ok(Err(status)) => status.into_ffi_status(),
+        Err(payload) => panic_to_status(payload).into_ffi_status(),
+    }
+}
+
 /// Build an interpolating waypoint spline path.
 ///
 /// `waypoints` must be a matrix view of shape `dim x n_points`, where each
 /// column is one waypoint. The spline interpolates every waypoint column.
-/// `options.start_state` and `options.end_state` may be empty to use zero
-/// boundary derivatives.
+/// Consecutive columns must differ. `options.start_state` and
+/// `options.end_state` may be empty to use zero boundary derivatives.
 ///
 /// Column-major input with `leading_dim >= rows` avoids a temporary layout
 /// copy while building the spline coefficients. Row-major input is accepted
@@ -932,14 +1317,14 @@ pub unsafe extern "C" fn copp_path_from_waypoints_interpolating(
     out_path: *mut *mut CoppPath,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_path.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_path = match checked_out_ptr(out_path) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
 
-    // SAFETY: `out_path` was checked for null above and is expected to be valid
-    // for one pointer write by the C ABI contract.
+    // SAFETY: `out_path` was validated via `checked_out_ptr` above.
     unsafe {
-        out_path.write(ptr::null_mut());
+        out_path.as_ptr().write(ptr::null_mut());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
@@ -952,11 +1337,11 @@ pub unsafe extern "C" fn copp_path_from_waypoints_interpolating(
         let cfg = unsafe { options.to_spline_config()? };
         let path = Path::from_waypoints_interpolating_view(waypoints.as_view(), cfg)
             .map_err(|error| CoppStatus::from(&error))?;
-        let path = Box::new(CoppPathInner { path });
+        let path = Box::new(CoppPathInner::new(path));
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_path.write(Box::into_raw(path).cast::<CoppPath>());
+            out_path.as_ptr().write(Box::into_raw(path).cast::<CoppPath>());
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -997,15 +1382,15 @@ pub unsafe extern "C" fn copp_smoothing_default_options(
     out_options: *mut CoppSmoothingOptions,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_options.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_options = match checked_out_ptr(out_options) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
 
     match catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `out_options` was checked for null above and is expected to
-        // be valid for one write by the C ABI contract.
+        // SAFETY: `out_options` was validated via `checked_out_ptr` above.
         unsafe {
-            out_options.write(CoppSmoothingOptions::default_options());
+            out_options.as_ptr().write(CoppSmoothingOptions::default_options());
         }
         CoppStatus::Ok
     })) {
@@ -1049,13 +1434,16 @@ pub unsafe extern "C" fn copp_smoothing_default_options(
 /// algorithms are introduced.
 ///
 /// # Errors
-/// Returns `COPP_STATUS_PATH_SMOOTHING` when the waypoint values, dimensions,
-/// axes, tolerances, or parameters violate their contracts, when the
-/// selected-axis span count exceeds `options.max_segments`, when refinement
-/// exhausts `options.max_refinements` or the parameter resolution, when the
-/// banded fit encounters an unusable numerical system, or when the final
-/// whole-interval audit fails. An unchecked or relaxed approximation is never
-/// returned.
+/// Returns `COPP_STATUS_PATH_INVALID_DIMENSION`,
+/// `COPP_STATUS_PATH_NOT_ENOUGH_WAYPOINTS`,
+/// `COPP_STATUS_PATH_NON_FINITE_WAYPOINT`, or
+/// `COPP_STATUS_PATH_DUPLICATE_WAYPOINT` when the waypoint matrix has zero
+/// rows, fewer than two columns, non-finite values, or consecutive identical
+/// columns. Returns `COPP_STATUS_PATH_SMOOTHING` when axes, tolerances,
+/// parameters, or budgets violate their contracts, when refinement exhausts
+/// `options.max_refinements` or the parameter resolution, when the banded fit
+/// encounters an unusable numerical system, or when the final whole-interval
+/// audit fails. An unchecked or relaxed approximation is never returned.
 ///
 /// # Example
 /// The example below fits a two-dimensional waypoint path within `1e-3` input
@@ -1101,14 +1489,14 @@ pub unsafe extern "C" fn copp_path_from_waypoints_fitting(
     out_path: *mut *mut CoppPath,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_path.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_path = match checked_out_ptr(out_path) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
 
-    // SAFETY: `out_path` was checked for null above and is expected to be valid
-    // for one pointer write by the C ABI contract.
+    // SAFETY: `out_path` was validated via `checked_out_ptr` above.
     unsafe {
-        out_path.write(ptr::null_mut());
+        out_path.as_ptr().write(ptr::null_mut());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
@@ -1121,11 +1509,11 @@ pub unsafe extern "C" fn copp_path_from_waypoints_fitting(
         let cfg = unsafe { options.to_smoothing_config()? };
         let path = Path::from_waypoints_fitting_view(waypoints.as_view(), cfg)
             .map_err(|error| CoppStatus::from(&error))?;
-        let path = Box::new(CoppPathInner { path });
+        let path = Box::new(CoppPathInner::new(path));
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_path.write(Box::into_raw(path).cast::<CoppPath>());
+            out_path.as_ptr().write(Box::into_raw(path).cast::<CoppPath>());
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -1153,26 +1541,33 @@ pub unsafe extern "C" fn copp_path_smoothing_report(
     out_report: *mut CoppSmoothingReport,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_has_report.is_null() || out_report.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
+    let out_has_report = match checked_out_ptr(out_has_report) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    let out_report = match checked_out_ptr(out_report) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    if let Err(status) = check_distinct_pair(out_has_report, out_report) {
+        return status;
     }
-    // SAFETY: Output pointers were checked for null above and are expected to
-    // be valid for one write each by the C ABI contract.
+    // SAFETY: Output pointers were validated above.
     unsafe {
-        out_has_report.write(false);
-        out_report.write(CoppSmoothingReport::empty());
+        out_has_report.as_ptr().write(false);
+        out_report.as_ptr().write(CoppSmoothingReport::empty());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: The C ABI contract requires `path` to be a live handle
         // created by this module for the duration of this call.
-        let path = unsafe { CoppPath::path(path) }.ok_or(CoppStatus::NullPointer)?;
+        let path = unsafe { CoppPath::path(path)? };
         if let Some(report) = path.smoothing_report() {
             let report = CoppSmoothingReport::from_report(report);
             // SAFETY: Same checked output locations as above.
             unsafe {
-                out_report.write(report);
-                out_has_report.write(true);
+                out_report.as_ptr().write(report);
+                out_has_report.as_ptr().write(true);
             }
         }
         Ok(CoppStatus::Ok)
@@ -1184,17 +1579,18 @@ pub unsafe extern "C" fn copp_path_smoothing_report(
 
 /// Release memory owned by a `CoppSmoothingReport`.
 ///
-/// Passing an empty report is allowed and has no effect. Passing an
+/// Passing a zero-initialized report is allowed and has no effect. Passing an
 /// already-freed report is invalid.
 ///
 /// # Safety
-/// `report` must either be empty/null or have been returned by
+/// `report` must either be zero-initialized or have been returned by
 /// `copp_path_smoothing_report`. Passing arbitrary pointers or modified
 /// capacity fields is invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_smoothing_report_free(report: CoppSmoothingReport) {
-    report.free();
-    clear_last_error();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        report.free();
+    }));
 }
 
 /// Build a path from a scalar-parametric C callback.
@@ -1206,12 +1602,12 @@ pub unsafe extern "C" fn copp_smoothing_report_free(report: CoppSmoothingReport)
 /// `copp_sin` to write formulas without hand-differentiating them.
 ///
 /// The resulting path supports position, second-order, and third-order
-/// evaluation and can be sampled by `copp_robot_sample_path_2nd` or
-/// `copp_robot_sample_path_3rd`.
+/// evaluation and can be tracked by `copp_robot_track_path`.
 ///
-/// The callback pointer and `user_data` are borrowed by the created path and
-/// must remain valid until `copp_path_free` is called. Calls into the callback
-/// are serialized per path handle.
+/// The callback pointer and `user_data` are borrowed by the created path. A
+/// path instance that tracks the path shares it, so both must remain valid
+/// until `copp_path_free` is called and every such instance is released.
+/// Calls into the callback are serialized per path.
 ///
 /// On success, `*out_path` receives a non-null handle that must be released
 /// with `copp_path_free`.
@@ -1239,8 +1635,9 @@ pub unsafe extern "C" fn copp_smoothing_report_free(report: CoppSmoothingReport)
 /// ```
 ///
 /// # Safety
-/// `evaluate` must be non-null and valid until `copp_path_free`.
-/// `user_data` must remain valid for all callback calls. `out_path` must be
+/// `evaluate` must be non-null and valid until the path and every path
+/// instance that tracks it are released. `user_data` must remain valid for
+/// all callback calls. `out_path` must be
 /// valid for one `CoppPath*` write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_path_from_parametric(
@@ -1252,14 +1649,14 @@ pub unsafe extern "C" fn copp_path_from_parametric(
     out_path: *mut *mut CoppPath,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_path.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_path = match checked_out_ptr(out_path) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
 
-    // SAFETY: `out_path` was checked for null above and is expected to be valid
-    // for one pointer write by the C ABI contract.
+    // SAFETY: `out_path` was validated via `checked_out_ptr` above.
     unsafe {
-        out_path.write(ptr::null_mut());
+        out_path.as_ptr().write(ptr::null_mut());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
@@ -1272,11 +1669,11 @@ pub unsafe extern "C" fn copp_path_from_parametric(
         };
         let path = Path::from_evaluator_3rd(evaluator, s_min, s_max)
             .map_err(|error| CoppStatus::from(&error))?;
-        let path = Box::new(CoppPathInner { path });
+        let path = Box::new(CoppPathInner::new(path));
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_path.write(Box::into_raw(path).cast::<CoppPath>());
+            out_path.as_ptr().write(Box::into_raw(path).cast::<CoppPath>());
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -1289,13 +1686,15 @@ pub unsafe extern "C" fn copp_path_from_parametric(
 ///
 /// The callback operates on a batch of `n` path samples and must write
 /// column-major `dim x n` output matrices (`data[row + col * dim]`) for `q`,
-/// `dq`, and `ddq`. The resulting path can be evaluated or sampled up to 2nd
+/// `dq`, and `ddq`. The resulting path can be evaluated or tracked up to 2nd
 /// order. Third-order evaluation returns
-/// `COPP_STATUS_PATH_UNSUPPORTED_DERIVATIVE_ORDER`.
+/// `COPP_STATUS_PATH_UNSUPPORTED_DERIVATIVE_ORDER`, and a path instance that
+/// tracks the path rejects jerk limits.
 ///
-/// The callback pointer and `user_data` are borrowed by the created path and
-/// must remain valid until `copp_path_free` is called. Calls into the callback
-/// are serialized per path handle.
+/// The callback pointer and `user_data` are borrowed by the created path. A
+/// path instance that tracks the path shares it, so both must remain valid
+/// until `copp_path_free` is called and every such instance is released.
+/// Calls into the callback are serialized per path.
 ///
 /// On success, `*out_path` receives a non-null handle that must be released
 /// with `copp_path_free`.
@@ -1327,8 +1726,9 @@ pub unsafe extern "C" fn copp_path_from_parametric(
 /// ```
 ///
 /// # Safety
-/// `evaluate_2nd` must be non-null and valid until `copp_path_free`.
-/// `user_data` must remain valid for all callback calls. `out_path` must be
+/// `evaluate_2nd` must be non-null and valid until the path and every path
+/// instance that tracks it are released. `user_data` must remain valid for
+/// all callback calls. `out_path` must be
 /// valid for one `CoppPath*` write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_path_from_evaluator_2nd(
@@ -1340,14 +1740,14 @@ pub unsafe extern "C" fn copp_path_from_evaluator_2nd(
     out_path: *mut *mut CoppPath,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_path.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_path = match checked_out_ptr(out_path) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
 
-    // SAFETY: `out_path` was checked for null above and is expected to be valid
-    // for one pointer write by the C ABI contract.
+    // SAFETY: `out_path` was validated via `checked_out_ptr` above.
     unsafe {
-        out_path.write(ptr::null_mut());
+        out_path.as_ptr().write(ptr::null_mut());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
@@ -1360,11 +1760,11 @@ pub unsafe extern "C" fn copp_path_from_evaluator_2nd(
         };
         let path = Path::from_evaluator_2nd(evaluator, s_min, s_max)
             .map_err(|error| CoppStatus::from(&error))?;
-        let path = Box::new(CoppPathInner { path });
+        let path = Box::new(CoppPathInner::new(path));
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_path.write(Box::into_raw(path).cast::<CoppPath>());
+            out_path.as_ptr().write(Box::into_raw(path).cast::<CoppPath>());
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -1380,9 +1780,10 @@ pub unsafe extern "C" fn copp_path_from_evaluator_2nd(
 /// Both callbacks operate on a batch of `n` path samples and must write
 /// column-major `dim x n` output matrices (`data[row + col * dim]`).
 ///
-/// The callback pointers and `user_data` are borrowed by the created path and
-/// must remain valid until `copp_path_free` is called. Calls into the callbacks
-/// are serialized per path handle.
+/// The callback pointers and `user_data` are borrowed by the created path. A
+/// path instance that tracks the path shares it, so they must remain valid
+/// until `copp_path_free` is called and every such instance is released.
+/// Calls into the callbacks are serialized per path.
 ///
 /// On success, `*out_path` receives a non-null handle that must be released
 /// with `copp_path_free`.
@@ -1416,8 +1817,9 @@ pub unsafe extern "C" fn copp_path_from_evaluator_2nd(
 /// ```
 ///
 /// # Safety
-/// `evaluate_3rd` must be non-null and valid until `copp_path_free`.
-/// `evaluate_2nd`, when non-null, must follow the same lifetime rule.
+/// `evaluate_3rd` must be non-null and valid until the path and every path
+/// instance that tracks it are released. `evaluate_2nd`, when non-null, must
+/// follow the same lifetime rule.
 /// `user_data` must remain valid for all callback calls. `out_path` must be
 /// valid for one `CoppPath*` write.
 #[unsafe(no_mangle)]
@@ -1431,14 +1833,14 @@ pub unsafe extern "C" fn copp_path_from_evaluator_3rd(
     out_path: *mut *mut CoppPath,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_path.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_path = match checked_out_ptr(out_path) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
 
-    // SAFETY: `out_path` was checked for null above and is expected to be valid
-    // for one pointer write by the C ABI contract.
+    // SAFETY: `out_path` was validated via `checked_out_ptr` above.
     unsafe {
-        out_path.write(ptr::null_mut());
+        out_path.as_ptr().write(ptr::null_mut());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
@@ -1452,11 +1854,11 @@ pub unsafe extern "C" fn copp_path_from_evaluator_3rd(
         };
         let path = Path::from_evaluator_3rd(evaluator, s_min, s_max)
             .map_err(|error| CoppStatus::from(&error))?;
-        let path = Box::new(CoppPathInner { path });
+        let path = Box::new(CoppPathInner::new(path));
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_path.write(Box::into_raw(path).cast::<CoppPath>());
+            out_path.as_ptr().write(Box::into_raw(path).cast::<CoppPath>());
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -1464,6 +1866,7 @@ pub unsafe extern "C" fn copp_path_from_evaluator_3rd(
         Err(payload) => panic_to_status(payload).into_ffi_status(),
     }
 }
+
 
 /// Return the path dimension.
 ///
@@ -1473,18 +1876,17 @@ pub unsafe extern "C" fn copp_path_from_evaluator_3rd(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_path_dim(path: *const CoppPath, out_dim: *mut usize) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if path.is_null() || out_dim.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-
     match catch_unwind(AssertUnwindSafe(|| {
+        let out_dim = checked_out_ptr(out_dim)?;
+        if path.is_null() {
+            return Err(CoppStatus::NullPointer);
+        }
         // SAFETY: `path` was checked for null above; the C ABI contract
         // requires it to be a live handle created by this module.
-        let path = unsafe { CoppPath::path(path) }.ok_or(CoppStatus::NullPointer)?;
-        // SAFETY: `out_dim` was checked for null above and is expected to be
-        // valid for one write by the C ABI contract.
+        let path = unsafe { CoppPath::path(path)? };
+        // SAFETY: `out_dim` was validated via `checked_out_ptr` above.
         unsafe {
-            out_dim.write(path.dim());
+            out_dim.as_ptr().write(path.dim());
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -1505,20 +1907,71 @@ pub unsafe extern "C" fn copp_path_s_range(
     out_s_max: *mut f64,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if path.is_null() || out_s_min.is_null() || out_s_max.is_null() {
+    if path.is_null() {
         return CoppStatus::NullPointer.into_ffi_status();
+    }
+    let out_s_min = match checked_out_ptr(out_s_min) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    let out_s_max = match checked_out_ptr(out_s_max) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    if let Err(status) = check_distinct_outs(&[out_s_min, out_s_max]) {
+        return status;
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `path` was checked for null above; the C ABI contract
         // requires it to be a live handle created by this module.
-        let path = unsafe { CoppPath::path(path) }.ok_or(CoppStatus::NullPointer)?;
+        let path = unsafe { CoppPath::path(path)? };
         let (s_min, s_max) = path.s_range();
-        // SAFETY: output pointers were checked for null above and are expected
-        // to be valid for one write each by the C ABI contract.
+        // SAFETY: output pointers were validated via `checked_out_ptr` above.
         unsafe {
-            out_s_min.write(s_min);
-            out_s_max.write(s_max);
+            out_s_min.as_ptr().write(s_min);
+            out_s_max.as_ptr().write(s_max);
+        }
+        Ok(CoppStatus::Ok)
+    })) {
+        Ok(Ok(status)) | Ok(Err(status)) => status.into_ffi_status(),
+        Err(payload) => panic_to_status(payload).into_ffi_status(),
+    }
+}
+
+/// Evaluate only the path positions `q` at the path parameters `s`.
+///
+/// The output matrix `out_q` has dimension `(dim, s.len)` in column-major
+/// order and must be freed with [`copp_matrix_f64_free`] after use.
+///
+/// # Safety
+/// `path` must be a non-null handle created by this module.
+/// `s.data` must be valid for `s.len` reads when non-empty. `out_q` must be
+/// valid for one `CoppMatrixF64` write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn copp_path_evaluate_q(
+    path: *const CoppPath,
+    s: CoppSliceF64,
+    out_q: *mut CoppMatrixF64,
+) -> CoppStatus {
+    crate::ffi::c::core::status::clear_last_error();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let out_q = CoppMatrixF64::out_ptr(out_q)?;
+        // SAFETY: `CoppMatrixF64::out_ptr` returned a valid non-null output location.
+        unsafe {
+            CoppMatrixF64::write_empty_to(out_q);
+        }
+        // SAFETY: The C ABI contract requires `path` to be a live handle
+        // created by this module for the duration of this call.
+        let path = unsafe { CoppPath::path(path)? };
+        // SAFETY: The C ABI contract requires non-empty input slices to point
+        // to valid contiguous `double` arrays for the duration of this call.
+        let s = unsafe { s.as_slice()? };
+        let out = with_callback_scope(|| path.evaluate_q(s), |error| CoppStatus::from(&error))?;
+
+        // SAFETY: Output location was checked and initialized above.
+        unsafe {
+            CoppMatrixF64::write_matrix_to(out_q, out.q)?;
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -1582,25 +2035,38 @@ pub unsafe extern "C" fn copp_path_evaluate_up_to_2nd(
     match catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: The C ABI contract requires `path` to be a live handle
         // created by this module for the duration of this call.
-        let path = unsafe { CoppPath::path(path) }.ok_or(CoppStatus::NullPointer)?;
+        let path = unsafe { CoppPath::path(path)? };
         // SAFETY: The C ABI contract requires non-empty input slices to point
         // to valid contiguous `double` arrays for the duration of this call.
         let s = unsafe { s.as_slice()? };
-        let out = path
-            .evaluate_up_to_2nd(s)
-            .map_err(|error| CoppStatus::from(&error))?;
+        let out = with_callback_scope(
+            || path.evaluate_up_to_2nd(s),
+            |error| CoppStatus::from(&error),
+        )?;
+        let dq = out.dq.ok_or(CoppStatus::PathDimensionMismatch)?;
+        let ddq = out.ddq.ok_or(CoppStatus::PathDimensionMismatch)?;
+        let q_mat = CoppMatrixF64::from_matrix(out.q)?;
+        let dq_mat = match CoppMatrixF64::from_matrix(dq) {
+            Ok(m) => m,
+            Err(status) => {
+                q_mat.free();
+                return Err(status);
+            }
+        };
+        let ddq_mat = match CoppMatrixF64::from_matrix(ddq) {
+            Ok(m) => m,
+            Err(status) => {
+                q_mat.free();
+                dq_mat.free();
+                return Err(status);
+            }
+        };
 
-        // SAFETY: All output locations were checked and initialized above.
+        // SAFETY: All output locations were checked and initialized above, and all matrices built cleanly.
         unsafe {
-            CoppMatrixF64::write_matrix_to(outs[0], out.q)?;
-            CoppMatrixF64::write_matrix_to(
-                outs[1],
-                out.dq.ok_or(CoppStatus::PathDimensionMismatch)?,
-            )?;
-            CoppMatrixF64::write_matrix_to(
-                outs[2],
-                out.ddq.ok_or(CoppStatus::PathDimensionMismatch)?,
-            )?;
+            outs[0].as_ptr().write(q_mat);
+            outs[1].as_ptr().write(dq_mat);
+            outs[2].as_ptr().write(ddq_mat);
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -1655,121 +2121,50 @@ pub unsafe extern "C" fn copp_path_evaluate_up_to_3rd(
     match catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: The C ABI contract requires `path` to be a live handle
         // created by this module for the duration of this call.
-        let path = unsafe { CoppPath::path(path) }.ok_or(CoppStatus::NullPointer)?;
+        let path = unsafe { CoppPath::path(path)? };
         // SAFETY: The C ABI contract requires non-empty input slices to point
         // to valid contiguous `double` arrays for the duration of this call.
         let s = unsafe { s.as_slice()? };
-        let out = path
-            .evaluate_up_to_3rd(s)
-            .map_err(|error| CoppStatus::from(&error))?;
+        let out = with_callback_scope(
+            || path.evaluate_up_to_3rd(s),
+            |error| CoppStatus::from(&error),
+        )?;
+        let dq = out.dq.ok_or(CoppStatus::PathDimensionMismatch)?;
+        let ddq = out.ddq.ok_or(CoppStatus::PathDimensionMismatch)?;
+        let dddq = out.dddq.ok_or(CoppStatus::PathDimensionMismatch)?;
+        let q_mat = CoppMatrixF64::from_matrix(out.q)?;
+        let dq_mat = match CoppMatrixF64::from_matrix(dq) {
+            Ok(m) => m,
+            Err(status) => {
+                q_mat.free();
+                return Err(status);
+            }
+        };
+        let ddq_mat = match CoppMatrixF64::from_matrix(ddq) {
+            Ok(m) => m,
+            Err(status) => {
+                q_mat.free();
+                dq_mat.free();
+                return Err(status);
+            }
+        };
+        let dddq_mat = match CoppMatrixF64::from_matrix(dddq) {
+            Ok(m) => m,
+            Err(status) => {
+                q_mat.free();
+                dq_mat.free();
+                ddq_mat.free();
+                return Err(status);
+            }
+        };
 
-        // SAFETY: All output locations were checked and initialized above.
+        // SAFETY: All output locations were checked and initialized above, and all matrices built cleanly.
         unsafe {
-            CoppMatrixF64::write_matrix_to(outs[0], out.q)?;
-            CoppMatrixF64::write_matrix_to(
-                outs[1],
-                out.dq.ok_or(CoppStatus::PathDimensionMismatch)?,
-            )?;
-            CoppMatrixF64::write_matrix_to(
-                outs[2],
-                out.ddq.ok_or(CoppStatus::PathDimensionMismatch)?,
-            )?;
-            CoppMatrixF64::write_matrix_to(
-                outs[3],
-                out.dddq.ok_or(CoppStatus::PathDimensionMismatch)?,
-            )?;
+            outs[0].as_ptr().write(q_mat);
+            outs[1].as_ptr().write(dq_mat);
+            outs[2].as_ptr().write(ddq_mat);
+            outs[3].as_ptr().write(dddq_mat);
         }
-        Ok(CoppStatus::Ok)
-    })) {
-        Ok(Ok(status)) | Ok(Err(status)) => status.into_ffi_status(),
-        Err(payload) => panic_to_status(payload).into_ffi_status(),
-    }
-}
-
-/// Sample a path over an existing robot station interval and store second-order derivatives.
-///
-/// The interval is `[idx_s_from, idx_s_to)`. The station values must already
-/// have been appended to the robot.
-///
-/// # Example
-/// The example below appends a station grid and samples second-order path
-/// derivatives into the robot constraint storage.
-///
-/// ```c
-/// double s[] = {0.0, 0.5, 1.0};
-/// struct CoppRobot *robot = NULL;
-/// check(copp_robot_create(dim, 3, &robot));
-/// check(copp_robot_append_s(robot, (struct CoppSliceF64){s, 3}));
-/// check(copp_robot_sample_path_2nd(robot, path, 0, 3));
-/// ```
-///
-/// # Safety
-/// `robot` and `path` must be non-null handles created by COPP and must remain
-/// valid for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn copp_robot_sample_path_2nd(
-    robot: *mut CoppRobot,
-    path: *const CoppPath,
-    idx_s_from: usize,
-    idx_s_to: usize,
-) -> CoppStatus {
-    crate::ffi::c::core::status::clear_last_error();
-    sample_path_common(robot, path, idx_s_from, idx_s_to, 2)
-}
-
-/// Sample a path over an existing robot station interval and store third-order derivatives.
-///
-/// The interval is `[idx_s_from, idx_s_to)`. The station values must already
-/// have been appended to the robot.
-///
-/// # Example
-/// The example below samples third-order path derivatives over the current
-/// robot station grid.
-///
-/// ```c
-/// check(copp_robot_append_s(robot, (struct CoppSliceF64){s, n}));
-/// check(copp_robot_sample_path_3rd(robot, path, 0, n));
-/// ```
-///
-/// # Safety
-/// `robot` and `path` must be non-null handles created by COPP and must remain
-/// valid for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn copp_robot_sample_path_3rd(
-    robot: *mut CoppRobot,
-    path: *const CoppPath,
-    idx_s_from: usize,
-    idx_s_to: usize,
-) -> CoppStatus {
-    crate::ffi::c::core::status::clear_last_error();
-    sample_path_common(robot, path, idx_s_from, idx_s_to, 3)
-}
-
-fn sample_path_common(
-    robot: *mut CoppRobot,
-    path: *const CoppPath,
-    idx_s_from: usize,
-    idx_s_to: usize,
-    order: u8,
-) -> CoppStatus {
-    if robot.is_null() || path.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-
-    match catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `robot` and `path` were checked for null above; the C ABI
-        // contract requires them to be live handles created by COPP.
-        let robot = unsafe { CoppRobot::robot_mut(robot) }.ok_or(CoppStatus::NullPointer)?;
-        let path = unsafe { CoppPath::path(path) }.ok_or(CoppStatus::NullPointer)?;
-
-        match order {
-            2 => robot.with_q_from_path_2nd(path, idx_s_from, idx_s_to),
-            3 => robot.with_q_from_path_3rd(path, idx_s_from, idx_s_to),
-            _ => unreachable!("unsupported path sampling order"),
-        }
-        .map(|_| ())
-        .map_err(|error| CoppStatus::from(&error))?;
-
         Ok(CoppStatus::Ok)
     })) {
         Ok(Ok(status)) | Ok(Err(status)) => status.into_ffi_status(),
@@ -1780,9 +2175,12 @@ fn sample_path_common(
 fn checked_matrix_outs(
     outs: &[*mut CoppMatrixF64],
 ) -> Result<Vec<std::ptr::NonNull<CoppMatrixF64>>, CoppStatus> {
-    outs.iter()
+    let checked = outs
+        .iter()
         .map(|&out| CoppMatrixF64::out_ptr(out))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    check_distinct_outs(&checked)?;
+    Ok(checked)
 }
 
 unsafe fn optional_matrix(view: CoppMatrixViewF64) -> Result<Option<DMatrix<f64>>, CoppStatus> {
@@ -1797,24 +2195,35 @@ unsafe fn optional_matrix(view: CoppMatrixViewF64) -> Result<Option<DMatrix<f64>
 
 /// Release a path handle created by this module.
 ///
-/// Passing null is allowed and has no effect.
+/// Passing null is allowed and has no effect. Path instances that track the
+/// path keep it alive until they are released.
 ///
 /// # Safety
 /// `path` must either be null or a live path handle that has not already been
 /// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_path_free(path: *mut CoppPath) {
-    if path.is_null() {
-        clear_last_error();
-        return;
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if path.is_null() || !path.cast::<CoppPathInner>().is_aligned() {
+            return;
+        }
 
-    // SAFETY: The C ABI contract requires `path` to come from `Box::into_raw`
-    // in this module and to be freed at most once.
-    unsafe {
-        drop(Box::from_raw(path.cast::<CoppPathInner>()));
-    }
-    clear_last_error();
+        // SAFETY: The C ABI contract requires `path` to come from `Box::into_raw`
+        // in this module and to be freed at most once. Refuse mid-callback or
+        // concurrent deallocation when a borrow is active to prevent UAF.
+        let inner = unsafe { &*(path.cast::<CoppPathInner>()) };
+        if !inner.borrows.try_claim_for_free() {
+            set_last_error_message(
+                CoppStatus::InvalidArgument,
+                "cannot free CoppPath handle while it is actively borrowed",
+            );
+            return;
+        }
+
+        unsafe {
+            drop(Box::from_raw(path.cast::<CoppPathInner>()));
+        }
+    }));
 }
 
 #[cfg(test)]
@@ -2135,5 +2544,187 @@ mod tests {
         assert_eq!(ddq, [20.25, 21.25, 20.5, 21.5]);
         let scratch = evaluator.scratch.lock().unwrap();
         assert_eq!(scratch.dddq.len(), 0);
+    }
+
+    #[test]
+    fn reentrant_path_callback_returns_error_without_deadlock_or_uaf() {
+        struct ReentrantPathCtx {
+            path: *mut CoppPath,
+            inner_eval_status: CoppStatus,
+            attempted_free: bool,
+        }
+
+        unsafe extern "C" fn reentrant_eval_2nd(
+            user_data: *mut c_void,
+            dim: usize,
+            n: usize,
+            s: *const f64,
+            q: *mut f64,
+            dq: *mut f64,
+            ddq: *mut f64,
+        ) -> CoppStatus {
+            let ctx = unsafe { &mut *user_data.cast::<ReentrantPathCtx>() };
+            let probe = [0.5];
+            let mut rq = CoppMatrixF64::empty();
+            let mut rdq = CoppMatrixF64::empty();
+            let mut rddq = CoppMatrixF64::empty();
+            ctx.inner_eval_status = unsafe {
+                copp_path_evaluate_up_to_2nd(
+                    ctx.path,
+                    CoppSliceF64 {
+                        data: probe.as_ptr(),
+                        len: probe.len(),
+                    },
+                    &mut rq,
+                    &mut rdq,
+                    &mut rddq,
+                )
+            };
+            unsafe { copp_path_free(ctx.path) };
+            ctx.attempted_free = true;
+
+            for j in 0..n {
+                let sj = unsafe { *s.add(j) };
+                for row in 0..dim {
+                    let idx = row + j * dim;
+                    unsafe {
+                        *q.add(idx) = sj;
+                        *dq.add(idx) = 1.0;
+                        *ddq.add(idx) = 0.0;
+                    }
+                }
+            }
+            CoppStatus::Ok
+        }
+
+        let mut ctx = ReentrantPathCtx {
+            path: ptr::null_mut(),
+            inner_eval_status: CoppStatus::Ok,
+            attempted_free: false,
+        };
+        assert_eq!(
+            unsafe {
+                copp_path_from_evaluator_2nd(
+                    1,
+                    0.0,
+                    1.0,
+                    Some(reentrant_eval_2nd),
+                    (&mut ctx as *mut ReentrantPathCtx).cast::<c_void>(),
+                    &mut ctx.path,
+                )
+            },
+            CoppStatus::Ok
+        );
+
+        let samples = [0.0, 1.0];
+        let mut out_q = CoppMatrixF64::empty();
+        let mut out_dq = CoppMatrixF64::empty();
+        let mut out_ddq = CoppMatrixF64::empty();
+        assert_eq!(
+            unsafe {
+                copp_path_evaluate_up_to_2nd(
+                    ctx.path,
+                    CoppSliceF64 {
+                        data: samples.as_ptr(),
+                        len: samples.len(),
+                    },
+                    &mut out_q,
+                    &mut out_dq,
+                    &mut out_ddq,
+                )
+            },
+            CoppStatus::Ok
+        );
+        assert!(ctx.attempted_free);
+        assert_eq!(ctx.inner_eval_status, CoppStatus::SolverOther);
+
+        unsafe {
+            crate::ffi::c::core::types::copp_matrix_f64_free(out_q);
+            crate::ffi::c::core::types::copp_matrix_f64_free(out_dq);
+            crate::ffi::c::core::types::copp_matrix_f64_free(out_ddq);
+        }
+
+        // Mid-callback free was refused; handle remains usable and frees cleanly now.
+        let mut dim = 0usize;
+        assert_eq!(unsafe { copp_path_dim(ctx.path, &mut dim) }, CoppStatus::Ok);
+        assert_eq!(dim, 1);
+        unsafe { copp_path_free(ctx.path) };
+    }
+
+    #[test]
+    fn c_path_evaluate_q_matches_evaluate_2nd_and_rejects_null_out() {
+        let mut path: *mut CoppPath = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                copp_path_from_waypoints(
+                    fitting_waypoints_view(),
+                    CoppPathOptions::default_for_range(0.0, 1.0),
+                    &mut path,
+                )
+            },
+            CoppStatus::Ok
+        );
+
+        let samples = [0.0, 0.25, 0.5, 1.0];
+        assert_eq!(
+            unsafe {
+                copp_path_evaluate_q(
+                    path,
+                    CoppSliceF64 {
+                        data: samples.as_ptr(),
+                        len: samples.len(),
+                    },
+                    ptr::null_mut(),
+                )
+            },
+            CoppStatus::NullPointer
+        );
+
+        let mut out_q = CoppMatrixF64::empty();
+        assert_eq!(
+            unsafe {
+                copp_path_evaluate_q(
+                    path,
+                    CoppSliceF64 {
+                        data: samples.as_ptr(),
+                        len: samples.len(),
+                    },
+                    &mut out_q,
+                )
+            },
+            CoppStatus::Ok
+        );
+        let mut out_q2 = CoppMatrixF64::empty();
+        let mut out_dq = CoppMatrixF64::empty();
+        let mut out_ddq = CoppMatrixF64::empty();
+        assert_eq!(
+            unsafe {
+                copp_path_evaluate_up_to_2nd(
+                    path,
+                    CoppSliceF64 {
+                        data: samples.as_ptr(),
+                        len: samples.len(),
+                    },
+                    &mut out_q2,
+                    &mut out_dq,
+                    &mut out_ddq,
+                )
+            },
+            CoppStatus::Ok
+        );
+        assert_eq!(out_q.rows, out_q2.rows);
+        assert_eq!(out_q.cols, out_q2.cols);
+        let n_elems = out_q.rows * out_q.cols;
+        let q1 = unsafe { slice::from_raw_parts(out_q.data, n_elems) };
+        let q2 = unsafe { slice::from_raw_parts(out_q2.data, n_elems) };
+        assert_eq!(q1, q2);
+
+        unsafe {
+            crate::ffi::c::core::types::copp_matrix_f64_free(out_q);
+            crate::ffi::c::core::types::copp_matrix_f64_free(out_q2);
+            crate::ffi::c::core::types::copp_matrix_f64_free(out_dq);
+            crate::ffi::c::core::types::copp_matrix_f64_free(out_ddq);
+            copp_path_free(path);
+        }
     }
 }

@@ -15,11 +15,13 @@ symmetric velocity and acceleration limits, and solves with boundary values
 Key Calls
 ---------
 
-``Path.from_evaluator_2nd`` wraps a Python object that provides
-``evaluate_up_to_2nd(s) -> (q, dq, ddq)``. ``Robot.set_q_from_path_2nd`` stores
-those derivatives in the constraint buffer. ``Robot.add_velocity_limits`` and
-``Robot.add_acceleration_limits`` convert physical axis limits into sampled
-path-domain rows.
+``Path.from_jax`` differentiates the Python function ``q_fn``. ``Robot.track``
+samples the path on the stations ``s`` and returns a path instance.
+``LimitSet.add_kinematic`` collects symmetric velocity and acceleration limits
+on the configuration space of the robot, and
+``PathInstance.generate_constraints`` turns them into the path-domain rows of
+that path. The TOPP2-RA problem reads the pair of the path instance and its
+rows.
 
 After solving, ``s_to_t_topp2`` computes the arrival-time profile and
 ``t_to_s_topp2_uniform`` samples ``s(t)`` at a controller-friendly time step.
@@ -27,7 +29,7 @@ After solving, ``s_to_t_topp2`` computes the arrival-time profile and
 Runnable Example
 ----------------
 
-.. literalinclude:: ../../../examples/topp2_ra.py
+.. literalinclude:: ../../../examples/solvers/topp2_ra.py
    :language: python
    :linenos:
 

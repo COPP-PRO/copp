@@ -20,10 +20,12 @@ env:
 
 jobs:
   test:
+    if: github.repository == 'COPP-PRO/copp'
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+      RUSTFLAGS: ${{ matrix.os == 'macos-15' && '-C target-cpu=apple-m1' || '-C target-cpu=generic' }}
 
     strategy:
       fail-fast: false
@@ -60,6 +62,7 @@ jobs:
       - name: Verify runner architecture
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           if ("${{ runner.arch }}" -ne "${{ matrix.arch }}") {
             throw "Expected runner architecture ${{ matrix.arch }}, got ${{ runner.arch }}."
           }
@@ -85,7 +88,16 @@ jobs:
       - name: Run Rust doc tests
         run: cargo test --release --locked --doc
 
+      # `cargo test` only compiles the examples.
+      - name: Run Rust solver examples
+        shell: bash
+        run: |
+          for example in examples/solvers/*.rs; do
+            cargo run --release --locked --example "$(basename "$example" .rs)"
+          done
+
   msrv:
+    if: github.repository == 'COPP-PRO/copp'
     name: Rust 1.89.0 MSRV
     runs-on: ubuntu-24.04
 
@@ -117,6 +129,7 @@ jobs:
         run: cargo check --locked --all-features --lib --examples
 
   package:
+    if: github.repository == 'COPP-PRO/copp'
     name: Cargo package
     runs-on: ubuntu-24.04
 

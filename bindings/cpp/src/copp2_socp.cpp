@@ -8,11 +8,13 @@
 // back into public value types.
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "internal_handles.hpp"
 #include "rust/cxx.h"
 #include "copp/src/ffi/cpp/mod.rs.h"
 
@@ -32,7 +34,9 @@ namespace
 
     [[noreturn]] void throw_bridge_error(const rust::Error &error)
     {
-        throw copp::Error(copp::Status::invalid_input, to_std_string(error));
+        std::string message = to_std_string(error);
+        const copp::Status status = copp::detail::status_from_bridge_message(message);
+        throw copp::Error(status, std::move(message));
     }
 
     template <typename Fn>
@@ -60,8 +64,9 @@ namespace
             return 2;
         case copp::Verbosity::Trace:
             return 3;
+        default:
+            throw copp::Error(copp::Status::invalid_input, "unsupported Verbosity");
         }
-        throw copp::Error(copp::Status::invalid_input, "unsupported Verbosity");
     }
 
     uint8_t to_bridge(copp::clarabel::DirectSolveMethod method)
@@ -78,8 +83,9 @@ namespace
             return 3;
         case copp::clarabel::DirectSolveMethod::Panua:
             return 4;
+        default:
+            throw copp::Error(copp::Status::invalid_input, "unsupported Clarabel direct solve method");
         }
-        throw copp::Error(copp::Status::invalid_input, "unsupported Clarabel direct solve method");
     }
 
     copp::clarabel::SolverStatus status_from_bridge(uint8_t status)
@@ -110,8 +116,9 @@ namespace
             return copp::clarabel::SolverStatus::InsufficientProgress;
         case 11:
             return copp::clarabel::SolverStatus::CallbackTerminated;
+        default:
+            throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel solver status");
         }
-        throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel solver status");
     }
 
     copp::clarabel::DirectSolveMethod method_from_bridge(uint8_t method)
@@ -128,8 +135,9 @@ namespace
             return copp::clarabel::DirectSolveMethod::Mkl;
         case 4:
             return copp::clarabel::DirectSolveMethod::Panua;
+        default:
+            throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel direct solve method");
         }
-        throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel direct solve method");
     }
 
     copp::bridge::ClarabelSettingsBridge to_bridge(const copp::clarabel::Settings &settings)
@@ -190,14 +198,17 @@ namespace
         };
     }
 
-    rust::Slice<const double> to_rust_slice(const std::vector<double> &values) noexcept
+    rust::Slice<const double> to_rust_slice(const std::vector<double> &values)
     {
-        return rust::Slice<const double>(values.data(), values.size());
+        copp::detail::check_rust_slice_bounds(values.data(), values.size());
+        static const double empty = 0.0;
+        return rust::Slice<const double>(values.empty() ? &empty : values.data(), values.size());
     }
 
     rust::Slice<const copp::bridge::ObjectiveDescriptor> to_rust_slice(
-        const std::vector<copp::bridge::ObjectiveDescriptor> &values) noexcept
+        const std::vector<copp::bridge::ObjectiveDescriptor> &values)
     {
+        copp::detail::check_rust_slice_bounds(values.data(), values.size());
         return rust::Slice<const copp::bridge::ObjectiveDescriptor>(values.data(), values.size());
     }
 
@@ -205,6 +216,7 @@ namespace
         ObjectiveBridgeData &out,
         copp::Span<const double> payload)
     {
+        copp::detail::check_span_non_null(payload.data(), payload.size());
         const std::size_t offset = out.data.size();
         if (!payload.empty())
         {
@@ -242,6 +254,8 @@ namespace
                 kind = 3;
                 first = append_payload(out, objective.normalize());
                 break;
+            default:
+                throw copp::Error(copp::Status::invalid_input, "unsupported ObjectiveKind");
             }
 
             out.descriptors.push_back(copp::bridge::ObjectiveDescriptor{
@@ -257,15 +271,13 @@ namespace
         return out;
     }
 
-    const copp::bridge::RobotHandle *checked_handle(const copp::Robot &robot)
+    // Share the rows of a problem, with the path instance and the torque
+    // coefficients that go with them, so that they outlive the solver call.
+    copp::detail::SharedProblemInput checked_input(const copp::ProblemInput &input)
     {
-        const auto *handle = static_cast<const copp::bridge::RobotHandle *>(
-            copp::detail::robot_handle(robot));
-        if (handle == nullptr)
-        {
-            throw copp::Error(copp::Status::invalid_input, "COPP2 problem received an empty Robot");
-        }
-        return handle;
+        return copp::detail::share_problem_input(
+            input,
+            "COPP2 problem refers to a moved-from or destroyed path instance, constraints, or torque coefficients object");
     }
 
     std::vector<double> copy_vec(const rust::Box<copp::bridge::VecF64Result> &values)
@@ -324,46 +336,55 @@ namespace copp::solver::copp2_socp
 {
 
     Problem::Problem(
-        const Robot &robot,
+        ProblemInput input,
         std::vector<Objective> objectives,
         IndexInterval idx_s_interval,
-        Boundary2 a_boundary)
-        : robot_(&robot),
+        Boundary2 a_boundary,
+        std::optional<double> path_regularity_tol)
+        : input_(input),
           objectives_(std::move(objectives)),
           idx_s_interval_(idx_s_interval),
-          a_boundary_(a_boundary)
+          a_boundary_(a_boundary),
+          path_regularity_tol_(path_regularity_tol)
     {
-        const auto *handle = checked_handle(*robot_);
+        const auto shared = checked_input(input_);
+        const auto bridged = shared.bridge();
         const auto objective_bridge = to_bridge(objectives_);
         s_len_ = call_bridge([&]
-                             { return handle->copp2_problem_s_len(
+                             { return bridged.copp2_problem_s_len(
                                    idx_s_interval_.idx_s_start,
                                    idx_s_interval_.idx_s_final,
                                    a_boundary_.a_start,
                                    a_boundary_.a_final,
+                                   path_regularity_tol_.has_value(),
+                                   path_regularity_tol_.value_or(0.0),
                                    to_rust_slice(objective_bridge.descriptors),
                                    to_rust_slice(objective_bridge.data)); });
     }
 
     Problem::Problem(
-        const Robot &robot,
+        ProblemInput input,
         std::initializer_list<Objective> objectives,
         IndexInterval idx_s_interval,
-        Boundary2 a_boundary)
-        : Problem(robot, std::vector<Objective>(objectives), idx_s_interval, a_boundary) {}
+        Boundary2 a_boundary,
+        std::optional<double> path_regularity_tol)
+        : Problem(input, std::vector<Objective>(objectives), idx_s_interval, a_boundary, path_regularity_tol) {}
 
     std::vector<double> solve(
         const Problem &problem,
         const clarabel::Options &options)
     {
-        const auto *handle = checked_handle(problem.robot());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         const auto objective_bridge = to_bridge(problem.objectives());
         auto result = call_bridge([&]
-                                  { return handle->copp2_socp_solve(
+                                  { return bridged.copp2_socp_solve(
                                         problem.idx_s_interval().idx_s_start,
                                         problem.idx_s_interval().idx_s_final,
                                         problem.a_boundary().a_start,
                                         problem.a_boundary().a_final,
+                                        problem.path_regularity_tol().has_value(),
+                                        problem.path_regularity_tol().value_or(0.0),
                                         to_rust_slice(objective_bridge.descriptors),
                                         to_rust_slice(objective_bridge.data),
                                         to_bridge(options)); });
@@ -374,14 +395,17 @@ namespace copp::solver::copp2_socp
         const Problem &problem,
         const clarabel::Options &options)
     {
-        const auto *handle = checked_handle(problem.robot());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         const auto objective_bridge = to_bridge(problem.objectives());
         auto result = call_bridge([&]
-                                  { return handle->copp2_socp_solve_expert(
+                                  { return bridged.copp2_socp_solve_expert(
                                         problem.idx_s_interval().idx_s_start,
                                         problem.idx_s_interval().idx_s_final,
                                         problem.a_boundary().a_start,
                                         problem.a_boundary().a_final,
+                                        problem.path_regularity_tol().has_value(),
+                                        problem.path_regularity_tol().value_or(0.0),
                                         to_rust_slice(objective_bridge.descriptors),
                                         to_rust_slice(objective_bridge.data),
                                         to_bridge(options)); });

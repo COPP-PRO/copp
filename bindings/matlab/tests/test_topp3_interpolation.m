@@ -76,7 +76,7 @@ classdef test_topp3_interpolation < matlab.unittest.TestCase
         end
 
         function profile3rd_rejects_invalid_invariants(testCase)
-            % A stores squared path speed and cannot be negative.
+            % A stores squared parameter speed and cannot be negative.
             testCase.verifyError( ...
                 @() copp.Profile3rd([1; -1], [0; 0]), ...
                 'copp:InvalidArgument');

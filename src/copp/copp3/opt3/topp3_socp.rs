@@ -19,8 +19,8 @@
 //! 2. Assemble standard TOPP3 conic constraints.
 //! 3. Add QP-specific SOC constraints for `(xi, eta)` and reciprocal coupling.
 //! 4. Build sparse matrices `A`, `P`, vector `q`, and solve by Clarabel.
-//! 5. Apply status acceptance policy ([`ClarabelOptions::is_allow`](crate::solver::copp2_socp::ClarabelOptions::is_allow)) and extract
-//!    a [`Topp3Profile`](crate::solver::topp3_socp::Topp3Profile) only when accepted.
+//! 5. Check the Clarabel solution with [`ClarabelOptions::is_allow_solution`](crate::solver::topp3_socp::ClarabelOptions::is_allow_solution)
+//!    and extract a [`Topp3Profile`](crate::solver::topp3_socp::Topp3Profile) only if the solution is accepted.
 //!
 //! # API layering
 //! - [`topp3_socp`](crate::solver::topp3_socp::topp3_socp): strict/normal API, returns only accepted [`Topp3Profile`](crate::solver::topp3_socp::Topp3Profile).
@@ -37,7 +37,7 @@ use crate::copp::copp3::opt3::clarabel_constraints::{
 };
 use crate::copp::{ClarabelOptions, clarabel_to_copp3_solution};
 use crate::diag::{
-    CoppError, DebugVerboser, SilentVerboser, SummaryVerboser, TraceVerboser, Verboser, Verbosity,
+    CoppError, NonSilentVerboser, SilentVerboser, Verboser, Verbosity,
     check_boundary_state_copp3_valid, check_s_interval_valid, format_duration_human,
 };
 use clarabel::algebra::CscMatrix;
@@ -47,34 +47,38 @@ use clarabel::solver::{DefaultSolution, DefaultSolver, IPSolver, SupportedConeT}
 /// Strict TOPP3-SOCP API for production use.
 ///
 /// # Purpose
-/// Use this entry when caller only needs a valid [`Topp3Profile`](crate::solver::topp3_socp::Topp3Profile) and treats
-/// non-accepted solver statuses as hard failures.
+/// Use this entry point to obtain [`Topp3Profile`](crate::solver::topp3_socp::Topp3Profile).
+/// The function returns an error if the solution is rejected.
 ///
 /// # Contract
-/// - Internally calls [`topp3_socp_expert`](crate::solver::topp3_socp::topp3_socp_expert).
-/// - Returns `Ok(Topp3Profile { .. })` **iff** `options.is_allow(solution.status)` is `true`.
-/// - Returns `Err(CoppError::ClarabelSolverStatus(...))` when status is not accepted.
+/// - Uses the same acceptance policy as [`topp3_socp_expert`](crate::solver::topp3_socp::topp3_socp_expert).
+/// - If [`options.is_allow_solution(&solution)`](crate::solver::topp3_socp::ClarabelOptions::is_allow_solution)
+///   returns `true`, the result is `Ok(Topp3Profile { .. })`.
+/// - If the solution is rejected, the result is `Err(CoppError::ClarabelSolverStatus(...))`.
 ///
 /// # Returns
 /// Returns accepted TOPP3 profile.
 ///
 /// # Errors
-/// Returns [`CoppError`](crate::diag::CoppError) on conic-model/solver failures and non-accepted solver status.
+/// Returns [`CoppError`](crate::diag::CoppError) if model construction or solving fails, or if the solution is rejected.
 ///
 /// More details are provided in the documentation of [`topp3_socp_expert`](crate::solver::topp3_socp::topp3_socp_expert).
 pub fn topp3_socp(
     problem: &Topp3Problem,
     options: &ClarabelOptions,
 ) -> Result<Topp3Profile, CoppError> {
-    let (result, solution) = topp3_socp_expert(problem, options)?;
-    result.ok_or_else(|| CoppError::ClarabelSolverStatus("topp3_socp".into(), solution.status))
+    Ok(topp3_socp_dispatch(problem, options, true)?
+        .result
+        .expect("strict Clarabel dispatch guarantees accepted result"))
 }
 
 /// Expert TOPP3-SOCP API with full Clarabel solution exposure.
 ///
 /// # Return contract
-/// - `Ok((Some(result), solution))`: status accepted by `options.is_allow(solution.status)`.
-/// - `Ok((None, solution))`: solve finished but status not accepted.
+/// - `Ok((Some(result), solution))` means that
+///   [`options.is_allow_solution(&solution)`](crate::solver::topp3_socp::ClarabelOptions::is_allow_solution)
+///   returned `true`.
+/// - `Ok((None, solution))` means that the solver finished but the solution was rejected.
 /// - `Err(...)`: input/model/solver-construction runtime failures.
 ///
 /// # Returns
@@ -84,13 +88,11 @@ pub fn topp3_socp(
 /// Returns [`CoppError`](crate::diag::CoppError) only for true build/runtime failures.
 ///
 /// # Contract
-/// - caller handles `None` profile when status is not accepted;
-/// - acceptance policy is controlled by `options.is_allow`.
-///   See [`ClarabelOptions::is_allow`](crate::solver::topp3_socp::ClarabelOptions::is_allow)
-///   for a status-handling example.
+/// Check the returned `Option` to determine whether a profile is available.
+/// For an example, see [`ClarabelOptions::is_allow_solution`](crate::solver::topp3_socp::ClarabelOptions::is_allow_solution).
 ///
 /// # Verbosity behavior
-/// Logging is layered by `options.verbosity()`:
+/// Logging is layered by [`options.verbosity()`](crate::solver::topp3_socp::ClarabelOptions::verbosity):
 /// - [`Silent`](Verbosity::Silent): no algorithm logs;
 /// - [`Summary`](Verbosity::Summary): lifecycle milestones and elapsed time;
 /// - [`Debug`](Verbosity::Debug): assembly-level counters and stage summaries;
@@ -99,8 +101,7 @@ pub fn topp3_socp_expert(
     problem: &Topp3Problem,
     options: &ClarabelOptions,
 ) -> Result<(Option<Topp3Profile>, DefaultSolution<f64>), CoppError> {
-    let info = topp3_socp_expert_with_info(problem, options)?;
-    let _ = &info.linsolver;
+    let info = topp3_socp_dispatch(problem, options, false)?;
     Ok((info.result, info.solution))
 }
 
@@ -110,48 +111,63 @@ pub fn topp3_socp_expert(
 /// [`DefaultSolution`](clarabel::solver::DefaultSolution), because Clarabel stores linear-solver metadata on the
 /// solver `info` object rather than inside the returned solution.
 ///
-/// Status acceptance follows
-/// [`ClarabelOptions::is_allow`](crate::solver::topp3_socp::ClarabelOptions::is_allow);
-/// see that method for the shared status-handling pattern.
+/// The `result` field contains a profile if [`ClarabelOptions::is_allow_solution`](crate::solver::topp3_socp::ClarabelOptions::is_allow_solution)
+/// accepts the solution. Otherwise it is `None`.
 pub fn topp3_socp_expert_with_info(
     problem: &Topp3Problem,
     options: &ClarabelOptions,
 ) -> Result<ClarabelExpertInfor3rd, CoppError> {
+    topp3_socp_dispatch(problem, options, false)
+}
+
+fn topp3_socp_dispatch(
+    problem: &Topp3Problem,
+    options: &ClarabelOptions,
+    strict: bool,
+) -> Result<ClarabelExpertInfor3rd, CoppError> {
     match options.verbosity() {
-        Verbosity::Silent => topp3_socp_core(problem, (options, SilentVerboser)),
-        Verbosity::Summary => topp3_socp_core(problem, (options, SummaryVerboser::new())),
-        Verbosity::Debug => topp3_socp_core(problem, (options, DebugVerboser::new())),
-        Verbosity::Trace => topp3_socp_core(problem, (options, TraceVerboser::new())),
+        Verbosity::Silent => topp3_socp_run(problem, options, SilentVerboser, strict),
+        level => topp3_socp_run(problem, options, NonSilentVerboser::new(level), strict),
     }
+}
+
+fn topp3_socp_run(
+    problem: &Topp3Problem,
+    options: &ClarabelOptions,
+    mut verboser: impl Verboser,
+    strict: bool,
+) -> Result<ClarabelExpertInfor3rd, CoppError> {
+    verboser.record_start_time();
+    crate::diag::log_solver_start(&verboser, "topp3_socp", problem.a_linearization.len());
+    let res = topp3_socp_core(problem, options, &verboser);
+    crate::copp::finish_clarabel_solve("topp3_socp", &verboser, strict, res, |info| {
+        (
+            info.result.is_some(),
+            info.solution.status,
+            info.solution.obj_val,
+        )
+    })
 }
 
 /// Core implementation for TOPP3-SOCP expert flow.
 ///
-/// # Internal contract
-/// `options_verboser` packs:
-/// - `options`: acceptance policy and Clarabel numerical settings;
-/// - `verboser`: concrete logger implementation chosen by external verbosity dispatch.
-///
 /// # Invariants
 /// - decision-variable layout always starts with contiguous `a[0..=n]` and `b[0..=n]`;
-/// - auxiliary block `[xi, eta]` has shared length `length_xi_eta(n, num_stationary)`;
-/// - extracted `(a,b)` is produced only through [`clarabel_to_copp3_solution`](crate::solver::copp3_socp::clarabel_to_copp3_solution) when status is accepted.
+/// - auxiliary block `[xi, eta]` has shared length [`length_xi_eta(n, num_stationary)`](length_xi_eta);
+/// - extracted `(a,b)` is produced only through [`clarabel_to_copp3_solution`](crate::solver::copp3_socp::clarabel_to_copp3_solution) when the solution is accepted.
 fn topp3_socp_core(
     problem: &Topp3Problem,
-    options_verboser: (&ClarabelOptions, impl Verboser),
+    options: &ClarabelOptions,
+    verboser: &impl Verboser,
 ) -> Result<ClarabelExpertInfor3rd, CoppError> {
-    let (options, mut verboser) = options_verboser;
     let idx_s_start = problem.idx_s_start;
     let a_boundary = problem.a_boundary;
     let b_boundary = problem.b_boundary;
     let num_stationary = problem.num_stationary;
-    if verboser.is_enabled(Verbosity::Summary) {
-        verboser.record_start_time();
-    }
     if verboser.is_enabled(Verbosity::Trace) {
         let settings = options.clarabel_settings();
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "topp3_socp: options snapshot -> allow(almost={}, max_iter={}, max_time={}, callback_term={}, insufficient_progress={}), tol_gap_rel={}, tol_feas={}, max_iter={}, verbose={}",
             options.is_allow(clarabel::solver::SolverStatus::AlmostSolved),
             options.is_allow(clarabel::solver::SolverStatus::MaxIterations),
@@ -169,14 +185,14 @@ fn topp3_socp_core(
     check_boundary_state_copp3_valid(a_boundary, b_boundary)?;
     let n = problem.a_linearization.len() - 1;
     let idx_s_final = idx_s_start + n;
-    if verboser.is_enabled(Verbosity::Summary) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "\ntopp3_socp started: {} <= idx_s <= {}, s_len = {}, num_stationary={:?}.",
+    if verboser.is_enabled(Verbosity::Debug) {
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
+            "topp3_socp: {} <= idx_s <= {}, s_len = {}, num_stationary={:?}.",
             idx_s_start,
             idx_s_final,
             problem.a_linearization.len(),
-            num_stationary
+            num_stationary,
         );
     }
     check_s_interval_valid("topp3_socp", idx_s_start, idx_s_final)?;
@@ -193,11 +209,11 @@ fn topp3_socp_core(
     // -s=-b+A*x
     // Step 1.1 create constraints
     let (cap_val_lp, cap_b_lp, cap_cone_lp) =
-        clarabel_standard_capacity_topp3(problem.constraints, (idx_s_start, idx_s_final));
+        clarabel_standard_capacity_topp3(problem.rows(), (idx_s_start, idx_s_final));
     let (cap_val_qp, cap_b_qp, cap_cone_qp) = clarabel_capacity_topp3_qp(n);
     if verboser.is_enabled(Verbosity::Debug) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
             "topp3_socp: capacity estimate lp(val={cap_val_lp}, b={cap_b_lp}, cone={cap_cone_lp}), qp(val={cap_val_qp}, b={cap_b_qp}, cone={cap_cone_qp}), n_var={}",
             id_eta_start + len_xi
         );
@@ -208,8 +224,8 @@ fn topp3_socp_core(
     let mut val = Vec::<f64>::with_capacity(cap_val_lp + cap_val_qp);
     let mut b = Vec::<f64>::with_capacity(cap_b_lp + cap_b_qp);
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "topp3_socp: allocated capacities row/col/val/b/cones <= {}/{}/{}/{}/{}",
             cap_val_lp + cap_val_qp,
             cap_val_lp + cap_val_qp,
@@ -220,7 +236,7 @@ fn topp3_socp_core(
     }
 
     // Step 1.2 deal with standard constraints
-    let s = problem.constraints.s_vec(idx_s_start, idx_s_final + 1)?;
+    let s = problem.rows().s_vec(idx_s_start, idx_s_final + 1)?;
     let row_before_std = row.len();
     let col_before_std = col.len();
     let val_before_std = val.len();
@@ -231,11 +247,11 @@ fn topp3_socp_core(
         &s,
         (&mut row, &mut col, &mut val, &mut b, &mut cones),
         num_stationary,
-        &verboser,
+        verboser,
     )?;
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "topp3_socp: standard-constraints delta row/col/val/b/cones = +{}/+{}/+{}/+{}/+{}",
             row.len() - row_before_std,
             col.len() - col_before_std,
@@ -258,8 +274,8 @@ fn topp3_socp_core(
         id_eta_start,
     );
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "topp3_socp: qp-aux delta row/col/val/b/cones = +{}/+{}/+{}/+{}/+{}",
             row.len() - row_before_qp,
             col.len() - col_before_qp,
@@ -286,8 +302,8 @@ fn topp3_socp_core(
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), &v| {
                 (mn.min(v), mx.max(v))
             });
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "topp3_socp: matrix built with m={}, n={}, A.nnz={}, P.nnz={}, q_range=[{}, {}]",
             b_len,
             n_var,
@@ -297,9 +313,9 @@ fn topp3_socp_core(
             q_max
         );
     }
-    if verboser.is_enabled(Verbosity::Summary) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+    if verboser.is_enabled(Verbosity::Debug) {
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
             "topp3_socp: ready to solve with row/col/val/b/cones = {row_len}/{col_len}/{val_len}/{b_len}/{cones_len} and n_var = {n_var}.",
         );
     }
@@ -310,24 +326,24 @@ fn topp3_socp_core(
     solver.solve();
     let linsolver = solver.info.linsolver.clone();
     let solution = solver.solution;
-    if verboser.is_enabled(Verbosity::Summary) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "topp3_socp: solve done, status = {:?}, elapsed = {}.",
+    if verboser.is_enabled(Verbosity::Debug) {
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Debug,
+            "topp3_socp: Clarabel status = {:?}, elapsed = {}.",
             solution.status,
             format_duration_human(verboser.elapsed())
         );
     }
     if verboser.is_enabled(Verbosity::Trace) {
         let show = solution.x.len().min(3);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "topp3_socp: solution x_len={}, head={:?}",
             solution.x.len(),
             &solution.x[0..show]
         );
     }
-    let result = if options.is_allow(solution.status) {
+    let result = if options.is_allow_solution(&solution) {
         Some(clarabel_to_copp3_solution(
             &solution.x.as_slice()[0..2 * (n + 1)],
             &s,
@@ -337,10 +353,10 @@ fn topp3_socp_core(
         None
     };
     if verboser.is_enabled(Verbosity::Trace) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
+        crate::diag::copp_log!(
+            crate::diag::Verbosity::Trace,
             "topp3_socp: allow(status)={}, extracted_profile={}",
-            options.is_allow(solution.status),
+            options.is_allow_solution(&solution),
             if result.is_some() {
                 "Some(Topp3Profile)"
             } else {
@@ -488,10 +504,10 @@ mod tests {
     use crate::copp::copp2::stable::topp2_ra::topp2_ra;
     use crate::copp::copp3::stable::basic::{Topp3ProblemBuilder, s_to_t_topp3};
     use crate::copp::{ClarabelOptions, ClarabelOptionsBuilder};
-    use crate::path::{add_symmetric_axial_limits_for_test, lissajous_path_for_test};
-    use crate::robot::robot_core::Robot;
+    use crate::path::{lissajous_path_for_test, symmetric_limits_for_test};
+    use crate::robot::Robot;
+    use crate::robot::test_models::config_rows;
     use crate::solver::topp3_lp::topp3_lp;
-    use core::f64;
     use nalgebra::DMatrix;
     use std::time::Instant;
 
@@ -500,8 +516,6 @@ mod tests {
         run_test_topp3_lp_qp_repeated(1, false)
     }
 
-    /// Conditions: release, --include-ignored, CPU = Intel(R) Core(TM) Ultra 9 285K.
-    /// AAverage (fail 1): tc_ra = 0.3294 ms, tc_lp = 257.8678 ms, tc_qp = 327.9065 ms, tf_ra = 6.1838, tf_lp = 7.1079, tf_qp = 7.1079
     #[test]
     #[ignore = "slow"]
     fn test_topp3_lp_qp_robust() -> Result<(), CoppError> {
@@ -519,7 +533,7 @@ mod tests {
         let (_s_uniform, path, _, _) =
             lissajous_path_for_test(dim, n, &mut rng).expect("random range is valid");
 
-        let mut robot = Robot::with_capacity(dim, n);
+        let robot = Robot::new(dim)?;
         let s = DMatrix::<f64>::from_fn(1, n, |_, j| {
             (j as f64
                 + (if 0 < j && 2 * j < n { 0.5 } else { 0.0 }
@@ -528,21 +542,22 @@ mod tests {
                     / n as f64)
                 * (1.0 / (n - 1) as f64)
         });
-        robot
-            .with_s(&s.as_view())?
-            .with_q_from_path_3rd(&path, 0, n)?;
-        add_symmetric_axial_limits_for_test(&mut robot, 1.0, 1.0, Some(5.0))?;
+        let instance = robot.track(robot.config(), path, s.as_slice())?;
+        let constraints = config_rows(&instance, symmetric_limits_for_test(1.0, 1.0, Some(5.0)))?;
 
-        let topp2_problem = Topp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0)).build()?;
+        let topp2_problem =
+            Topp2ProblemBuilder::new((&instance, &constraints), (0, n - 1), (0.0, 0.0)).build()?;
         let start = Instant::now();
         let a_ra = topp2_ra(&topp2_problem, options_ra)?;
         let tc_ra = start.elapsed().as_secs_f64() * 1E3;
         let (tf_ra, _) = s_to_t_topp2(s.as_slice(), &a_ra, 0.0)?;
 
-        robot.constraints.amax_substitute(&a_ra, 0)?;
-        let topp3_problem = Topp3ProblemBuilder::new(&mut robot, 0, &a_ra, (0.0, 0.0), (0.0, 0.0))
-            .with_num_stationary_max(2)
-            .build_with_linearization()?;
+        // The TOPP2-RA profile is the first-order upper bound of the third-order problem.
+        let topp3_problem =
+            Topp3ProblemBuilder::new((&instance, &constraints), 0, &a_ra, (0.0, 0.0), (0.0, 0.0))
+                .with_num_stationary_max(2)
+                .with_amax_substitute(&a_ra)
+                .build_with_linearization()?;
 
         let start = Instant::now();
         let profile_lp = topp3_lp(&topp3_problem, options_lp)?;
@@ -583,7 +598,7 @@ mod tests {
                 run_one_topp3_lp_qp_case(&options_ra, &options_lp, &options_qp)
             {
                 if flag_print_step {
-                    crate::verbosity_log!(
+                    crate::diag::copp_log!(
                         crate::diag::Verbosity::Summary,
                         "Exp #{}: tc_ra = {:.4} ms, tc_lp = {:.4} ms, tc_qp = {:.4} ms, tf_ra = {:.4}, tf_lp = {:.4}, tf_qp = {:.4}",
                         i_exp + 1,
@@ -605,7 +620,7 @@ mod tests {
             }
         }
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "Average (fail {}): tc_ra = {:.4} ms, tc_lp = {:.4} ms, tc_qp = {:.4} ms, tf_ra = {:.4}, tf_lp = {:.4}, tf_qp = {:.4}",
             n_exp - succeed,

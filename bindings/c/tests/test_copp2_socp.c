@@ -6,6 +6,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "copp/copp.h"
 
@@ -69,27 +70,23 @@ int main(void)
     double vel_min[DIM] = {-10.0, -10.0, -10.0};
     double acc_max[DIM] = {50.0, 50.0, 50.0};
     double acc_min[DIM] = {-50.0, -50.0, -50.0};
-    double torque_max_grid[DIM * NUM_POINTS];
-    double torque_min_grid[DIM * NUM_POINTS];
     double normalize[DIM] = {1.0, 1.0, 1.0};
-
-    for (size_t j = 0; j < NUM_POINTS; ++j)
-    {
-        for (size_t i = 0; i < DIM; ++i)
-        {
-            torque_max_grid[i + j * DIM] = 1.0e6;
-            torque_min_grid[i + j * DIM] = -1.0e6;
-        }
-    }
 
     struct CoppPath *path = NULL;
     struct CoppRobot *robot = NULL;
+    struct CoppLimitSet *limits = NULL;
+    struct CoppPathInstance *instance = NULL;
+    struct CoppConstraints *constraints = NULL;
+    struct CoppSpace joints;
+    struct CoppKinematicLimits kinematic = {0};
+    struct CoppTorqueLimits torque = {0};
     struct CoppVecF64 a_thermal = {NULL, 0, 0};
     struct CoppVecF64 a_tv = {NULL, 0, 0};
     struct CoppVecF64 t_s = {NULL, 0, 0};
-    struct Copp2SocpResult expert_result = {0};
+    struct Copp2SocpResult expert_result;
     struct CoppPathOptions path_options;
     struct CoppClarabelOptions socp_options;
+    memset(&expert_result, 0, sizeof(expert_result));
 
     struct CoppMatrixViewF64 waypoints_view =
         COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(waypoints, DIM, NUM_WAYPOINTS);
@@ -104,64 +101,71 @@ int main(void)
         return 1;
     }
 
-    status = copp_robot_create(DIM, NUM_POINTS, &robot);
+    status = copp_robot_create(DIM, point_inverse_dynamics, NULL, &robot);
     if (expect_ok(status, "copp_robot_create"))
     {
         copp_path_free(path);
         return 1;
     }
-    status = copp_robot_set_inverse_dynamics(robot, point_inverse_dynamics, NULL);
-    if (expect_ok(status, "copp_robot_set_inverse_dynamics"))
+
+    status = copp_robot_config(robot, &joints);
+    if (expect_ok(status, "copp_robot_config"))
     {
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    status = copp_limit_set_create(robot, &limits);
+    if (expect_ok(status, "copp_limit_set_create"))
+    {
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+
+    /*
+     * vel_min_i <= dq_i/dt <= vel_max_i and acc_min_i <= d^2q_i/dt^2 <= acc_max_i
+     * for each joint i.
+     */
+    kinematic.component_velocity = copp_signed_bound(copp_bound_per_component(vel_max, DIM),
+                                                     copp_bound_per_component(vel_min, DIM));
+    kinematic.component_acceleration = copp_signed_bound(copp_bound_per_component(acc_max, DIM),
+                                                         copp_bound_per_component(acc_min, DIM));
+    status = copp_limit_set_add_kinematic(limits, joints, &kinematic);
+    if (expect_ok(status, "copp_limit_set_add_kinematic"))
+    {
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+
+    /* |tau_i| <= 1e6 for each joint i, with the torques from the inverse dynamics. */
+    torque.torque = copp_signed_bound_symmetric(1.0e6);
+    status = copp_limit_set_add_dynamic(limits, &torque);
+    if (expect_ok(status, "copp_limit_set_add_dynamic"))
+    {
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
 
     struct CoppSliceF64 s_slice = {s, NUM_POINTS};
-    status = copp_robot_append_s(robot, s_slice);
-    if (expect_ok(status, "copp_robot_append_s"))
+    status = copp_robot_track_path(robot, joints, path, s_slice, &instance);
+    if (expect_ok(status, "copp_robot_track_path"))
     {
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
-
-    status = copp_robot_sample_path_2nd(robot, path, 0, NUM_POINTS);
-    if (expect_ok(status, "copp_robot_sample_path_2nd"))
+    status = copp_path_instance_generate_constraints(instance, limits, &constraints);
+    if (expect_ok(status, "copp_path_instance_generate_constraints"))
     {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-
-    struct CoppSliceF64 vel_max_slice = {vel_max, DIM};
-    struct CoppSliceF64 vel_min_slice = {vel_min, DIM};
-    status = copp_add_axial_velocity_limits(robot, 0, NUM_POINTS, vel_max_slice, vel_min_slice);
-    if (expect_ok(status, "copp_add_axial_velocity_limits"))
-    {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-
-    struct CoppSliceF64 acc_max_slice = {acc_max, DIM};
-    struct CoppSliceF64 acc_min_slice = {acc_min, DIM};
-    status = copp_add_axial_acceleration_limits(robot, 0, NUM_POINTS, acc_max_slice, acc_min_slice);
-    if (expect_ok(status, "copp_add_axial_acceleration_limits"))
-    {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-
-    struct CoppMatrixViewF64 torque_max_view =
-        COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(torque_max_grid, DIM, NUM_POINTS);
-    struct CoppMatrixViewF64 torque_min_view =
-        COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(torque_min_grid, DIM, NUM_POINTS);
-    status = copp_add_axial_torque_limits_matrix(robot, 0, torque_max_view, torque_min_view);
-    if (expect_ok(status, "copp_add_axial_torque_limits_matrix"))
-    {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -170,6 +174,9 @@ int main(void)
     status = copp_clarabel_default_options(&socp_options);
     if (expect_ok(status, "copp_clarabel_default_options"))
     {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -183,7 +190,8 @@ int main(void)
         {COPP_OBJECTIVE_KIND_THERMAL_ENERGY, 1.0, empty, empty, normalize_slice},
     };
     struct Copp2Problem thermal_problem = {
-        robot,
+        instance,
+        constraints,
         0,
         NUM_POINTS - 1,
         0.0,
@@ -194,6 +202,9 @@ int main(void)
     status = copp2_socp(thermal_problem, socp_options, &a_thermal);
     if (expect_ok(status, "copp2_socp thermal"))
     {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -202,6 +213,9 @@ int main(void)
     {
         fprintf(stderr, "unexpected COPP2-SOCP thermal a profile shape\n");
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -213,6 +227,9 @@ int main(void)
     if (expect_ok(status, "copp_s_to_t_2nd"))
     {
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -222,6 +239,9 @@ int main(void)
         fprintf(stderr, "invalid COPP2-SOCP thermal time profile\n");
         copp_vec_f64_free(t_s);
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -232,6 +252,9 @@ int main(void)
     {
         copp_vec_f64_free(t_s);
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -247,6 +270,9 @@ int main(void)
         copp2_socp_result_free(expert_result);
         copp_vec_f64_free(t_s);
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -259,6 +285,9 @@ int main(void)
         copp2_socp_result_free(expert_result);
         copp_vec_f64_free(t_s);
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -270,7 +299,8 @@ int main(void)
         {COPP_OBJECTIVE_KIND_TOTAL_VARIATION_TORQUE, 1.0, empty, empty, normalize_slice},
     };
     struct Copp2Problem tv_problem = {
-        robot,
+        instance,
+        constraints,
         0,
         NUM_POINTS - 1,
         0.0,
@@ -283,6 +313,9 @@ int main(void)
     {
         copp_vec_f64_free(t_s);
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -293,6 +326,9 @@ int main(void)
         copp_vec_f64_free(a_tv);
         copp_vec_f64_free(t_s);
         copp_vec_f64_free(a_thermal);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -306,6 +342,9 @@ int main(void)
     copp_vec_f64_free(a_tv);
     copp_vec_f64_free(t_s);
     copp_vec_f64_free(a_thermal);
+    copp_constraints_free(constraints);
+    copp_path_instance_free(instance);
+    copp_limit_set_free(limits);
     copp_robot_free(robot);
     copp_path_free(path);
     return 0;

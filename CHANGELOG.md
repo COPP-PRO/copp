@@ -4,6 +4,43 @@ All notable changes to this project are documented in this file.
 
 This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking
+
+- [All languages] Redesigned the robot API around three objects: a `Robot` model, a `PathInstance` that puts a path on stations, and a `LimitSet` that `generate_constraints` turns into `Constraints`. The old robot methods for stations, path derivatives, and axial limits are removed.
+- [All languages] Limits are now `Bound` values in `KinematicLimits` and `TorqueLimits`, which replace the axial limits.
+- [All languages] Removed the implicit point mass for torque limits and torque objectives. Attach `PointMass` for the previous `tau = ddq` behavior.
+- [All languages] Problems take the constraints, and optionally the path instance, and no longer modify them.
+- [All languages] Paths, constraints, and problems validate their inputs earlier, including a path regularity check (`DEFAULT_PATH_REGULARITY_TOL`).
+- [All languages] Waypoint paths now reject consecutive duplicate waypoints.
+- [All languages] `InterpolationMode::UniformTimeGrid` now includes the last whole time step.
+- [Rust] `Dynamics` replaces `RobotBasic` and `RobotTorque`; `PathError` and `ConstraintError` gained variants.
+- [Rust] Removed `Copp3Problem::set_a_linearization` and the `verbosity_log!` macro; `Copp3Problem::set_objective` now returns a `Result`.
+
+### Added
+
+- [All languages] Added `ScpSolver`, the recommended solver for third-order problems, with the TOPP3-LP, TOPP3-SOCP, and COPP3-SOCP backends.
+- [All languages] Added `Path::from_line_segment` and `Path::from_polyline_legs`.
+- [All languages] Added support for supplying torque coefficients directly to COPP2-SOCP and COPP3-SOCP problems.
+- [Python] Added `InfeasibleError`, `UnboundedError`, and `SolverError`, and a choice of where solver messages go.
+- [Rust] Added the `fma` feature, enabled by default, which uses fused multiply-add on targets that have the instruction.
+
+### Changed
+
+- [All languages] Sorted the examples into topic folders.
+- [MATLAB] Lowered the minimum MATLAB release to R2024a.
+- [All languages] Relaxed the Clarabel tolerances of the COPP3-SOCP examples to `1e-6`, because the default `1e-8` can stall with a thermal energy objective.
+
+### Fixed
+
+- [All languages] Fixed a too tight bound on `a` next to a stationary boundary in third-order problems with `num_stationary_max` of 2 or more.
+- [All languages] Improved the numerical robustness of TOPP2-RA near zero velocity.
+- [All languages] Fixed edge cases in Clarabel status handling, time sampling, and station indexing.
+- [All languages] Fixed the thermal energy objective of COPP2-SOCP for constant torques such as gravity.
+- [C / C++ / Python / MATLAB] Fixed the thermal energy value reported by COPP3-SOCP.
+- [C / C++ / Python / MATLAB] Improved error messages and error handling in the bindings.
+
 ## [0.2.3]
 
 ### Breaking

@@ -1,5 +1,9 @@
 name: C ABI
 
+# Builds, tests, and packages the C ABI SDK across Linux, Windows, and macOS.
+# Linux packages are built inside an Ubuntu 20.04 LTS container so shipped
+# binaries maintain the official Linux compatibility floor (GLIBC <= 2.31).
+
 on:
   push:
     branches:
@@ -25,26 +29,149 @@ env:
   CBINDGEN_VERSION: 0.29.2
 
 jobs:
+  build-package-linux:
+    if: github.repository == 'COPP-PRO/copp'
+    name: linux-x86_64-gnu (Ubuntu 20.04) / ${{ matrix.link }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64-gnu
+            link: dynamic
+            static_flag: OFF
+          - platform: linux-x86_64-gnu
+            link: static
+            static_flag: ON
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare package metadata
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_LINK: ${{ matrix.link }}
+        run: |
+          set -euo pipefail
+          ref_name="$REF_NAME"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            ref_name="pr-$PR_NUMBER"
+          fi
+          safe_ref="$(printf '%s' "$ref_name" | sed -E 's/[^A-Za-z0-9._-]/-/g')"
+          echo "COPP_PACKAGE_NAME=copp-c-${safe_ref}-${MATRIX_PLATFORM}-${MATRIX_LINK}" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable snapshot 2026-08-05
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: c-abi-ubuntu2004-${{ matrix.platform }}-${{ matrix.link }}
+
+      - name: Install cbindgen and verify committed C headers
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo install cbindgen --version $env:CBINDGEN_VERSION --locked
+          ./bindings/c/scripts/generate_headers.ps1
+          $changes = git status --porcelain -- bindings/c/include/copp
+          if ($changes) {
+            git diff -- bindings/c/include/copp
+            $changes
+            exit 1
+          }
+
+      - name: Build, test, verify GLIBC<=2.31 floor, and package inside Ubuntu 20.04
+        env:
+          STATIC_FLAG: ${{ matrix.static_flag }}
+        run: |
+          set -euo pipefail
+          docker run -i --rm \
+            -v "$PWD:/work" \
+            -v "${CARGO_HOME:-$HOME/.cargo}:/root/.cargo" \
+            -v "${RUSTUP_HOME:-$HOME/.rustup}:/root/.rustup" \
+            -w /work \
+            -e "CARGO_HOME=/root/.cargo" \
+            -e "RUSTUP_HOME=/root/.rustup" \
+            -e "PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e "RUSTFLAGS=$RUSTFLAGS" \
+            -e "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" \
+            -e "STATIC_FLAG=$STATIC_FLAG" \
+            -e "COPP_PACKAGE_NAME=$COPP_PACKAGE_NAME" \
+            -e GITHUB_SHA \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            ubuntu:20.04 bash -euo pipefail <<'EOF_DOCKER'
+          trap 'chown -R "$HOST_UID:$HOST_GID" /work /root/.cargo 2>/dev/null || true' EXIT
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential cmake pkg-config libfontconfig1-dev binutils python3 >/dev/null
+
+          cargo build --release --locked --lib --features c
+
+          if [ "$STATIC_FLAG" = "OFF" ]; then
+            python3 -c "import re, subprocess, sys; out = subprocess.check_output(['readelf', '-V', 'target/release/libcopp.so'], text=True); bad = sorted(f'GLIBC_{v}' for v in set(re.findall(r'GLIBC_(\d+(?:\.\d+)*)', out)) if [int(x) for x in v.split('.')] > [2, 31]); sys.exit('Exceeded Ubuntu 20.04 GLIBC<=2.31 floor: ' + ', '.join(bad)) if bad else print('Verified Ubuntu 20.04 ABI floor (GLIBC <= 2.31) on target/release/libcopp.so')"
+          fi
+
+          cmake -S bindings/c -B bindings/c/build-c-abi \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCOPP_LINK_STATIC="$STATIC_FLAG" \
+            -DCOPP_BUILD_TESTS=ON \
+            -DCOPP_BUILD_EXAMPLES=ON \
+            -DCOPP_TEST_EXAMPLES=ON \
+            -DCOPP_BUILD_INSTALL_TESTS=ON
+          cmake --build bindings/c/build-c-abi --config Release --parallel
+          (cd bindings/c/build-c-abi && ctest --output-on-failure -C Release)
+
+          prefix="dist/$COPP_PACKAGE_NAME"
+          rm -rf "$prefix"
+          cmake --install bindings/c/build-c-abi --config Release --prefix "$prefix"
+          python3 .github/scripts/package_sdk_docs.py c "$prefix"
+
+          mkdir -p release-artifacts
+          archive="release-artifacts/${COPP_PACKAGE_NAME}.zip"
+          (cd dist && cmake -E tar cfv "../$archive" --format=zip "$COPP_PACKAGE_NAME")
+          sha256sum "$archive" | awk -v name="${COPP_PACKAGE_NAME}.zip" '{print $1 "  " name}' > "${archive}.sha256"
+
+          rm -rf release-smoke
+          mkdir -p release-smoke/extract
+          (cd release-smoke/extract && cmake -E tar xf "../../$archive")
+          cmake -S bindings/c/tests/package_consumer -B release-smoke/build \
+            -DCMAKE_PREFIX_PATH="$PWD/release-smoke/extract/$COPP_PACKAGE_NAME" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build release-smoke/build --config Release --parallel
+          (cd release-smoke/build && ctest --output-on-failure -C Release)
+          EOF_DOCKER
+
+      - name: Upload release package artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.COPP_PACKAGE_NAME }}
+          path: |
+            release-artifacts/${{ env.COPP_PACKAGE_NAME }}.zip
+            release-artifacts/${{ env.COPP_PACKAGE_NAME }}.zip.sha256
+          if-no-files-found: error
+
   build-package:
+    if: github.repository == 'COPP-PRO/copp'
     name: ${{ matrix.platform }} / ${{ matrix.link }}
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+      RUSTFLAGS: ${{ matrix.os == 'macos-15' && '-C target-cpu=apple-m1' || '-C target-cpu=generic' }}
 
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64-gnu
-            arch: X64
-            link: dynamic
-            static_flag: OFF
-          - os: ubuntu-24.04
-            platform: linux-x86_64-gnu
-            arch: X64
-            link: static
-            static_flag: ON
           - os: windows-2022
             platform: windows-x86_64-msvc
             arch: X64
@@ -86,10 +213,13 @@ jobs:
 
       - name: Prepare package metadata
         shell: pwsh
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          $refName = "${{ github.ref_name }}"
-          if ("${{ github.event_name }}" -eq "pull_request") {
-            $refName = "pr-${{ github.event.pull_request.number }}"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $refName = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
+            $refName = "pr-$env:PR_NUMBER"
           }
           $safeRefName = $refName -replace '[^A-Za-z0-9._-]', '-'
           "COPP_PACKAGE_NAME=copp-c-$safeRefName-${{ matrix.platform }}-${{ matrix.link }}" >> $env:GITHUB_ENV
@@ -102,15 +232,10 @@ jobs:
       - name: Verify runner architecture
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           if ("${{ runner.arch }}" -ne "${{ matrix.arch }}") {
             throw "Expected runner architecture ${{ matrix.arch }}, got ${{ runner.arch }}."
           }
-
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libfontconfig1-dev
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -125,11 +250,14 @@ jobs:
 
       - name: Generate C headers
         shell: pwsh
-        run: ./bindings/c/scripts/generate_headers.ps1
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./bindings/c/scripts/generate_headers.ps1
 
       - name: Check generated C headers are committed
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $changes = git status --porcelain -- bindings/c/include/copp
           if ($changes) {
             git diff -- bindings/c/include/copp
@@ -140,6 +268,7 @@ jobs:
       - name: Configure C tests and examples
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -S bindings/c -B bindings/c/build-c-abi `
             -DCMAKE_BUILD_TYPE=Release `
             -DCOPP_LINK_STATIC=${{ matrix.static_flag }} `
@@ -157,24 +286,21 @@ jobs:
       - name: Install C SDK package
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $prefix = Join-Path "dist" $env:COPP_PACKAGE_NAME
           cmake --install bindings/c/build-c-abi --config Release --prefix $prefix
 
-          Copy-Item README.md (Join-Path $prefix "README.md")
-          Copy-Item CHANGELOG.md (Join-Path $prefix "CHANGELOG.md")
-          Copy-Item bindings/c/README.md (Join-Path $prefix "C-README.md")
-          Copy-Item bindings/c/examples (Join-Path $prefix "examples") -Recurse
+          $python = if ($IsWindows) { "python" } else { "python3" }
+          & $python .github/scripts/package_sdk_docs.py c $prefix
 
-          $license = Get-ChildItem -Path . -File |
-            Where-Object { $_.Name -match '^(LICENSE|COPYING)(\..*)?$' } |
-            Select-Object -First 1
-          if ($license) {
-            Copy-Item $license.FullName (Join-Path $prefix $license.Name)
-          }
+      - name: Check the minimum macOS version of the SDK
+        if: runner.os == 'macOS'
+        run: python3 .github/scripts/check_macos_deployment_target.py "dist/$COPP_PACKAGE_NAME"
 
       - name: Archive C SDK package
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force release-artifacts | Out-Null
           $archive = Join-Path "release-artifacts" "$env:COPP_PACKAGE_NAME.zip"
 
@@ -189,6 +315,7 @@ jobs:
       - name: Smoke test archived package
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $archive = Join-Path "release-artifacts" "$env:COPP_PACKAGE_NAME.zip"
           $extractRoot = Join-Path "release-smoke" "extract"
           $buildDir = Join-Path "release-smoke" "build"
@@ -216,8 +343,10 @@ jobs:
 
   publish-draft:
     name: Create Draft GitHub Release
-    needs: build-package
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-package
+      - build-package-linux
+    if: github.repository == 'COPP-PRO/copp' && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -235,6 +364,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $assetPaths = @(
             Get-ChildItem release-assets -Recurse -File |
               Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*.zip.sha256" } |
@@ -247,15 +377,31 @@ jobs:
 
           $notesFile = "release-notes.md"
           @'
-          Prebuilt C ABI and C++ SDK packages, MATLAB toolboxes, and Python distributions are attached below by their platform workflows.
-
-          Native SDK and toolbox assets are separated by operating system and CPU architecture. Python installers use standard wheel platform tags.
+          Choose the C ABI or C++ SDK for your operating system and CPU architecture.
+          A single MATLAB toolbox includes the native gateways for all supported platforms.
+          Python wheels use standard platform tags.
 
           See CHANGELOG.md in this tag for API changes and breaking changes.
           '@ | Set-Content -Path $notesFile -NoNewline
 
-          $isDraft = & gh release view $env:RELEASE_TAG --json isDraft --jq ".isDraft" 2>$null
-          $releaseExists = $LASTEXITCODE -eq 0
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          try {
+            $viewOut = & gh release view $env:RELEASE_TAG --json isDraft --jq ".isDraft" 2>&1
+            $viewCode = $LASTEXITCODE
+          } finally {
+            $PSNativeCommandUseErrorActionPreference = $prevNativePref
+          }
+          $viewText = ($viewOut | Out-String).Trim()
+          if ($viewCode -eq 0) {
+            $releaseExists = $true
+            $isDraft = $viewText
+          } elseif ($viewText -match 'release not found|not found|HTTP 404') {
+            $releaseExists = $false
+            $isDraft = ""
+          } else {
+            throw "Failed to query release ${env:RELEASE_TAG} (exit $viewCode): $viewText"
+          }
           if ($releaseExists) {
             if (("$isDraft").Trim() -ne "true") {
               throw "Release $env:RELEASE_TAG is already published; refusing to overwrite its assets."

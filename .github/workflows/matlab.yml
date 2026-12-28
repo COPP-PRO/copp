@@ -20,12 +20,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  COPP_MATLAB_RELEASE: R2024b
+  COPP_MATLAB_RELEASE: R2024a
   RUSTFLAGS: "-C target-cpu=generic"
   RUST_VERSION: 1.97.1
 
 jobs:
   build:
+    if: github.repository == 'COPP-PRO/copp'
     name: ${{ matrix.platform }} build
     runs-on: ${{ matrix.os }}
     strategy:
@@ -61,6 +62,7 @@ jobs:
       - name: Verify runner architecture
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           if ("${{ runner.arch }}" -ne "${{ matrix.arch }}") {
             throw "Expected runner architecture ${{ matrix.arch }}, got ${{ runner.arch }}."
           }
@@ -115,6 +117,12 @@ jobs:
             % asserts that none of them failed, so a failing test fails the job.
             run_tests();
 
+            % The tests do not run the examples. An error in one ends the job.
+            exampleFiles = dir(fullfile(matlabRoot, "examples", "solvers", "*.m"));
+            for exampleIndex = 1:numel(exampleFiles)
+                run(fullfile(exampleFiles(exampleIndex).folder, exampleFiles(exampleIndex).name));
+            end
+
       - name: Upload MEX gateway artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -123,6 +131,7 @@ jobs:
           if-no-files-found: error
 
   package:
+    if: github.repository == 'COPP-PRO/copp'
     name: Package universal toolbox
     needs: build
     runs-on: ubuntu-24.04
@@ -142,24 +151,11 @@ jobs:
 
       - name: Prepare package metadata
         shell: pwsh
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          $refName = $env:GITHUB_REF_NAME
-          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
-            $refName = "pr-${{ github.event.pull_request.number }}"
-          }
-
-          $safeRefName = $refName -replace '[^A-Za-z0-9._-]', '-'
-          $toolboxVersion = "0.0.1"
-
-          if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
-            if ($tagVersion -match '^[0-9]+(\.[0-9]+){1,3}([+-].*)?$') {
-              $toolboxVersion = ($tagVersion -split '[+-]')[0]
-            }
-          }
-
-          "COPP_MATLAB_PACKAGE_NAME=copp-matlab-$safeRefName" >> $env:GITHUB_ENV
-          "COPP_MATLAB_TOOLBOX_VERSION=$toolboxVersion" >> $env:GITHUB_ENV
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./bindings/matlab/ci/prepare_package.ps1
 
       - name: Set up MATLAB
         uses: matlab-actions/setup-matlab@f9e43010f1ae678f7cfa0542fe2a4f60f7d1ad8d # v3.1.0
@@ -177,115 +173,14 @@ jobs:
         uses: matlab-actions/run-command@bfa857648f4895aa98a446fe41c85e0788421ed5 # v3.3.0
         with:
           command: |
-            repo = string(pwd);
-            matlabRoot = fullfile(repo, "bindings", "matlab");
+            addpath(fullfile(pwd, "bindings", "matlab", "ci"));
+            package_toolbox("LICENSE");
 
-            packageDir = "+copp";
-            assert(isfolder(fullfile(matlabRoot, packageDir)), "COPP MATLAB package folder was not found.");
-
-            toolboxName = "COPP for MATLAB";
-
-            artifactRoot = fullfile(repo, "release-artifacts");
-            stageRoot = fullfile(repo, "dist", getenv("COPP_MATLAB_PACKAGE_NAME"));
-            if isfolder(artifactRoot)
-                rmdir(artifactRoot, "s");
-            end
-            if isfolder(stageRoot)
-                rmdir(stageRoot, "s");
-            end
-            mkdir(artifactRoot);
-            mkdir(stageRoot);
-
-            copyfile(fullfile(matlabRoot, packageDir), fullfile(stageRoot, packageDir));
-            copyfile(fullfile(matlabRoot, "examples"), fullfile(stageRoot, "examples"));
-            copyfile(fullfile(matlabRoot, "README.md"), fullfile(stageRoot, "MATLAB-README.md"));
-            % The repository README stays out of the toolbox: it is the
-            % Rust-facing overview, and every relative link in it dangles once
-            % it is separated from the repository tree.
-            for fileName = ["CHANGELOG.md", "LICENSE"]
-                sourceFile = fullfile(repo, fileName);
-                if isfile(sourceFile)
-                    copyfile(sourceFile, fullfile(stageRoot, fileName));
-                end
-            end
-
-            % Collect every platform's MEX gateway into a single package. A
-            % missing platform has to fail the job here: the toolbox would still
-            % package and install, and would only break at the first call on the
-            % platform whose gateway went missing.
-            internalDir = fullfile(stageRoot, packageDir, "+internal");
-            gateways = dir(fullfile(repo, "mex-gateways", "copp_mex.mex*"));
-            assert(~isempty(gateways), "No MEX gateways were downloaded from the build jobs.");
-            gatewayNames = string({gateways.name});
-            for extension = ["mexa64", "mexmaca64", "mexmaci64", "mexw64"]
-                assert(any(gatewayNames == "copp_mex." + extension), ...
-                    "No MEX gateway was downloaded for %s. Found: %s", ...
-                    extension, strjoin(gatewayNames, ", "));
-            end
-            assert(numel(gateways) == 4, ...
-                "Expected exactly 4 MEX gateways, found %d: %s", ...
-                numel(gateways), strjoin(gatewayNames, ", "));
-            for i = 1:numel(gateways)
-                copyfile(fullfile(gateways(i).folder, gateways(i).name), internalDir);
-            end
-
-            toolboxId = "0d55637d-8f40-49b9-9d1a-7cad2cf11bd1";
-            toolboxVersion = string(getenv("COPP_MATLAB_TOOLBOX_VERSION"));
-            outputFile = fullfile(artifactRoot, string(getenv("COPP_MATLAB_PACKAGE_NAME")) + ".mltbx");
-
-            previousDir = pwd;
-            cd(stageRoot);
-            opts = matlab.addons.toolbox.ToolboxOptions(stageRoot, toolboxId);
-            opts.ToolboxName = toolboxName;
-            opts.ToolboxVersion = toolboxVersion;
-            opts.Summary = "MATLAB bindings for COPP.";
-            opts.Description = "MATLAB package wrapping the COPP native solver core through a MEX gateway.";
-            opts.AuthorName = "TOPP-THU";
-            opts.AuthorEmail = "hello@copp.pro";
-            opts.ToolboxMatlabPath = {"."};
-            opts.OutputFile = outputFile;
-            opts.MinimumMatlabRelease = string(getenv("COPP_MATLAB_RELEASE"));
-            opts.MaximumMatlabRelease = "";
-            opts.SupportedPlatforms.Win64 = true;
-            opts.SupportedPlatforms.Mac = true;
-            opts.SupportedPlatforms.Glnxa64 = true;
-            opts.SupportedPlatforms.MatlabOnline = false;
-
-            matlab.addons.toolbox.packageToolbox(opts);
-            cd(previousDir);
-
-      - name: Generate SHA256
+      - name: Create stable toolbox copy and SHA256 files
         shell: pwsh
         run: |
-          $toolbox = Get-ChildItem -Path release-artifacts -Filter "*.mltbx" | Select-Object -First 1
-          if (-not $toolbox) {
-            throw "No MATLAB toolbox was generated."
-          }
-
-          $hash = Get-FileHash $toolbox.FullName -Algorithm SHA256
-          "$($hash.Hash.ToLower())  $($toolbox.Name)" |
-            Set-Content -Path "$($toolbox.FullName).sha256" -NoNewline
-
-      # Must run after "Generate SHA256", which selects the single .mltbx by wildcard.
-      # The stable name lets install_copp() resolve the newest release from
-      # /releases/latest/download/ without calling api.github.com. The tagged asset
-      # remains the immutable copy; this one is overwritten by every release.
-      - name: Add stable-name toolbox copy
-        shell: pwsh
-        run: |
-          $taggedName = "$env:COPP_MATLAB_PACKAGE_NAME.mltbx"
-          $taggedPath = Join-Path "release-artifacts" $taggedName
-          if (-not (Test-Path -LiteralPath $taggedPath)) {
-            throw "Expected MATLAB toolbox was not found: $taggedPath"
-          }
-
-          $stableName = "copp-matlab.mltbx"
-          $stablePath = Join-Path "release-artifacts" $stableName
-          Copy-Item -LiteralPath $taggedPath -Destination $stablePath -Force
-
-          $hash = Get-FileHash -LiteralPath $stablePath -Algorithm SHA256
-          "$($hash.Hash.ToLower())  $stableName" |
-            Set-Content -Path "$stablePath.sha256" -NoNewline
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./bindings/matlab/ci/checksum_toolbox.ps1
 
       - name: Upload MATLAB toolbox artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -297,6 +192,7 @@ jobs:
           if-no-files-found: error
 
   verify:
+    if: github.repository == 'COPP-PRO/copp'
     name: ${{ matrix.platform }} install check
     needs: package
     runs-on: ${{ matrix.os }}
@@ -365,7 +261,7 @@ jobs:
   publish-draft:
     name: Attach MATLAB Toolbox to Draft Release
     needs: verify
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'COPP-PRO/copp' && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -385,6 +281,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $assetPaths = @(
             Get-ChildItem release-assets -Recurse -File |
               Where-Object { $_.Name -like "*.mltbx" -or $_.Name -like "*.mltbx.sha256" } |
@@ -397,9 +294,21 @@ jobs:
 
           $deadline = (Get-Date).AddMinutes(30)
           while ($true) {
-            $isDraft = & gh release view $env:RELEASE_TAG --json isDraft --jq ".isDraft" 2>$null
-            if ($LASTEXITCODE -eq 0) {
+            $prevNativePref = $PSNativeCommandUseErrorActionPreference
+            $PSNativeCommandUseErrorActionPreference = $false
+            try {
+              $viewOut = & gh release view $env:RELEASE_TAG --json isDraft --jq ".isDraft" 2>&1
+              $viewCode = $LASTEXITCODE
+            } finally {
+              $PSNativeCommandUseErrorActionPreference = $prevNativePref
+            }
+            $viewText = ($viewOut | Out-String).Trim()
+            if ($viewCode -eq 0) {
+              $isDraft = $viewText
               break
+            }
+            if ($viewText -notmatch 'release not found|not found|HTTP 404') {
+              throw "Failed to query release ${env:RELEASE_TAG} (exit $viewCode): $viewText"
             }
             if ((Get-Date) -ge $deadline) {
               throw "Timed out waiting for the C ABI workflow to create draft release $env:RELEASE_TAG."

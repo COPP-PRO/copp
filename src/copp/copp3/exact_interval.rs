@@ -7,14 +7,16 @@
 //! third-order planners share them, so this module must not depend on any
 //! planner backend.
 
+use crate::math::float::FloatMulAdd;
+
 /// Number of 64-bit limbs needed to accumulate an exact orient2d determinant
 /// of finite binary64 coordinates.
 ///
 /// After factoring out 2^-2148, every product occupies at most 4196 bits and
 /// summing seven such products needs fewer than 4199 bits.
-const ORIENT2D_LIMBS: usize = 66;
+pub(crate) const ORIENT2D_LIMBS: usize = 66;
 /// Common power-of-two factor used by two-product orient/M accumulators.
-const ORIENT2D_DYADIC_EXPONENT: i32 = -2148;
+pub(crate) const ORIENT2D_DYADIC_EXPONENT: i32 = -2148;
 /// Number of limbs needed for the exact interval-interior expression
 /// a*u - a*b - h*b*b.
 ///
@@ -22,14 +24,14 @@ const ORIENT2D_DYADIC_EXPONENT: i32 = -2148;
 /// and the three-term signed sum fits in 6296 bits.
 const INTERVAL_D_LIMBS: usize = 99;
 /// Common power-of-two factor used by IntervalDAccumulator.
-const INTERVAL_D_DYADIC_EXPONENT: i32 = -3222;
+pub(crate) const INTERVAL_D_DYADIC_EXPONENT: i32 = -3222;
 /// Location of the minimum of the exact quadratic interval profile.
 ///
 /// The branch is selected from the exact sign of `a + h*b` for the supplied
 /// binary64 inputs.  In particular, a rounded signed zero does not select the
 /// endpoint branch until its exact dyadic sign has been resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IntervalAMinimumBranch {
+pub(crate) enum IntervalAMinimumBranch {
     Endpoint,
     Interior,
     Impossible,
@@ -38,9 +40,9 @@ enum IntervalAMinimumBranch {
 /// Exact minimum-branch classification together with the rounded
 /// \(M=a+h b\) reused by the filtered predicates.
 #[derive(Clone, Copy)]
-struct ClassifiedIntervalM {
-    branch: IntervalAMinimumBranch,
-    rounded: f64,
+pub(crate) struct ClassifiedIntervalM {
+    pub(crate) branch: IntervalAMinimumBranch,
+    pub(crate) rounded: f64,
 }
 
 /// Exact nonnegative-domain classification for one ordinary interval.
@@ -82,8 +84,8 @@ fn exact_interval_m_sign_slow(h: f64, a: f64, b: f64) -> Option<std::cmp::Orderi
 
 /// Select the exact minimum branch and retain its fast rounded \(M\).
 #[inline(always)]
-fn classify_interval_m_valid(h: f64, a: f64, b: f64) -> Option<ClassifiedIntervalM> {
-    let rounded = h.mul_add(b, a);
+pub(crate) fn classify_interval_m_valid(h: f64, a: f64, b: f64) -> Option<ClassifiedIntervalM> {
+    let rounded = h.fused_madd(b, a);
     let sign = if rounded > 0.0 {
         std::cmp::Ordering::Greater
     } else if rounded < 0.0 {
@@ -103,7 +105,7 @@ fn classify_interval_m_valid(h: f64, a: f64, b: f64) -> Option<ClassifiedInterva
 
 /// Return a one-ULP outward radius for a finite binary64 value.
 #[inline(always)]
-fn rounding_radius(value: f64) -> f64 {
+pub(crate) fn rounding_radius(value: f64) -> f64 {
     debug_assert!(value.is_finite());
     let magnitude = value.abs();
     magnitude.next_up() - magnitude
@@ -111,7 +113,7 @@ fn rounding_radius(value: f64) -> f64 {
 
 /// Add nonnegative error bounds and round the result upward.
 #[inline(always)]
-fn add_nonnegative_up(lhs: f64, rhs: f64) -> f64 {
+pub(crate) fn add_nonnegative_up(lhs: f64, rhs: f64) -> f64 {
     debug_assert!(lhs >= 0.0 && rhs >= 0.0);
     let sum = lhs + rhs;
     if sum.is_finite() {
@@ -123,7 +125,7 @@ fn add_nonnegative_up(lhs: f64, rhs: f64) -> f64 {
 
 /// Multiply nonnegative error bounds and round the result upward.
 #[inline(always)]
-fn mul_nonnegative_up(lhs: f64, rhs: f64) -> f64 {
+pub(crate) fn mul_nonnegative_up(lhs: f64, rhs: f64) -> f64 {
     debug_assert!(lhs >= 0.0 && rhs >= 0.0);
     if lhs == 0.0 || rhs == 0.0 {
         return 0.0;
@@ -158,13 +160,18 @@ fn exact_interval_d_slow(h: f64, a: f64, b: f64, u: f64) -> Option<IntervalDAccu
 /// Return the exact sign of the interior certificate \(D\).
 #[cold]
 #[inline(never)]
-fn exact_interval_interior_sign_slow(h: f64, a: f64, b: f64, u: f64) -> Option<std::cmp::Ordering> {
+pub(crate) fn exact_interval_interior_sign_slow(
+    h: f64,
+    a: f64,
+    b: f64,
+    u: f64,
+) -> Option<std::cmp::Ordering> {
     exact_interval_d_slow(h, a, b, u).map(|exact| exact.sign())
 }
 
 /// Exact sign of `E = a + h*b + h*u`, with a rigorously bounded FMA fast path.
 #[inline(always)]
-fn classify_interval_endpoint(
+pub(crate) fn classify_interval_endpoint(
     h: f64,
     a: f64,
     b: f64,
@@ -172,7 +179,7 @@ fn classify_interval_endpoint(
     rounded_m: f64,
 ) -> Option<std::cmp::Ordering> {
     if rounded_m.is_finite() {
-        let rounded_e = h.mul_add(u, rounded_m);
+        let rounded_e = h.fused_madd(u, rounded_m);
         if rounded_e.is_finite() {
             // rounded_m = M + dm; rounded_e = rounded_m + h*u + de.
             // One upward ulp is a strict bound for each RN error, including
@@ -192,7 +199,7 @@ fn classify_interval_endpoint(
 /// Exact sign of `D = a*u - a*b - h*b*b`, with a rigorously bounded
 /// multiply/FMA fast path.
 #[inline(always)]
-fn classify_interval_interior(
+pub(crate) fn classify_interval_interior(
     h: f64,
     a: f64,
     b: f64,
@@ -201,7 +208,7 @@ fn classify_interval_interior(
 ) -> Option<std::cmp::Ordering> {
     if rounded_m.is_finite() {
         let rounded_au = a * u;
-        let rounded_d = (-b).mul_add(rounded_m, rounded_au);
+        let rounded_d = (-b).fused_madd(rounded_m, rounded_au);
         if rounded_au.is_finite() && rounded_d.is_finite() {
             // rounded_d = D + d(au) - b*d(M) + d(fma).
             let error = add_nonnegative_up(
@@ -224,7 +231,7 @@ fn classify_interval_interior(
 
 /// Classify whole-interval nonnegativity after the exact \(M\)-branch is known.
 #[inline(always)]
-fn interval_a_nonnegative_classified(
+pub(crate) fn interval_a_nonnegative_classified(
     h: f64,
     a: f64,
     b: f64,
@@ -330,7 +337,12 @@ pub(crate) fn exact_interval_negative_m_abs_ln(h: f64, a: f64, b: f64) -> Option
 /// distinguish a true zero from an unrepresentably small residual.
 #[cold]
 #[inline(never)]
-fn exact_interval_nonnegative_endpoint_ln(h: f64, a: f64, b: f64, u: f64) -> Option<f64> {
+pub(crate) fn exact_interval_nonnegative_endpoint_ln(
+    h: f64,
+    a: f64,
+    b: f64,
+    u: f64,
+) -> Option<f64> {
     if [h, a, b, u].into_iter().any(|value| !value.is_finite()) {
         return None;
     }
@@ -390,7 +402,7 @@ pub(crate) fn profile_interval_uses_right_anchor(
 
 /// Signed fixed-size integer used only by rare exact dyadic-sign fallbacks.
 #[derive(Clone, Copy)]
-struct ExactDyadicAccumulator<const LIMBS: usize> {
+pub(crate) struct ExactDyadicAccumulator<const LIMBS: usize> {
     negative: bool,
     /// Half-open range of nonzero storage. `active_hi == 0` is canonical zero.
     active_lo: u16,
@@ -399,15 +411,15 @@ struct ExactDyadicAccumulator<const LIMBS: usize> {
 }
 
 /// Exact accumulator specialized for two-factor orientation predicates.
-type Orient2dAccumulator = ExactDyadicAccumulator<ORIENT2D_LIMBS>;
+pub(crate) type Orient2dAccumulator = ExactDyadicAccumulator<ORIENT2D_LIMBS>;
 /// Exact accumulator specialized for three-factor interval predicates.
-type IntervalDAccumulator = ExactDyadicAccumulator<INTERVAL_D_LIMBS>;
+pub(crate) type IntervalDAccumulator = ExactDyadicAccumulator<INTERVAL_D_LIMBS>;
 
 impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
     /// Construct the canonical exact zero.
     #[inline]
-    fn new() -> Self {
-        assert!(LIMBS <= u16::MAX as usize);
+    pub(crate) fn new() -> Self {
+        assert!(u16::try_from(LIMBS).is_ok());
         Self {
             negative: false,
             active_lo: 0,
@@ -437,7 +449,7 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
     /// Store a nonempty active limb range.
     #[inline(always)]
     fn set_active_range(&mut self, lo: usize, hi: usize) {
-        debug_assert!(lo < hi && hi <= LIMBS && hi <= u16::MAX as usize);
+        debug_assert!(lo < hi && hi <= LIMBS && u16::try_from(hi).is_ok());
         self.active_lo = lo as u16;
         self.active_hi = hi as u16;
     }
@@ -636,7 +648,7 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
 
         match self.compare_compact_magnitude(&term, term_base, term_lo, term_hi) {
             std::cmp::Ordering::Greater => {
-                self.subtract_compact_magnitude(&term, term_base, term_lo, term_hi)
+                self.subtract_compact_magnitude(&term, term_base, term_lo, term_hi);
             }
             std::cmp::Ordering::Equal => {
                 let lo = self.active_lo();
@@ -661,7 +673,7 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
 
     /// Add or subtract the product of two already decomposed finite values.
     #[inline(always)]
-    fn add_decomposed_product(
+    pub(crate) fn add_decomposed_product(
         &mut self,
         lhs: (bool, u64, usize),
         rhs: (bool, u64, usize),
@@ -671,18 +683,18 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
         let (rhs_negative, rhs_mantissa, rhs_shift) = rhs;
         self.add_term(
             lhs_negative ^ rhs_negative ^ subtract,
-            (lhs_mantissa as u128) * (rhs_mantissa as u128),
+            u128::from(lhs_mantissa) * u128::from(rhs_mantissa),
             lhs_shift + rhs_shift,
         )
     }
 
     /// Add or subtract one exact binary64 product.
-    fn add_product(&mut self, lhs: f64, rhs: f64, subtract: bool) -> bool {
+    pub(crate) fn add_product(&mut self, lhs: f64, rhs: f64, subtract: bool) -> bool {
         self.add_decomposed_product(finite_f64_dyadic(lhs), finite_f64_dyadic(rhs), subtract)
     }
 
     /// Add or subtract one exact product of three binary64 factors.
-    fn add_product3(&mut self, lhs: f64, middle: f64, rhs: f64, subtract: bool) -> bool {
+    pub(crate) fn add_product3(&mut self, lhs: f64, middle: f64, rhs: f64, subtract: bool) -> bool {
         let (lhs_negative, lhs_mantissa, lhs_shift) = finite_f64_dyadic(lhs);
         let (middle_negative, middle_mantissa, middle_shift) = finite_f64_dyadic(middle);
         let (rhs_negative, rhs_mantissa, rhs_shift) = finite_f64_dyadic(rhs);
@@ -690,10 +702,10 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
         // Convolve the 106-bit lhs*middle product with the 53-bit rhs
         // mantissa. The three words represent the integer coefficient before
         // the shared power-of-two shift is applied.
-        let lhs_middle = (lhs_mantissa as u128) * (middle_mantissa as u128);
-        let low_product = (lhs_middle as u64 as u128) * (rhs_mantissa as u128);
-        let high_product = (lhs_middle >> 64) * (rhs_mantissa as u128);
-        let middle_sum = (low_product >> 64) + (high_product as u64 as u128);
+        let lhs_middle = u128::from(lhs_mantissa) * u128::from(middle_mantissa);
+        let low_product = u128::from(lhs_middle as u64) * u128::from(rhs_mantissa);
+        let high_product = (lhs_middle >> 64) * u128::from(rhs_mantissa);
+        let middle_sum = (low_product >> 64) + u128::from(high_product as u64);
         let words = [
             low_product as u64,
             middle_sum as u64,
@@ -708,7 +720,7 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
 
     /// Return the exact sign encoded by the sign bit and active magnitude.
     #[inline]
-    fn sign(&self) -> std::cmp::Ordering {
+    pub(crate) fn sign(&self) -> std::cmp::Ordering {
         if self.is_zero() {
             std::cmp::Ordering::Equal
         } else if self.negative {
@@ -718,17 +730,82 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
         }
     }
 
+    /// Correctly round this exact dyadic accumulator to binary64. This cold
+    /// scalar conversion includes ties-to-even, subnormals and overflow; no
+    /// logarithm or arbitrary precision allocation is needed.
+    #[cfg(not(feature = "fma"))]
+    pub(crate) fn rounded_f64(&self, dyadic_exponent: i32) -> f64 {
+        let sign_bit = u64::from(self.negative) << 63;
+        let Some(last) = self.magnitude.iter().rposition(|&word| word != 0) else {
+            return f64::from_bits(sign_bit);
+        };
+        let highest = 64 * last + 63 - self.magnitude[last].leading_zeros() as usize;
+        let mut exponent = highest as i64 + i64::from(dyadic_exponent);
+        if exponent > 1023 {
+            return f64::from_bits(sign_bit | 0x7ff0_0000_0000_0000);
+        }
+        let subnormal = exponent < -1022;
+        let shift = if subnormal {
+            -1074 - i64::from(dyadic_exponent)
+        } else {
+            highest as i64 - 52
+        };
+        // Production product exponents always use the right-shift path. A
+        // generic exponent can instead place a short exact integer directly
+        // in the normal or subnormal significand, with no discarded bits.
+        let mut significand = if shift < 0 {
+            self.magnitude[0] << (-shift as usize)
+        } else {
+            let shift = shift as usize;
+            let index = shift / 64;
+            let offset = shift % 64;
+            let mut significand = self.magnitude.get(index).copied().unwrap_or(0) >> offset;
+            if offset != 0 {
+                significand |= self.magnitude.get(index + 1).copied().unwrap_or(0) << (64 - offset);
+            }
+            significand &= (1_u64 << 53) - 1;
+            if shift > 0 {
+                let guard_index = (shift - 1) / 64;
+                let guard_offset = (shift - 1) % 64;
+                let guard_word = self.magnitude.get(guard_index).copied().unwrap_or(0);
+                let guard = (guard_word >> guard_offset) & 1 != 0;
+                let sticky = self.magnitude[..guard_index.min(LIMBS)]
+                    .iter()
+                    .any(|&word| word != 0)
+                    || guard_word & ((1_u64 << guard_offset) - 1) != 0;
+                if guard && (sticky || significand & 1 != 0) {
+                    significand += 1;
+                }
+            }
+            significand
+        };
+        if subnormal {
+            return f64::from_bits(sign_bit | significand);
+        }
+        if significand == 1_u64 << 53 {
+            significand >>= 1;
+            exponent += 1;
+        }
+        if exponent > 1023 {
+            return f64::from_bits(sign_bit | 0x7ff0_0000_0000_0000);
+        }
+        f64::from_bits(
+            sign_bit | ((exponent + 1023) as u64) << 52 | (significand & ((1_u64 << 52) - 1)),
+        )
+    }
+
     /// Approximate `ln(abs(self) * 2^dyadic_exponent)` from the leading
     /// limbs.  The accumulator itself remains exact; only the final logarithm
     /// is rounded to binary64.  One following limb supplies guard bits without
     /// allocation or conversion through a big-integer type.
     fn ln_abs(&self, dyadic_exponent: i32) -> f64 {
         debug_assert!(!self.is_zero());
-        let id_high = self
-            .magnitude
-            .iter()
-            .rposition(|&limb| limb != 0)
-            .expect("nonzero exact dyadic accumulator");
+        let id_high = self.magnitude.iter().rposition(|&limb| limb != 0).expect(
+            crate::diag::copp_diag!(
+                "nonzero accumulated value required",
+                "nonzero exact dyadic accumulator",
+            ),
+        );
         let high = self.magnitude[id_high];
         let id_bit = 63 - high.leading_zeros() as usize;
         const TWO_NEG_64: f64 = 5.421_010_862_427_522e-20;
@@ -737,14 +814,14 @@ impl<const LIMBS: usize> ExactDyadicAccumulator<LIMBS> {
             .map_or(0.0, |id| self.magnitude[id] as f64 * TWO_NEG_64);
         let normalized = (high as f64 + following) * 2.0_f64.powi(-(id_bit as i32));
         let exponent = dyadic_exponent + (64 * id_high + id_bit) as i32;
-        normalized.ln() + f64::from(exponent) * std::f64::consts::LN_2
+        f64::from(exponent).madd(std::f64::consts::LN_2, normalized.ln())
     }
 }
 
 /// Return `(negative, integer mantissa, power-of-two shift)` relative to the
 /// common factor `2^-1074`. The caller has already rejected non-finite values.
 #[inline]
-fn finite_f64_dyadic(value: f64) -> (bool, u64, usize) {
+pub(crate) fn finite_f64_dyadic(value: f64) -> (bool, u64, usize) {
     let bits = value.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as usize;
     let fraction = bits & ((1_u64 << 52) - 1);
@@ -757,19 +834,19 @@ fn finite_f64_dyadic(value: f64) -> (bool, u64, usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Independent copy of the pre-sparse exact accumulator.  Differential
     /// tests intentionally share neither active-range bookkeeping nor compact
     /// term arithmetic with the production implementation.
-    struct DenseExactDyadicAccumulator<const LIMBS: usize> {
+    pub(crate) struct DenseExactDyadicAccumulator<const LIMBS: usize> {
         negative: bool,
         magnitude: [u64; LIMBS],
     }
 
     impl<const LIMBS: usize> DenseExactDyadicAccumulator<LIMBS> {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 negative: false,
                 magnitude: [0; LIMBS],
@@ -879,7 +956,7 @@ mod tests {
     }
 
     impl<const LIMBS: usize> DenseExactDyadicAccumulator<LIMBS> {
-        fn add_product(&mut self, lhs: f64, rhs: f64, subtract: bool) -> bool {
+        pub(crate) fn add_product(&mut self, lhs: f64, rhs: f64, subtract: bool) -> bool {
             let (lhs_negative, lhs_mantissa, lhs_shift) = dense_finite_f64_dyadic(lhs);
             let (rhs_negative, rhs_mantissa, rhs_shift) = dense_finite_f64_dyadic(rhs);
             self.add_term(
@@ -908,7 +985,7 @@ mod tests {
             )
         }
 
-        fn sign(&self) -> std::cmp::Ordering {
+        pub(crate) fn sign(&self) -> std::cmp::Ordering {
             if self.is_zero() {
                 std::cmp::Ordering::Equal
             } else if self.negative {
@@ -942,11 +1019,11 @@ mod tests {
             });
             let normalized = (high as f64 + following) * 2.0_f64.powi(-(id_bit as i32));
             let exponent = dyadic_exponent + (64 * id_high + id_bit) as i32;
-            normalized.ln() + f64::from(exponent) * std::f64::consts::LN_2
+            f64::from(exponent).madd(std::f64::consts::LN_2, normalized.ln())
         }
     }
 
-    fn assert_sparse_dense_same<const LIMBS: usize>(
+    pub(crate) fn assert_sparse_dense_same<const LIMBS: usize>(
         sparse: &ExactDyadicAccumulator<LIMBS>,
         dense: &DenseExactDyadicAccumulator<LIMBS>,
         dyadic_exponent: i32,
@@ -992,7 +1069,7 @@ mod tests {
         f64::from_bits(bits)
     }
 
-    fn dyadic_test_factor(state: &mut u64, step: usize) -> f64 {
+    pub(crate) fn dyadic_test_factor(state: &mut u64, step: usize) -> f64 {
         const EDGES: [f64; 16] = [
             0.0,
             -0.0,

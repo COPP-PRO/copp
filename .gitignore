@@ -6,6 +6,7 @@
 
 # Agent drafts, diagnostics, outputs, and archived worktrees
 /.agent/
+/debug/
 /.claude/
 
 # C
@@ -42,3 +43,18 @@ pip-wheel-metadata/
 /bindings/matlab/+copp/+internal/*.so
 /bindings/matlab/+copp/+internal/*.dylib
 /bindings/matlab/+copp/+internal/*.pdb
+
+# Native extension built in place by `maturin develop`
+/bindings/python/copp_py/*.so
+/bindings/python/copp_py/*.pyd
+/bindings/python/copp_py/*.dylib
+/bindings/python/copp_py/*.dll
+
+# Packaging & release artifacts
+/release-artifacts/
+/release-artifacts-*/
+/dist/
+*.mltbx
+
+# macOS metadata
+.DS_Store

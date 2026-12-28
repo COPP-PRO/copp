@@ -11,19 +11,37 @@ from .interpolation import Profile3rd
 class ClarabelLinearSolverInfo:
     """Linear-solver metadata reported by Clarabel."""
 
-    method: ClarabelDirectSolveMethod
-    threads: int
-    direct: bool
-    nnz_a: int
-    nnz_l: int
+    @property
+    def method(self) -> ClarabelDirectSolveMethod:
+        """Return the direct linear-solver method."""
+        ...
+
+    @property
+    def threads(self) -> int:
+        """Return the number of solver threads used."""
+        ...
+
+    @property
+    def direct(self) -> bool:
+        """Return whether a direct factorization method was used."""
+        ...
+
+    @property
+    def nnz_a(self) -> int:
+        """Return the number of nonzeros in the linear system."""
+        ...
+
+    @property
+    def nnz_l(self) -> int:
+        """Return the number of nonzeros in the factored system."""
+        ...
 
 
 class ClarabelSettings:
-    """Raw Clarabel numerical settings.
+    """Raw Clarabel numerical settings for the solvers of the Clarabel backend.
 
-    Defaults mirror COPP's finalized Rust Clarabel policy:
-    Clarabel defaults, ``equilibrate_max_iter=20``, and ``verbose=False`` for
-    the default crate-level verbosity.
+    Defaults follow COPP's Clarabel policy: standard Clarabel tolerances with
+    ``equilibrate_max_iter=20`` and ``verbose=False``.
     """
 
     max_iter: int
@@ -51,7 +69,16 @@ class ClarabelSettings:
     min_terminate_step_length: float
     max_threads: int
     direct_kkt_solver: bool
-    direct_solve_method: ClarabelDirectSolveMethod
+
+    @property
+    def direct_solve_method(self) -> ClarabelDirectSolveMethod:
+        """Return the direct linear-solver method."""
+        ...
+
+    @direct_solve_method.setter
+    def direct_solve_method(self, value: ClarabelDirectSolveMethodLike) -> None:
+        ...
+
     static_regularization_enable: bool
     static_regularization_constant: float
     static_regularization_proportional: float
@@ -109,45 +136,62 @@ class ClarabelSettings:
         presolve_enable: bool = True,
         input_sparse_dropzeros: bool = False,
     ) -> None:
-        """Construct raw Clarabel numerical settings."""
         ...
 
 
 class ClarabelOptions:
     """Shared options for Clarabel-backed SOCP solvers.
 
-    Omitted fields use Rust ``ClarabelOptionsBuilder::new()`` defaults:
+    Defaults:
     ``verbosity=Verbosity.SILENT``, ``allow_almost_solved=True``,
     ``allow_max_iterations=False``, ``allow_max_time=False``,
-    ``allow_callback_terminated=False``,
-    ``allow_insufficient_progress=False``, and default
-    ``ClarabelSettings``.
+    ``allow_callback_terminated=False``, and
+    ``allow_insufficient_progress=False``.
+
+    The ``allow_*`` flags choose which final Clarabel statuses count as a
+    usable result besides ``Solved``. Low-level Clarabel numerical settings
+    are stored as a ``ClarabelSettings`` value and default to COPP's standard
+    settings. When ``verbosity`` is ``SILENT`` or ``SUMMARY``, Clarabel's own
+    log stays off even if ``clarabel_settings.verbose`` is true.
     """
 
-    verbosity: Verbosity
-    """Diagnostic verbosity level. Rust default: ``Verbosity.SILENT``."""
+    @property
+    def verbosity(self) -> Verbosity:
+        """Return the diagnostic verbosity level."""
+        ...
+
+    @verbosity.setter
+    def verbosity(self, value: VerbosityLike) -> None:
+        ...
 
     allow_almost_solved: bool
-    """Accept Clarabel ``AlmostSolved`` as usable. Rust default: ``True``."""
+    """Return whether the Clarabel status ``AlmostSolved`` is accepted as usable."""
 
     allow_max_iterations: bool
-    """Accept Clarabel ``MaxIterations`` as usable. Rust default: ``False``."""
+    """Return whether the Clarabel status ``MaxIterations`` is accepted as usable."""
 
     allow_max_time: bool
-    """Accept Clarabel ``MaxTime`` as usable. Rust default: ``False``."""
+    """Return whether the Clarabel status ``MaxTime`` is accepted as usable."""
 
     allow_callback_terminated: bool
-    """Accept Clarabel ``CallbackTerminated`` as usable. Rust default: ``False``."""
+    """Return whether the Clarabel status ``CallbackTerminated`` is accepted as usable."""
 
     allow_insufficient_progress: bool
-    """Accept Clarabel ``InsufficientProgress`` as usable. Rust default: ``False``."""
+    """Return whether the Clarabel status ``InsufficientProgress`` is accepted as usable."""
 
-    clarabel_settings: ClarabelSettings
-    """Raw Clarabel numerical settings.
+    @property
+    def clarabel_settings(self) -> ClarabelSettings:
+        """Return a copy of the raw Clarabel numerical settings.
 
-    The getter returns a copy. Mutating that copy does not affect this options
-    object until it is assigned back to ``options.clarabel_settings``.
-    """
+        Changing the copy does not change these options: assign the modified
+        settings back to ``options.clarabel_settings``, or pass them to the
+        constructor.
+        """
+        ...
+
+    @clarabel_settings.setter
+    def clarabel_settings(self, value: ClarabelSettings) -> None:
+        ...
 
     def __init__(
         self,
@@ -160,116 +204,167 @@ class ClarabelOptions:
         allow_insufficient_progress: bool = False,
         clarabel_settings: ClarabelSettings | None = None,
     ) -> None:
-        """Construct Clarabel-backed solver options.
-
-        ``clarabel_settings=None`` means COPP's Rust default Clarabel settings.
-        When ``verbosity`` is ``SILENT`` or ``SUMMARY``, Rust's builder policy
-        disables Clarabel internal logging even if ``clarabel_settings.verbose``
-        is true.
-        """
         ...
 
 
 class Copp2SocpResult:
-    """Expert COPP2-SOCP result with raw Clarabel diagnostics.
+    """Expert result of COPP2-SOCP with raw Clarabel diagnostics.
 
-    ``a``, ``objective_value``, and ``objective_terms`` are ``None`` when the
-    solver status is not accepted by the supplied ``ClarabelOptions``. Raw
-    Clarabel vectors remain available for diagnostics either way.
+    ``copp_py.solver.copp2_socp.solve_expert`` returns it. ``a``,
+    ``objective_value``, and ``objective_terms`` are ``None`` when the
+    solver status is not accepted by the given ``ClarabelOptions``; the raw
+    Clarabel vectors are available either way.
     """
 
-    a: NDArray[np.float64] | None
-    """Accepted node profile, or ``None`` when unavailable."""
+    @property
+    def a(self) -> NDArray[np.float64] | None:
+        """Return the accepted ``a`` profile, or ``None`` when unavailable."""
+        ...
 
-    x: NDArray[np.float64]
-    """Raw Clarabel primal solution vector."""
+    @property
+    def x(self) -> NDArray[np.float64]:
+        """Return the raw Clarabel primal solution vector."""
+        ...
 
-    z: NDArray[np.float64]
-    """Raw Clarabel dual solution vector."""
+    @property
+    def z(self) -> NDArray[np.float64]:
+        """Return the raw Clarabel dual solution vector."""
+        ...
 
-    s: NDArray[np.float64]
-    """Raw Clarabel primal-cone slack vector."""
+    @property
+    def s(self) -> NDArray[np.float64]:
+        """Return the raw Clarabel primal-cone slack vector."""
+        ...
 
-    solver_status: ClarabelSolverStatus
-    """Final Clarabel solver status."""
+    @property
+    def solver_status(self) -> ClarabelSolverStatus:
+        """Return the final Clarabel solver status."""
+        ...
 
-    obj_val: float
-    """Primal objective value reported by Clarabel."""
+    @property
+    def obj_val(self) -> float:
+        """Return the primal objective value reported by Clarabel."""
+        ...
 
-    obj_val_dual: float
-    """Dual objective value reported by Clarabel."""
+    @property
+    def obj_val_dual(self) -> float:
+        """Return the dual objective value reported by Clarabel."""
+        ...
 
-    solve_time: float
-    """Clarabel solve time in seconds."""
+    @property
+    def solve_time(self) -> float:
+        """Return Clarabel solve time in seconds."""
+        ...
 
-    iterations: int
-    """Number of interior-point iterations."""
+    @property
+    def iterations(self) -> int:
+        """Return the number of interior-point iterations."""
+        ...
 
-    r_prim: float
-    """Primal residual reported by Clarabel."""
+    @property
+    def r_prim(self) -> float:
+        """Return the primal residual reported by Clarabel."""
+        ...
 
-    r_dual: float
-    """Dual residual reported by Clarabel."""
+    @property
+    def r_dual(self) -> float:
+        """Return the dual residual reported by Clarabel."""
+        ...
 
-    linsolver: ClarabelLinearSolverInfo
-    """Linear-solver metadata reported by Clarabel."""
+    @property
+    def linsolver(self) -> ClarabelLinearSolverInfo:
+        """Return linear-solver metadata reported by Clarabel."""
+        ...
 
-    objective_value: float | None
-    """Weighted COPP objective value computed from accepted ``a``, if any."""
+    @property
+    def objective_value(self) -> float | None:
+        """Return the weighted objective value computed from the accepted ``a``, or ``None``."""
+        ...
 
-    objective_terms: NDArray[np.float64] | None
-    """Per-objective unweighted values computed from accepted ``a``, if any."""
+    @property
+    def objective_terms(self) -> NDArray[np.float64] | None:
+        """Return the unweighted value of each objective, computed from the accepted ``a``, or ``None``."""
+        ...
 
 
 class Copp3ClarabelResult:
-    """Expert result for third-order Clarabel solvers.
+    """Expert result of the third-order Clarabel solvers.
 
-    This is the Python-facing name for the result shape shared by
-    ``topp3_lp_expert``, ``topp3_socp_expert``, and ``copp3_socp_expert``.
-    ``profile`` is ``None`` when the solver status is not accepted by the
-    supplied ``ClarabelOptions``. For TOPP3-LP/SOCP, there is no COPP objective
-    list, so ``objective_value`` and ``objective_terms`` are ``None``.
+    The ``solve_expert`` functions of ``copp_py.solver.topp3_lp``,
+    ``copp_py.solver.topp3_socp``, and ``copp_py.solver.copp3_socp`` return
+    it. ``profile`` is ``None`` when the solver status is not accepted by the
+    given ``ClarabelOptions``; the raw Clarabel vectors are available either
+    way. TOPP3-LP and TOPP3-SOCP have no objective list, so
+    ``objective_value`` and ``objective_terms`` are ``None`` for them.
     """
 
-    profile: Profile3rd | None
-    """Accepted profile, or ``None`` when unavailable."""
+    @property
+    def profile(self) -> Profile3rd | None:
+        """Return the accepted profile, or ``None`` when unavailable."""
+        ...
 
-    x: NDArray[np.float64]
-    """Raw Clarabel primal solution vector."""
+    @property
+    def x(self) -> NDArray[np.float64]:
+        """Return the raw Clarabel primal solution vector."""
+        ...
 
-    z: NDArray[np.float64]
-    """Raw Clarabel dual solution vector."""
+    @property
+    def z(self) -> NDArray[np.float64]:
+        """Return the raw Clarabel dual solution vector."""
+        ...
 
-    s: NDArray[np.float64]
-    """Raw Clarabel primal-cone slack vector."""
+    @property
+    def s(self) -> NDArray[np.float64]:
+        """Return the raw Clarabel primal-cone slack vector."""
+        ...
 
-    solver_status: ClarabelSolverStatus
-    """Final Clarabel solver status."""
+    @property
+    def solver_status(self) -> ClarabelSolverStatus:
+        """Return the final Clarabel solver status."""
+        ...
 
-    obj_val: float
-    """Primal objective value reported by Clarabel."""
+    @property
+    def obj_val(self) -> float:
+        """Return the primal objective value reported by Clarabel."""
+        ...
 
-    obj_val_dual: float
-    """Dual objective value reported by Clarabel."""
+    @property
+    def obj_val_dual(self) -> float:
+        """Return the dual objective value reported by Clarabel."""
+        ...
 
-    solve_time: float
-    """Clarabel solve time in seconds."""
+    @property
+    def solve_time(self) -> float:
+        """Return Clarabel solve time in seconds."""
+        ...
 
-    iterations: int
-    """Number of interior-point iterations."""
+    @property
+    def iterations(self) -> int:
+        """Return the number of interior-point iterations."""
+        ...
 
-    r_prim: float
-    """Primal residual reported by Clarabel."""
+    @property
+    def r_prim(self) -> float:
+        """Return the primal residual reported by Clarabel."""
+        ...
 
-    r_dual: float
-    """Dual residual reported by Clarabel."""
+    @property
+    def r_dual(self) -> float:
+        """Return the dual residual reported by Clarabel."""
+        ...
 
-    linsolver: ClarabelLinearSolverInfo
-    """Linear-solver metadata reported by Clarabel."""
+    @property
+    def linsolver(self) -> ClarabelLinearSolverInfo:
+        """Return linear-solver metadata reported by Clarabel."""
+        ...
 
-    objective_value: float | None
-    """Weighted COPP objective value, if available for COPP3 solvers."""
+    @property
+    def objective_value(self) -> float | None:
+        """Return the weighted objective value, or ``None`` for TOPP3 solvers and when no profile is accepted."""
+        ...
 
-    objective_terms: NDArray[np.float64] | None
-    """Per-objective unweighted values, if available for COPP3 solvers."""
+    @property
+    def objective_terms(self) -> NDArray[np.float64] | None:
+        """Return the unweighted value of each objective, or ``None`` for TOPP3 solvers and when no profile is accepted."""
+        ...
 

@@ -1,28 +1,33 @@
 classdef Robot < handle
-    %ROBOT Native robot model and station-indexed constraint buffer.
+    %ROBOT Robot model: joints and inverse dynamics.
     %
-    % Robot owns a native CoppRobot handle. The handle stores station samples,
-    % sampled path derivatives, and constraints used by TOPP/COPP solvers.
-    % This MATLAB class exposes the workflow-oriented surface used by TOPP and
-    % COPP solvers: station append, path derivative input, limit helpers, raw
-    % constraints, inverse dynamics callbacks, and solver metadata.
+    % A Robot holds what is the same on every path: the number of joints and
+    % the inverse dynamics. Limits live in a copp.LimitSet, and track()
+    % pairs the robot with a path on a grid of stations. The path instance
+    % turns the limits into the constraint rows that the solvers read:
+    %
+    %   robot = copp.Robot(3);
+    %   limits = copp.LimitSet(robot);
+    %   limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    %       .with_component_velocity(1, -1) ...
+    %       .with_component_acceleration(4, -4));
+    %   instance = robot.track(robot.config(), path, linspace(0, 1, 1001));
+    %   constraints = instance.generate_constraints(limits);
+    %   problem = copp.solver.topp2_ra.Problem({instance, constraints});
+    %   a = copp.solver.topp2_ra.solve(problem);
+    %
+    % Spaces:
+    %   A space is the quantity that a path and a limit refer to. Every robot
+    %   has the configuration space, robot.config(), whose components are
+    %   the joint positions q.
+    %
+    % Lifetime:
+    %   A path instance shares the robot, so the robot can be released before
+    %   its instances.
     %
     % Matrix convention:
-    %   MATLAB inputs use dim-by-N column-major matrices for robot/path data.
-    %   Here dim is robot.dim and N is the number of station samples covered by
-    %   the call. Each column corresponds to one station sample. One-dimensional
-    %   station/profile inputs may be row or column vectors, but solver/profile
-    %   outputs are returned as double column vectors.
-    %
-    % Constraint convention:
-    %   Per-axis limit vectors have shape dim-by-1 or 1-by-dim and are
-    %   broadcast over the selected station interval. Per-axis station-varying
-    %   limit matrices have shape dim-by-N. Raw constraint matrices have shape
-    %   R-by-N, where R is the number of inequality rows per station.
-    %
-    % Indexing convention:
-    %   Public MATLAB station indices are 1-based. The MEX gateway converts to
-    %   the native 0-based indices used by Rust, C, C++, and Python.
+    %   Joint vectors are dim-by-1 columns, and sampled path data are
+    %   dim-by-N matrices with one column per station.
 
     properties (Access = private)
         %NATIVE_ID Registry id for the native CoppRobot handle.
@@ -34,49 +39,69 @@ classdef Robot < handle
     end
 
     properties (Dependent)
-        %DIM Robot/path dimension.
-        %
-        % The dimension is fixed at construction and must match the row count
-        % of q, dq, ddq, and axial limit vectors/matrices.
+        %DIM Number of joints, fixed at construction.
         dim
-
-        %LEN Number of logical station samples currently stored.
-        %
-        % This increases when append_s() accepts new station values. Limit
-        % methods use len to infer a default interval length.
-        len
-
-        %CAPACITY Allocated native station-buffer capacity.
-        %
-        % Capacity is a performance/storage detail. The native buffer may grow
-        % beyond the constructor's initial capacity after appending samples.
-        capacity
-
-        %CONSTRAINTS Lightweight facade that forwards to Robot constraint APIs.
-        constraints
     end
 
     methods
-        function obj = Robot(dim, capacity, opts)
-            %ROBOT Construct a native robot and empty constraint buffer.
+        function obj = Robot(dim, opts)
+            %ROBOT Construct a robot model with DIM joints.
             %
-            % OBJ = copp.Robot(DIM) creates an empty DIM-dimensional robot.
-            % OBJ = copp.Robot(DIM, CAPACITY) also gives the native
-            % station buffer an initial capacity hint. CAPACITY may be zero.
-            % OBJ = copp.Robot(DIM, Capacity=CAPACITY) is the name-value
-            % equivalent, matching the style used by the rest of the MATLAB
-            % facade.
+            % OBJ = copp.Robot(DIM) creates a robot with DIM joints and no
+            % inverse dynamics. Torque limits and automatic computation of
+            % torque coefficients raise copp:SolverError on its paths.
+            % COPP2 and COPP3 problems can still take torque_coefficients.
             %
-            % The native handle is owned by OBJ and released by delete() or
-            % release().
+            % OBJ = copp.Robot(DIM, InverseDynamics=copp.PointMass(DIM))
+            % gives each joint a unit point mass, tau = d2q/dt2; COPP computes
+            % these torques without calling MATLAB code.
+            %
+            % OBJ = copp.Robot(DIM, InverseDynamics=F) uses the inverse
+            % dynamics F, called pointwise whenever COPP needs joint torques,
+            % for torque limits and torque objectives:
+            %
+            %   tau = F(q, dq, ddq)
+            %
+            % q, dq, and ddq are dim-by-1 columns: the joint positions,
+            % velocities dq/dt, and accelerations d2q/dt2 of one state. F is a
+            % function handle or a scalar object with an feval method, and must
+            % return a real finite vector with dim entries. An error raised in
+            % F stops the calling operation with the identifier and message
+            % of that error. The dynamics are fixed for the life of the robot.
+            %
+            % The torques must have the form
+            %
+            %   tau = M(q)*ddq + C(q, dq)*dq + g(q) + f(q, sign(dq))
+            %
+            % where M(q) is the inertia matrix, C(q, dq) the Coriolis and
+            % centrifugal matrix with C(q, k*dq) = k*C(q, dq) for any scalar k,
+            % g(q) the gravity term, and f the friction. Use 0 as the sign of
+            % zero and near-zero velocities, for example abs(dq(i)) <= 1e-16;
+            % sign(dq) alone gives 0 only for velocities that are exactly zero.
+            %
+            % The friction f may only be Coulomb friction, or no friction
+            % (f = 0). Coulomb friction may depend on the joint positions and
+            % on the direction of each joint velocity, but not on the size of
+            % the velocity, and it is zero for a joint whose velocity is zero.
+            % It may be asymmetric: for example f(i) is f_plus(i), -f_minus(i),
+            % or 0 when dq(i) > 0, dq(i) < 0, or dq(i) == 0, respectively,
+            % where the magnitudes f_plus(i) and f_minus(i) of the two
+            % directions may differ and may depend on q. Viscous friction, such
+            % as D*dq, and any other friction that changes with the size of the
+            % velocity are not supported: the library does not detect them, and
+            % torque limits and torque objectives then use wrong torques.
             arguments
                 dim (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive}
-                capacity (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBeNonnegative} = 0
-                opts.Capacity (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBeNonnegative} = capacity
+                opts.InverseDynamics = []
             end
 
-            obj.native_id = copp.internal.copp_mex( ...
-                'robot_create', double(dim), double(opts.Capacity));
+            if isempty(opts.InverseDynamics)
+                obj.native_id = copp.internal.copp_mex('robot_create', double(dim));
+            else
+                dynamics = copp.Robot.checked_dynamics(opts.InverseDynamics, dim);
+                obj.native_id = copp.internal.copp_mex( ...
+                    'robot_create', double(dim), dynamics);
+            end
         end
 
         function delete(obj)
@@ -88,8 +113,8 @@ classdef Robot < handle
             %RELEASE Explicitly release the native CoppRobot handle.
             %
             % RELEASED = release(OBJ) returns true when this call released a
-            % live native handle and false when OBJ was already released.
-            % Problems that reference a released Robot become invalid.
+            % live native handle and false when OBJ was already released. Path
+            % instances of the robot stay valid: they share the robot model.
             released = false;
             if obj.native_id ~= uint64(0)
                 released = copp.internal.copp_mex('release', obj.native_id);
@@ -107,557 +132,88 @@ classdef Robot < handle
         end
 
         function value = get.dim(obj)
-            %GET.DIM Query the native robot dimension.
+            %GET.DIM Query the number of joints.
             value = copp.internal.copp_mex('robot_dim', obj.native_id_for_mex());
         end
 
-        function value = get.len(obj)
-            %GET.LEN Query the number of stored station samples.
-            value = copp.internal.copp_mex('robot_len', obj.native_id_for_mex());
-        end
-
-        function value = get.capacity(obj)
-            %GET.CAPACITY Query the native station-buffer capacity.
-            value = copp.internal.copp_mex('robot_capacity', obj.native_id_for_mex());
-        end
-
-        function value = get.constraints(obj)
-            %GET.CONSTRAINTS Return a facade for constraint-oriented methods.
-            value = copp.internal.ConstraintsRef(obj);
-        end
-
-        function obj = append_s(obj, s)
-            %APPEND_S Append strictly increasing path station samples.
+        function space = config(obj)
+            %CONFIG Configuration space of the robot: the joint positions q.
             %
-            % append_s(OBJ, S) appends a real finite vector of station values.
-            % S may be 1-by-N or N-by-1. S must be strictly increasing, and if
-            % OBJ already stores stations then S(1) must be greater than the
-            % current last station.
+            % SPACE = config(OBJ) returns the copp.Space handle to pass to
+            % track(), LimitSet.add_kinematic, and PathInstance.eval. A path
+            % in this space gives q(s), and copp.KinematicLimits bound
+            % the joint velocities, accelerations, and jerks.
+            space = copp.Space.from_native( ...
+                copp.internal.copp_mex('robot_config', obj.native_id_for_mex()));
+        end
+
+        function instance = track(obj, space, path, s, opts)
+            %TRACK Put a path on a grid of stations.
             %
-            % The method returns OBJ to support chaining.
+            % INSTANCE = track(OBJ, SPACE, PATH, S) returns a
+            % copp.PathInstance: the path PATH of this robot on the
+            % stations S. SPACE is the space in which PATH is given:
+            % OBJ.config(), where PATH gives the joint positions q(s). S must
+            % be finite, strictly increasing, non-empty, and within the
+            % parameter range of PATH. The instance holds no limits:
+            % PathInstance.generate_constraints turns a copp.LimitSet into
+            % constraint rows on its stations.
+            %
+            % PATH is either
+            %   - a copp.Path, evaluated at the stations, and later by
+            %     PathInstance.eval anywhere in its range; or
+            %   - a struct with fields q, dq, and ddq, and optionally dddq:
+            %     the path and its first derivatives with respect to s, as
+            %     dim-by-N matrices with one column per station, N = numel(S).
+            %     The instance reads them only at the stations.
+            %
+            % Jerk limits need third derivatives: a Path that has them, or a
+            % dddq field. The instance shares the robot and the path, so both
+            % can be released before the instance.
+            %
+            % Name-value options:
+            %   idx_s_start:
+            %       1-based id of the first station, 1 by default. Online
+            %       planning numbers each batch of stations after the last
+            %       one, so that Constraints.add_limits appends the batch.
+            %   path_regularity_tol:
+            %       Tolerance of the check that a problem given the instance
+            %       runs: the path must be regular enough to be
+            %       time-parameterized. Nonnegative, or Inf to skip the check;
+            %       [] keeps the default of the native library.
             arguments
                 obj (1,1) copp.Robot
+                space (1,1) copp.Space
+                path
                 s {mustBeNumeric, mustBeReal, mustBeVector, mustBeFinite}
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_append_s', obj.native_id_for_mex(), double(s));
-        end
-
-        function obj = set_q_2nd(obj, q, dq, ddq, opts)
-            %SET_Q_2ND Store q, dq/ds, and d2q/ds2 over a station interval.
-            %
-            % set_q_2nd(OBJ, Q, DQ, DDQ) writes second-order geometric path
-            % derivatives starting at station 1. Q, DQ, and DDQ must have the
-            % same dim-by-N shape. Column k corresponds to station
-            % start_idx_s + k - 1.
-            %
-            % Name-value options:
-            %   start_idx_s:
-            %       1-based global station index where the first column is
-            %       written. Defaults to 1.
-            %
-            % This mirrors Python Robot.set_q(..., dddq=None), while MATLAB
-            % keeps the explicit second-order name for readability.
-            arguments
-                obj (1,1) copp.Robot
-                q {mustBeNumeric, mustBeReal, mustBeFinite}
-                dq {mustBeNumeric, mustBeReal, mustBeFinite}
-                ddq {mustBeNumeric, mustBeReal, mustBeFinite}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_set_q_2nd', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(q), ...
-                double(dq), ...
-                double(ddq));
-        end
-
-        function obj = set_q_3rd(obj, q, dq, ddq, dddq, opts)
-            %SET_Q_3RD Store q and derivatives through third order.
-            %
-            % set_q_3rd(OBJ, Q, DQ, DDQ, DDDQ) writes third-order geometric
-            % path derivatives starting at station 1. All matrices must have
-            % the same dim-by-N shape, with one column per station.
-            %
-            % Name-value options:
-            %   start_idx_s:
-            %       1-based global station index where the first column is
-            %       written. Defaults to 1.
-            arguments
-                obj (1,1) copp.Robot
-                q {mustBeNumeric, mustBeReal, mustBeFinite}
-                dq {mustBeNumeric, mustBeReal, mustBeFinite}
-                ddq {mustBeNumeric, mustBeReal, mustBeFinite}
-                dddq {mustBeNumeric, mustBeReal, mustBeFinite}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_set_q_3rd', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(q), ...
-                double(dq), ...
-                double(ddq), ...
-                double(dddq));
-        end
-
-        function obj = set_q_from_path_2nd(obj, path, opts)
-            %SET_Q_FROM_PATH_2ND Sample a Path and store second-order derivatives.
-            %
-            % set_q_from_path_2nd(OBJ, PATH) evaluates PATH at the station
-            % values already stored in OBJ and writes q, dq/ds, and d2q/ds2
-            % from station 1 through OBJ.len.
-            %
-            % set_q_from_path_2nd(..., idx_s_from=I, idx_s_to=J) samples the
-            % closed 1-based MATLAB interval [I, J]. The MEX gateway converts
-            % this to the native 0-based half-open interval [I-1, J).
-            %
-            % PATH must remain valid only for the duration of this call; the
-            % sampled derivatives are copied into the native Robot.
-            arguments
-                obj (1,1) copp.Robot
-                path (1,1) copp.Path
-                opts.idx_s_from (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-                opts.idx_s_to = []
-            end
-
-            if isempty(opts.idx_s_to)
-                idx_s_to = obj.len;
-            else
-                validateattributes(opts.idx_s_to, {'numeric'}, ...
-                    {'real', 'finite', 'integer', 'positive', 'scalar'}, ...
-                    'set_q_from_path_2nd', 'idx_s_to');
-                idx_s_to = double(opts.idx_s_to);
-            end
-
-            idx_s_from = double(opts.idx_s_from);
-            if idx_s_to < idx_s_from
-                error("copp:InvalidArgument", ...
-                    "idx_s_to must be greater than or equal to idx_s_from.");
-            end
-            if idx_s_to > obj.len
-                error("copp:InvalidArgument", ...
-                    "idx_s_to exceeds the robot station range.");
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_sample_path_2nd', ...
-                obj.native_id_for_mex(), ...
-                path.native_id_for_mex(), ...
-                double(idx_s_from - 1), ...
-                double(idx_s_to));
-        end
-
-        function obj = set_q_from_path_3rd(obj, path, opts)
-            %SET_Q_FROM_PATH_3RD Sample a Path and store third-order derivatives.
-            %
-            % set_q_from_path_3rd(OBJ, PATH) evaluates PATH at OBJ's stored
-            % station values and writes q, dq/ds, d2q/ds2, and d3q/ds3 from
-            % station 1 through OBJ.len.
-            %
-            % set_q_from_path_3rd(..., idx_s_from=I, idx_s_to=J) samples the
-            % closed 1-based MATLAB interval [I, J]. The MEX gateway converts
-            % this to the native 0-based half-open interval [I-1, J).
-            arguments
-                obj (1,1) copp.Robot
-                path (1,1) copp.Path
-                opts.idx_s_from (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-                opts.idx_s_to = []
-            end
-
-            if isempty(opts.idx_s_to)
-                idx_s_to = obj.len;
-            else
-                validateattributes(opts.idx_s_to, {'numeric'}, ...
-                    {'real', 'finite', 'integer', 'positive', 'scalar'}, ...
-                    'set_q_from_path_3rd', 'idx_s_to');
-                idx_s_to = double(opts.idx_s_to);
-            end
-
-            idx_s_from = double(opts.idx_s_from);
-            if idx_s_to < idx_s_from
-                error("copp:InvalidArgument", ...
-                    "idx_s_to must be greater than or equal to idx_s_from.");
-            end
-            if idx_s_to > obj.len
-                error("copp:InvalidArgument", ...
-                    "idx_s_to exceeds the robot station range.");
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_sample_path_3rd', ...
-                obj.native_id_for_mex(), ...
-                path.native_id_for_mex(), ...
-                double(idx_s_from - 1), ...
-                double(idx_s_to));
-        end
-
-        function obj = add_velocity_limits(obj, upper, lower, opts)
-            %ADD_VELOCITY_LIMITS Add axial velocity bounds.
-            %
-            % add_velocity_limits(OBJ, UPPER, LOWER) adds per-axis bounds over
-            % the interval from station 1 through OBJ.len. Vector inputs must
-            % have length dim (dim-by-1 or 1-by-dim) and are broadcast over the
-            % interval. Matrix inputs must have shape dim-by-N and specify
-            % station-varying limits, where N is the selected interval length.
-            %
-            % UPPER must be positive and LOWER must be negative according to
-            % the native signed-bound rules. Inf and -Inf are allowed as open
-            % bounds, but NaN is rejected by the MEX gateway.
-            %
-            % Name-value options:
-            %   start_idx_s:
-            %       1-based first station receiving the limits. Defaults to 1.
-            %   length:
-            %       Number of stations for broadcast vector limits. When
-            %       omitted, length is inferred as OBJ.len - start_idx_s + 1.
-            %
-            % The method returns OBJ to support chaining.
-            arguments
-                obj (1,1) copp.Robot
-                upper {mustBeNumeric, mustBeReal}
-                lower {mustBeNumeric, mustBeReal}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-                opts.length = []
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_add_velocity_limits', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(obj.limit_length(opts.start_idx_s, opts.length)), ...
-                double(upper), ...
-                double(lower));
-        end
-
-        function obj = add_acceleration_limits(obj, upper, lower, opts)
-            %ADD_ACCELERATION_LIMITS Add axial acceleration bounds.
-            %
-            % This method has the same vector/matrix shape, indexing, Inf, and
-            % length inference rules as add_velocity_limits(), but it writes
-            % second-order acceleration constraints used by TOPP2/COPP2.
-            %
-            % The method returns OBJ to support chaining.
-            arguments
-                obj (1,1) copp.Robot
-                upper {mustBeNumeric, mustBeReal}
-                lower {mustBeNumeric, mustBeReal}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-                opts.length = []
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_add_acceleration_limits', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(obj.limit_length(opts.start_idx_s, opts.length)), ...
-                double(upper), ...
-                double(lower));
-        end
-
-        function obj = add_jerk_limits(obj, upper, lower, opts)
-            %ADD_JERK_LIMITS Add axial jerk bounds for third-order solvers.
-            %
-            % This method has the same vector/matrix shape, indexing, Inf, and
-            % length inference rules as add_velocity_limits(), but it writes
-            % third-order jerk constraints used by TOPP3/COPP3 solvers. The
-            % robot must already contain third-order path derivative data over
-            % the target interval.
-            arguments
-                obj (1,1) copp.Robot
-                upper {mustBeNumeric, mustBeReal}
-                lower {mustBeNumeric, mustBeReal}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-                opts.length = []
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_add_jerk_limits', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(obj.limit_length(opts.start_idx_s, opts.length)), ...
-                double(upper), ...
-                double(lower));
-        end
-
-        function obj = add_torque_limits(obj, upper, lower, opts)
-            %ADD_TORQUE_LIMITS Add axial torque bounds using inverse dynamics.
-            %
-            % This method has the same vector/matrix shape, indexing, Inf, and
-            % length inference rules as add_velocity_limits(): vector bounds
-            % have length dim and are broadcast, while matrix bounds are
-            % dim-by-N with one column per station. Torque evaluation uses the
-            % currently installed inverse-dynamics callback, or the native
-            % default point dynamics tau = ddq when no callback is installed.
-            arguments
-                obj (1,1) copp.Robot
-                upper {mustBeNumeric, mustBeReal}
-                lower {mustBeNumeric, mustBeReal}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-                opts.length = []
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_add_torque_limits', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(obj.limit_length(opts.start_idx_s, opts.length)), ...
-                double(upper), ...
-                double(lower));
-        end
-
-        function obj = add_raw_constraint_1st(obj, amax, opts)
-            %ADD_RAW_CONSTRAINT_1ST Add rows a <= amax over a station interval.
-            %
-            % AMAX may be a vector of length N for one raw row per station, or
-            % an R-by-N matrix for R raw inequality rows per station. Column k
-            % corresponds to station start_idx_s + k - 1.
-            arguments
-                obj (1,1) copp.Robot
-                amax {mustBeNumeric, mustBeReal}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_add_raw_constraint_1st', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(amax));
-        end
-
-        function obj = add_raw_constraint_2nd(obj, acc_a, acc_b, acc_max, opts)
-            %ADD_RAW_CONSTRAINT_2ND Add rows acc_a*a + acc_b*b <= acc_max.
-            %
-            % ACC_A, ACC_B, and ACC_MAX must have identical shapes. Use a
-            % length-N vector for one row per station, or an R-by-N matrix for
-            % R raw rows per station. Columns are station samples.
-            arguments
-                obj (1,1) copp.Robot
-                acc_a {mustBeNumeric, mustBeReal, mustBeFinite}
-                acc_b {mustBeNumeric, mustBeReal, mustBeFinite}
-                acc_max {mustBeNumeric, mustBeReal}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_add_raw_constraint_2nd', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(acc_a), ...
-                double(acc_b), ...
-                double(acc_max));
-        end
-
-        function obj = add_raw_constraint_3rd(obj, jerk_a, jerk_b, jerk_c, jerk_d, jerk_max, opts)
-            %ADD_RAW_CONSTRAINT_3RD Add third-order raw jerk inequalities.
-            %
-            % JERK_A, JERK_B, JERK_C, JERK_D, and JERK_MAX must have identical
-            % shapes. Use a length-N vector for one row per station, or an
-            % R-by-N matrix for R raw rows per station. Columns are station
-            % samples.
-            arguments
-                obj (1,1) copp.Robot
-                jerk_a {mustBeNumeric, mustBeReal, mustBeFinite}
-                jerk_b {mustBeNumeric, mustBeReal, mustBeFinite}
-                jerk_c {mustBeNumeric, mustBeReal, mustBeFinite}
-                jerk_d {mustBeNumeric, mustBeReal, mustBeFinite}
-                jerk_max {mustBeNumeric, mustBeReal}
-                opts.start_idx_s (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_add_raw_constraint_3rd', ...
-                obj.native_id_for_mex(), ...
-                double(opts.start_idx_s - 1), ...
-                double(jerk_a), ...
-                double(jerk_b), ...
-                double(jerk_c), ...
-                double(jerk_d), ...
-                double(jerk_max));
-        end
-
-        function obj = clear_constraints(obj, opts)
-            %CLEAR_CONSTRAINTS Clear station samples, derivatives, and constraints.
-            %
-            % keep_idx_s=true keeps the 1-by-N/N-by-1 station vector S and
-            % clears derivative and constraint buffers. keep_idx_s=false clears
-            % the station vector as well.
-            arguments
-                obj (1,1) copp.Robot
-                opts.keep_idx_s (1,1) logical = false
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_clear_constraints', ...
-                obj.native_id_for_mex(), ...
-                double(opts.keep_idx_s));
-        end
-
-        function obj = pop_front_n(obj, n)
-            %POP_FRONT_N Remove N logical stations from the front.
-            arguments
-                obj (1,1) copp.Robot
-                n (1,1) {mustBeNumeric, mustBeReal, mustBeFinite, mustBeInteger, mustBeNonnegative}
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_pop_front_n', obj.native_id_for_mex(), double(n));
-        end
-
-        function obj = pop_back_n(obj, n)
-            %POP_BACK_N Remove N logical stations from the back.
-            arguments
-                obj (1,1) copp.Robot
-                n (1,1) {mustBeNumeric, mustBeReal, mustBeFinite, mustBeInteger, mustBeNonnegative}
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_pop_back_n', obj.native_id_for_mex(), double(n));
-        end
-
-        function obj = set_inverse_dynamics(obj, callback)
-            %SET_INVERSE_DYNAMICS Install a MATLAB inverse-dynamics callback.
-            %
-            % CALLBACK is called pointwise, not batched:
-            %
-            %   tau = callback(q, dq, ddq)
-            %
-            % q, dq, and ddq are dim-by-1 double column vectors for one station
-            % and one candidate path acceleration. The returned tau must be a
-            % real finite vector with dim elements; it is normalized to
-            % dim-by-1 by the MEX gateway.
-            arguments
-                obj (1,1) copp.Robot
-                callback
-            end
-
-            copp.internal.copp_mex( ...
-                'robot_set_inverse_dynamics', ...
-                obj.native_id_for_mex(), ...
-                callback);
-        end
-
-        function obj = clear_inverse_dynamics(obj)
-            %CLEAR_INVERSE_DYNAMICS Restore default point dynamics tau = ddq.
-            copp.internal.copp_mex( ...
-                'robot_clear_inverse_dynamics', obj.native_id_for_mex());
-        end
-
-        function [e1, e2] = exceed_topp2(obj, a, opts)
-            %EXCEED_TOPP2 Maximum TOPP2 constraint violations of an a profile.
-            %
-            % [E1, E2] = exceed_topp2(OBJ, A) evaluates the node profile
-            % A = (ds/dt)^2 on the stations idx_s_start through
-            % idx_s_start + numel(A) - 1. The path acceleration of each
-            % interval is reconstructed by the TOPP2 relation
-            % b(k) = (a(k+1) - a(k)) / (2*(s(k+1) - s(k))), and the
-            % second-order rows of both endpoint stations are checked against
-            % that interval's b.
-            %
-            % E1 is the maximum violation of 0 <= a(k) <= amax(k) and E2 the
-            % maximum violation of acc_a*a + acc_b*b <= acc_max. Each value is
-            % <= 0 when the profile satisfies that constraint order and
-            % positive when it is violated. Both are NaN when the station range
-            % is not stored in the robot or b cannot be reconstructed from A.
-            %
-            % Name-value options:
-            %   idx_s_start:
-            %       1-based station of A(1). Defaults to 1.
-            arguments
-                obj (1,1) copp.Robot
-                a {mustBeNumeric, mustBeReal, mustBeVector, mustBeFinite}
                 opts.idx_s_start (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
+                opts.path_regularity_tol = []
             end
 
-            [e1, e2] = copp.internal.copp_mex( ...
-                'robot_exceed_topp2', ...
-                obj.native_id_for_mex(), ...
-                double(opts.idx_s_start - 1), ...
-                double(a));
-        end
-
-        function [e1, e2, e3] = exceed_topp3(obj, a, b, opts)
-            %EXCEED_TOPP3 Maximum TOPP3 constraint violations of a third-order profile.
-            %
-            % [E1, E2, E3] = exceed_topp3(OBJ, A, B) evaluates the node
-            % profiles A = (ds/dt)^2 and B = d2s/dt2 on the stations
-            % idx_s_start through idx_s_start + numel(A) - 1.
-            %
-            % [E1, E2, E3] = exceed_topp3(OBJ, PROFILE) takes a, b, and
-            % num_stationary from a copp.Profile3rd. B and num_stationary
-            % must not be passed in this form.
-            %
-            % E1 is the maximum violation of 0 <= a(k) <= amax(k), E2 of
-            % acc_a*a(k) + acc_b*b(k) <= acc_max, and E3 of the original
-            % nonlinear third-order rows
-            % sqrt(a)*(jerk_a*a + jerk_b*b + jerk_c*c + jerk_d) <= jerk_max,
-            % not their linearization. Each interval contributes
-            % c = (b(k+1) - b(k)) / (s(k+1) - s(k)) at both of its endpoints;
-            % the two stationary blocks are skipped. Each value is <= 0 when the
-            % profile satisfies that constraint order and positive when it is
-            % violated. All three are NaN when the station range is not stored
-            % in the robot, A and B differ in length or have fewer than two
-            % entries, a station interval is not strictly increasing, or
-            % PROFILE holds a non-finite a or b (A and B vectors must be finite).
-            %
-            % This audits the profile that is actually delivered, so call it
-            % after post-processing such as Profile3rd.force_positive_a.
-            %
-            % Name-value options:
-            %   num_stationary:
-            %       [NS0, NSF] stationary interval counts of the profile, as
-            %       stored in Profile3rd.num_stationary. Empty (default) means
-            %       [0, 0] for A/B vectors; it must stay empty for a
-            %       Profile3rd.
-            %   idx_s_start:
-            %       1-based station of A(1). Defaults to 1.
-            arguments
-                obj (1,1) copp.Robot
-                a
-                b = []
-                opts.num_stationary = []
-                opts.idx_s_start (1,1) {mustBeNumeric, mustBeReal, mustBeInteger, mustBePositive} = 1
+            tol = opts.path_regularity_tol;
+            if ~isempty(tol) && ~(isnumeric(tol) && isreal(tol) && isscalar(tol) && ~isnan(tol) && tol >= 0)
+                error("copp:InvalidArgument", ...
+                    "path_regularity_tol must be a nonnegative scalar; Inf skips the check.");
             end
 
-            if isa(a, 'copp.Profile3rd')
-                if ~isscalar(a) || ~isempty(b) || ~isempty(opts.num_stationary)
-                    error("copp:InvalidArgument", ...
-                        "exceed_topp3 takes b and num_stationary from a scalar Profile3rd; do not pass them separately.");
-                end
-                a_values = a.a;
-                b_values = a.b;
-                num_stationary = a.num_stationary;
+            [is_path, source] = copp.PathInstance.source_args(path, "track");
+            if is_path
+                id = copp.internal.copp_mex( ...
+                    'robot_track_path', obj.native_id_for_mex(), space.native_struct(), source{:}, double(s));
             else
-                if isempty(b)
-                    error("copp:InvalidArgument", ...
-                        "exceed_topp3 requires b unless a is a Profile3rd.");
-                end
-                validateattributes(a, {'numeric'}, {'real', 'finite', 'vector'}, 'exceed_topp3', 'a');
-                validateattributes(b, {'numeric'}, {'real', 'finite', 'vector'}, 'exceed_topp3', 'b');
-                a_values = double(a);
-                b_values = double(b);
-                num_stationary = [0, 0];
-                if ~isempty(opts.num_stationary)
-                    num_stationary = double(opts.num_stationary);
-                    validateattributes(num_stationary, {'numeric'}, ...
-                        {'real', 'finite', 'integer', 'nonnegative', 'numel', 2}, ...
-                        'exceed_topp3', 'num_stationary');
-                end
+                id = copp.internal.copp_mex( ...
+                    'robot_track_derivatives', obj.native_id_for_mex(), space.native_struct(), source{:}, double(s));
             end
-
-            [e1, e2, e3] = copp.internal.copp_mex( ...
-                'robot_exceed_topp3', ...
-                obj.native_id_for_mex(), ...
-                double(opts.idx_s_start - 1), ...
-                a_values, ...
-                b_values, ...
-                double(num_stationary(1)), ...
-                double(num_stationary(2)));
+            instance = copp.PathInstance.from_native_id(id);
+            % The settings apply to the new instance before anyone else can
+            % read it; afterwards the instance never changes.
+            if opts.idx_s_start ~= 1
+                copp.internal.copp_mex( ...
+                    'instance_set_idx_s_start', id, double(opts.idx_s_start - 1));
+            end
+            if ~isempty(tol)
+                copp.internal.copp_mex('instance_set_path_regularity_tol', id, double(tol));
+            end
         end
     end
 
@@ -675,25 +231,26 @@ classdef Robot < handle
         end
     end
 
-    methods (Access = private)
-        function n = limit_length(obj, start_idx_s, requested)
-            %LIMIT_LENGTH Normalize the public length option for limit methods.
+    methods (Static, Hidden)
+        function dynamics = checked_dynamics(dynamics, dim)
+            %CHECKED_DYNAMICS Check an InverseDynamics argument for DIM joints.
             %
-            % For broadcast vector limits, the C ABI requires an explicit
-            % station count. MATLAB users may omit length, in which case we use
-            % the current closed interval [start_idx_s, obj.len].
-            start_idx_s = double(start_idx_s);
-            if isempty(requested)
-                n = obj.len - start_idx_s + 1;
-            else
-                validateattributes(requested, {'numeric'}, ...
-                    {'real', 'finite', 'integer', 'nonnegative', 'scalar'}, ...
-                    'add limits', 'length');
-                n = double(requested);
-            end
-            if n < 0
+            % DYNAMICS must be a copp.PointMass for DIM joints, a function
+            % handle, or a scalar object with an feval method; otherwise this
+            % raises copp:InvalidArgument. A PointMass becomes the argument
+            % that the MEX gateway reads for it.
+            if isa(dynamics, 'copp.PointMass') && isscalar(dynamics)
+                if dynamics.dim ~= dim
+                    error("copp:InvalidArgument", ...
+                        "InverseDynamics is a PointMass for %d joints, and the robot has %d.", ...
+                        dynamics.dim, dim);
+                end
+                dynamics = "point_mass";
+            elseif ~isscalar(dynamics) || ...
+                    ~(isa(dynamics, 'function_handle') || ...
+                      (isobject(dynamics) && ismethod(dynamics, 'feval')))
                 error("copp:InvalidArgument", ...
-                    "start_idx_s is outside the robot station range.");
+                    "InverseDynamics must be a copp.PointMass, a function handle tau = F(q, dq, ddq), or a callable object with an feval method.");
             end
         end
     end

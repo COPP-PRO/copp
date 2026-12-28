@@ -1,21 +1,3 @@
-r"""Python interface for copp-py.
-
-Import the package as::
-
-    import copp_py as copp
-
-The public package follows the Rust crate layout. Core modeling types are
-available through focused namespaces such as ``copp.path``, ``copp.robot``,
-``copp.constraints``, ``copp.objective``, ``copp.interpolation``, and
-``copp.clarabel``. Solver entry points live under ``copp.solver`` with one
-module per algorithm, for example ``copp.solver.topp2_ra.solve`` and
-``copp.solver.copp3_socp.solve``.
-
-A few frequently used core types are also re-exported at the package root for
-interactive use. Solver-specific problem, option, result, and function names
-are intentionally kept inside their algorithm modules.
-"""
-
 from . import clarabel as clarabel
 from . import constraints as constraints
 from . import core as core
@@ -27,35 +9,71 @@ from . import solver as solver
 from .core import (
     ConstraintError,
     CoppError,
+    InfeasibleError,
     MatrixLayout,
     OutOfRangeMode,
     Parametrization,
     PathError,
+    SolverError,
+    UnboundedError,
     Verbosity,
+    VerbosityOutput,
     __version__,
+    set_verbosity_log_file,
+    set_verbosity_output,
+    verbosity_log_file,
+    verbosity_output,
     version,
 )
 from .constraints import Constraints
 from .interpolation import Profile3rd
 from .path import Path, PathDerivatives, SmoothingConfig, SmoothingReport, SplineConfig
-from .robot import Robot
+from .robot import (
+    Bound,
+    KinematicLimits,
+    LimitSet,
+    PathInstance,
+    PointMass,
+    Robot,
+    SignedBound,
+    Space,
+    TorqueCoefficients,
+    TorqueLimits,
+)
+from . import _native
+
+# The docstring is written in the extension module, with its Chinese translation.
+__doc__ = _native._doc_package.__doc__
 
 __all__ = [
+    "Bound",
     "ConstraintError",
     "Constraints",
     "CoppError",
+    "InfeasibleError",
+    "KinematicLimits",
+    "LimitSet",
     "MatrixLayout",
     "OutOfRangeMode",
     "Parametrization",
     "Path",
     "PathDerivatives",
     "PathError",
+    "PathInstance",
+    "PointMass",
     "Profile3rd",
     "Robot",
+    "SignedBound",
     "SmoothingConfig",
     "SmoothingReport",
+    "SolverError",
+    "Space",
     "SplineConfig",
+    "TorqueCoefficients",
+    "TorqueLimits",
+    "UnboundedError",
     "Verbosity",
+    "VerbosityOutput",
     "__version__",
     "clarabel",
     "constraints",
@@ -64,6 +82,10 @@ __all__ = [
     "objective",
     "path",
     "robot",
+    "set_verbosity_log_file",
+    "set_verbosity_output",
     "solver",
+    "verbosity_log_file",
+    "verbosity_output",
     "version",
 ]

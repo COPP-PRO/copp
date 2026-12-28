@@ -2,7 +2,7 @@
     xsi:noNamespaceSchemaLocation="optional">
     <!-- info.xml file for COPP MATLAB documentation. -->
     <!-- MATLAB requires the following elements in this order. -->
-    <matlabrelease>R2024b</matlabrelease>
+    <matlabrelease>R2024a</matlabrelease>
     <name>COPP MATLAB</name>
     <type>toolbox</type>
     <icon></icon>

@@ -1,8 +1,9 @@
 %% Path Module
-% |copp.Path| represents a geometric path \(q(s)\). Solvers consume sampled
-% derivatives of this path through |Robot|. A |Path| is useful when the geometry
-% is easier to describe as waypoints or formulas than as precomputed
-% \(q\), \(\dot{q}\), \(\ddot{q}\), and \(q^{(3)}\) arrays.
+% |copp.Path| represents a geometric path \(q(s)\). Solvers read the
+% constraint rows of this path through a |PathInstance|, which |Robot.track|
+% creates. A |Path| is useful when the geometry
+% is easier to describe as waypoints or formulas than as precomputed arrays
+% of \(q\) and its derivatives \(q', q'', q'''\) with respect to \(s\).
 %
 % MATLAB path matrices are always \(\mathrm{dim} \times N\). Each column is one path sample.
 % This is different from Python's common sample-major layout, but matches
@@ -22,9 +23,9 @@
 % * |Path.from_waypoints_fitting| for smooth paths that stay within a
 %   tolerance of sampled configurations without passing through interior
 %   waypoints.
-% * |Path.from_evaluator_2nd| when a batch callback can return \(q,\dot{q},\ddot{q}\).
+% * |Path.from_evaluator_2nd| when a batch callback can return \(q, q', q''\).
 % * |Path.from_evaluator_3rd| when a batch callback can return
-%   \(q,\dot{q},\ddot{q},q^{(3)}\).
+%   \(q, q', q'', q'''\).
 % * |Path.from_parametric| for pure MATLAB scalar formulas using |Jet3|
 %   automatic differentiation.
 % * |Path.from_symbolic| when Symbolic Math Toolbox is available.
@@ -35,10 +36,15 @@
 % derivative matrices with shape \(\mathrm{dim} \times N\).
 
 %% Waypoint path
-% Waypoints are passed as a \(\mathrm{dim} \times n_\mathrm{waypoints}\) matrix. If boundary derivative
-% states are supplied, |start_state| and |end_state| are \(\mathrm{dim} \times K\) matrices
-% whose columns store derivative orders. The path object owns a native handle
-% through a MATLAB-side registry. Users never see a raw pointer.
+% Waypoints are passed as a \(\mathrm{dim} \times n_\mathrm{waypoints}\) matrix. The path object
+% owns a native handle through a MATLAB-side registry. Users never see a raw
+% pointer.
+%
+% The derivatives with respect to \(s\) are zero at both ends by default. To
+% set them, pass |start_state| and |end_state| as \(\mathrm{dim} \times K\) matrices with
+% \(K = (\mathrm{order} - 1)/2\). Column \(j\) stores the \(j\)-th derivative multiplied
+% by \(h^j/j!\), where \(h = (s_\mathrm{max} - s_\mathrm{min})/(n_\mathrm{waypoints} - 1)\) is the
+% parameter step between adjacent waypoints.
 
 waypoints = [ ...
     0.0, 0.5, 1.0, 1.5, 2.0; ...
@@ -120,32 +126,36 @@ cleanup_eval = onCleanup(@() path_eval.release());
 out = path_eval.evaluate_up_to_2nd([0, 0.25, 0.5]);
 disp(out.q)
 
-%% Sampling a path into a Robot
-% Solvers operate on |Robot| station buffers rather than directly on |Path|.
-% The usual workflow is:
+%% Tracking a path with a robot model
+% Solvers read the constraint rows that a limit set generates on a
+% |PathInstance|, rather than the |Path| itself. The usual workflow is:
 %
 % # Build a |Path|.
-% # Append the station grid to a |Robot|.
-% # Call |set_q_from_path_2nd| or |set_q_from_path_3rd|.
-% # Add limits and construct a solver problem.
+% # Create a |Robot| and a |LimitSet| with its limits.
+% # Call |robot.track(robot.config(), path, s)| on a station grid.
+% # Call |instance.generate_constraints(limits)| and construct a solver
+%   problem on |{instance, constraints}|.
 
 n = 9;
 s_grid = linspace(0, 1, n).';
-robot = copp.Robot(path_formula.dim, Capacity=n);
-cleanup_robot = onCleanup(@() robot.release());
-robot.append_s(s_grid);
-robot.set_q_from_path_3rd(path_formula);
-robot.add_velocity_limits(10 * ones(robot.dim, 1), -10 * ones(robot.dim, 1));
-robot.add_acceleration_limits(20 * ones(robot.dim, 1), -20 * ones(robot.dim, 1));
-robot.add_jerk_limits(50 * ones(robot.dim, 1), -50 * ones(robot.dim, 1));
+robot = copp.Robot(path_formula.dim);
+limits = copp.LimitSet(robot);
+limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    .with_component_velocity(10 * ones(robot.dim, 1), -10 * ones(robot.dim, 1)) ...
+    .with_component_acceleration(20 * ones(robot.dim, 1), -20 * ones(robot.dim, 1)) ...
+    .with_component_jerk(50 * ones(robot.dim, 1), -50 * ones(robot.dim, 1)));
+instance = robot.track(robot.config(), path_formula, s_grid);
+constraints = instance.generate_constraints(limits);
 
-fprintf("Robot now stores %d stations sampled from the formula path.\n", robot.len);
+fprintf("The path instance has %d stations sampled from the formula path.\n", instance.len);
+fprintf("Its constraints cover the stations %d to %d.\n", constraints.idx_s_range);
 
 %% Error and ownership notes
 % |Path.release| is optional in ordinary scripts because |delete| releases the
 % native handle automatically. It is useful in tests and long sessions.
 %
 % Callback-backed paths keep the MATLAB callback or evaluator object alive for
-% as long as the native path exists. If a callback throws, MEX catches the
-% MATLAB exception and reports a |copp:*| exception rather than allowing an
-% exception to cross the C ABI boundary.
+% as long as the native path exists. A path instance shares its path, so the
+% path can be released before the instance. If a callback throws, the calling
+% operation raises that MATLAB exception with its original identifier and
+% message; no exception crosses the C ABI boundary.

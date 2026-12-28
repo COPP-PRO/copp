@@ -23,32 +23,52 @@ permissions:
   contents: read
 
 concurrency:
-  group: matlab-mirror-${{ github.event.release.tag_name || inputs.tag }}
-  cancel-in-progress: false
+  group: matlab-mirror
+  queue: max
 
 jobs:
   mirror:
+    if: github.repository == 'COPP-PRO/copp'
     name: Mirror to the MATLAB toolbox repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     env:
-      MIRROR_REPOSITORY: TOPP-THU/copp-matlab
+      MIRROR_REPOSITORY: COPP-PRO/copp-matlab
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      IS_PRERELEASE: ${{ github.event.release.prerelease }}
 
     steps:
+      - name: Read the published source release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api graphql -f tag="$RELEASE_TAG" -f query='
+            query($tag: String!) {
+              repository(owner: "COPP-PRO", name: "copp") {
+                release(tagName: $tag) { isDraft isLatest isPrerelease tagCommit { oid } }
+              }
+            }' | jq -er '
+              .data.repository.release
+              | if . == null or .isDraft or .tagCommit == null then
+                  error("A published source release with a Git tag is required")
+                else
+                  "SOURCE_COMMIT=\(.tagCommit.oid)",
+                  "IS_LATEST=\(.isLatest)",
+                  "IS_PRERELEASE=\(.isPrerelease)"
+                end' >> "$GITHUB_ENV"
+
       - name: Checkout the released tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          ref: ${{ env.SOURCE_COMMIT }}
 
       # The mirror repository must already have at least one commit: an empty
       # repository has no default branch for this step to check out.
       - name: Checkout the mirror repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: TOPP-THU/copp-matlab
+          repository: COPP-PRO/copp-matlab
           token: ${{ secrets.MATLAB_MIRROR_TOKEN }}
           path: mirror
           # Full history: pushing back from a shallow clone is rejected.
@@ -59,12 +79,60 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           mkdir -p release-assets
-          gh release download "$RELEASE_TAG" \
+          gh release download \
             --dir release-assets \
             --pattern '*.mltbx' \
-            --pattern '*.mltbx.sha256'
+            --pattern '*.mltbx.sha256' -- "$RELEASE_TAG"
           ls -l release-assets
+
+          # Verify expected toolbox asset, SHA-256 digest, and OSS namespace before touching mirror.
+          (
+            cd release-assets
+            shopt -s nullglob
+            safe_tag="$(printf '%s' "$RELEASE_TAG" | sed 's/[^A-Za-z0-9._-]/-/g')"
+            tagged_mltbx="copp-matlab-${safe_tag}.mltbx"
+            mltbx_files=(*.mltbx)
+            sha_files=(*.mltbx.sha256)
+            if [ "${#mltbx_files[@]}" -eq 0 ] || [ "${#sha_files[@]}" -eq 0 ]; then
+              echo "Missing expected .mltbx or .mltbx.sha256 assets" >&2
+              exit 1
+            fi
+            if [ ! -f "copp-matlab.mltbx" ] || [ ! -f "copp-matlab.mltbx.sha256" ]; then
+              echo "Missing canonical copp-matlab.mltbx or .sha256 asset: ${mltbx_files[*]}" >&2
+              exit 1
+            fi
+            for f in "${mltbx_files[@]}"; do
+              if [ "$f" != "copp-matlab.mltbx" ] && [ "$f" != "$tagged_mltbx" ]; then
+                echo "Unexpected .mltbx asset downloaded: $f" >&2
+                exit 1
+              fi
+            done
+            for f in "${sha_files[@]}"; do
+              if [ "$f" != "copp-matlab.mltbx.sha256" ] && [ "$f" != "${tagged_mltbx}.sha256" ]; then
+                echo "Unexpected .mltbx.sha256 asset downloaded: $f" >&2
+                exit 1
+              fi
+              sha256sum -c "$f"
+            done
+            if [ -f "$tagged_mltbx" ] && ! cmp -s "copp-matlab.mltbx" "$tagged_mltbx"; then
+              echo "Mismatch between copp-matlab.mltbx and $tagged_mltbx" >&2
+              exit 1
+            fi
+          )
+          inspect_dir=$(mktemp -d)
+          trap 'rm -rf "$inspect_dir"' EXIT
+          unzip -q release-assets/copp-matlab.mltbx -d "$inspect_dir"
+          if find "$inspect_dir" -iname '*copp_pro*' | grep -q .; then
+            echo "Unexpected PRO namespace or MEX artifact inside downloaded .mltbx" >&2
+            find "$inspect_dir" -iname '*copp_pro*' >&2
+            exit 1
+          fi
+          if ! find "$inspect_dir" -type d -name '+copp' | grep -q .; then
+            echo "Downloaded copp-matlab.mltbx is missing +copp namespace directory" >&2
+            exit 1
+          fi
 
       # Stage the mirror contents separately so the rsync into the checkout is a
       # plain "make it look like this". src/ and build.m are deliberately left
@@ -77,6 +145,7 @@ jobs:
           rsync -a \
             --exclude='src/' \
             --exclude='build.m' \
+            --exclude='/ci/' \
             --exclude='+copp/+internal/*.mex*' \
             --exclude='+copp/+internal/*.dll' \
             --exclude='+copp/+internal/*.so' \
@@ -88,14 +157,9 @@ jobs:
           cp LICENSE staging/LICENSE
           cp CHANGELOG.md staging/CHANGELOG.md
 
-          # The mirror is the public open-source MATLAB toolbox, so a branch
-          # that still carries PRO material must never reach it: the mirror
-          # repository is public, and reverting the commit afterwards does not
-          # un-publish what was pushed. The pattern excludes copp_pro followed
-          # by a lowercase letter, which is how copp_problem and
-          # copp_profile_3rd_free would otherwise trip it.
+          # Check the MATLAB package namespace before publishing the mirror.
           if [ -d 'staging/+copp_pro' ] || grep -rqE 'copp_pro($|[^a-z])' staging/; then
-            echo "PRO material found in the staged mirror contents; refusing to publish." >&2
+            echo "Unexpected MATLAB package namespace in the staged toolbox." >&2
             grep -rlE 'copp_pro($|[^a-z])' staging/ | head -20 >&2
             exit 1
           fi
@@ -104,12 +168,12 @@ jobs:
           # Contributing
 
           This repository is a one-way mirror of the `bindings/matlab` directory of
-          [TOPP-THU/copp](https://github.com/TOPP-THU/copp), republished on every
+          [COPP-PRO/copp](https://github.com/COPP-PRO/copp), republished on every
           release so the MATLAB File Exchange submission has a MATLAB-only front page.
 
           Issues are welcome here. Pull requests cannot be merged here, because the
           next release overwrites this repository's contents: please open them
-          against [TOPP-THU/copp](https://github.com/TOPP-THU/copp) instead.
+          against [COPP-PRO/copp](https://github.com/COPP-PRO/copp) instead.
 
           The MEX gateway sources and the build script are not mirrored. They build
           against the Rust core, which lives in the main repository.
@@ -123,6 +187,11 @@ jobs:
       # here is not allowed to write them anyway.
       - name: Sync the mirror working tree
         run: |
+          # Base a historical rerun on its own tag, so identical contents keep
+          # their published commit even after the default branch advances.
+          if [ "$IS_LATEST" = false ] && git -C mirror show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            git -C mirror switch --detach "refs/tags/$RELEASE_TAG"
+          fi
           rsync -a --delete \
             --exclude='.git/' \
             --exclude='.github/' \
@@ -137,31 +206,28 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          branch="$(git rev-parse --abbrev-ref HEAD)"
-          if [ "$branch" = "HEAD" ]; then
-            branch="$(git remote show origin | sed -n 's/.*HEAD branch: //p')"
-          fi
-          if [ -z "$branch" ]; then
-            echo "Could not determine the mirror's default branch." >&2
-            exit 1
-          fi
-
           git add -A
           if git diff --cached --quiet; then
             echo "Mirror contents are already up to date for $RELEASE_TAG."
           else
             git commit -m "Sync MATLAB bindings for $RELEASE_TAG"
           fi
-          git push origin "HEAD:refs/heads/$branch"
-
-          # Forced so that re-running this workflow for the same tag is safe.
-          git tag -f "$RELEASE_TAG"
-          git push -f origin "refs/tags/$RELEASE_TAG"
+          refs=("+HEAD:refs/tags/$RELEASE_TAG")
+          if [ "$IS_LATEST" = true ]; then
+            default_ref=$(git ls-remote --symref origin HEAD | awk '$1 == "ref:" && $3 == "HEAD" { print $2 }')
+            if [[ "$default_ref" != refs/heads/* ]]; then
+              echo "Could not determine the mirror's default branch." >&2
+              exit 1
+            fi
+            refs+=("HEAD:$default_ref")
+          fi
+          git push --atomic origin "${refs[@]}"
 
       - name: Publish the mirrored release
         env:
           GH_TOKEN: ${{ secrets.MATLAB_MIRROR_TOKEN }}
           GH_REPO: ${{ env.MIRROR_REPOSITORY }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
         run: |
           # Without nullglob an empty directory leaves the unexpanded pattern in
           # the array, which would then be passed to gh as a literal filename.
@@ -179,29 +245,16 @@ jobs:
           Linux x86-64, macOS arm64, and macOS x86-64.
 
           Source, release notes, and the other language bindings live in
-          https://github.com/${{ github.repository }}/releases/tag/$RELEASE_TAG
+          https://github.com/$SOURCE_REPOSITORY/releases/tag/$RELEASE_TAG
           NOTE
 
-          # A prerelease must not become the mirror's "latest": File Exchange and
-          # install_copp() both resolve the newest release.
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            latest_flag="--prerelease"
+          release_flags=(--title "$RELEASE_TAG" --notes-file release-notes.md
+                         --prerelease="$IS_PRERELEASE" --latest="$IS_LATEST")
+          if gh release view -- "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload --clobber -- "$RELEASE_TAG" "${assets[@]}"
+            gh release edit "${release_flags[@]}" --draft=false -- "$RELEASE_TAG"
           else
-            latest_flag="--latest"
-          fi
-
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" \
-              --title "$RELEASE_TAG" \
-              --notes-file release-notes.md \
-              $latest_flag
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --verify-tag \
-              --title "$RELEASE_TAG" \
-              --notes-file release-notes.md \
-              $latest_flag
+            gh release create "${release_flags[@]}" --verify-tag -- "$RELEASE_TAG" "${assets[@]}"
           fi
 
       - name: Summarize

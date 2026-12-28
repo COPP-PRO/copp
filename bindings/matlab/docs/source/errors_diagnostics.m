@@ -14,11 +14,11 @@
 
 %% Catch and wrap a COPP error
 
-robot = copp.Robot(1, Capacity=2);
-cleanup = onCleanup(@() robot.release());
+rows = copp.Constraints();
 
 try
-    robot.append_s([0.0, 0.0]);
+    % Stations must increase strictly.
+    rows.append_s([0.0, 0.0]);
 catch err
     wrapped = copp.diag.CoppError.from_exception(err);
     fprintf("Caught identifier: %s\n", err.identifier);
@@ -62,20 +62,25 @@ fprintf("COPP2-SOCP verbosity: %s\n", opts2.verbosity);
 
 %% Callback failures
 % MATLAB callbacks are used by |Path.from_evaluator_2nd|,
-% |Path.from_evaluator_3rd|, |Path.from_parametric|, and
-% |Robot.set_inverse_dynamics|. If a callback throws, the MEX gateway catches
-% it and converts the failure into a COPP MATLAB exception. The callback
-% exception does not cross the C ABI or C++ callback boundary.
+% |Path.from_evaluator_3rd|, |Path.from_parametric|, the |InverseDynamics|
+% option of |copp.Robot|, and |copp.Bound.from_function|. If a callback
+% throws, the MEX gateway catches the exception, and the calling operation
+% raises it with its original identifier and message. The callback exception
+% does not cross the C ABI or C++ callback boundary.
 %
-% A callback failure normally looks like this:
+% A callback failure normally looks like this, with the evaluator in its own
+% function file:
+%
+%   function [q, dq, ddq] = bad_evaluator(s) %#ok<STOUT,INUSD>
+%   error("demo:BadPath", "intentional callback failure");
+%   end
 %
 %   bad_path = copp.Path.from_evaluator_2nd( ...
-%       @(s) error("demo:BadPath", "intentional callback failure"), ...
-%       dim=1, s_range=[0, 1]);
+%       @bad_evaluator, dim=1, s_range=[0, 1]);
 %   try
 %       bad_path.evaluate_up_to_2nd(0.5);
 %   catch err
-%       fprintf("Callback failure became: %s\n", err.identifier);
+%       fprintf("Callback failure: %s\n", err.identifier); % demo:BadPath
 %   end
 %
 % The snippet is shown but not executed during documentation generation so the

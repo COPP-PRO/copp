@@ -2,9 +2,129 @@
 
 use crate::copp::constraints::InputMatrix;
 use crate::ffi::c::CoppStatus;
-use crate::ffi::c::core::status::clear_last_error;
+use crate::ffi::c::core::status::set_last_error_message;
 use nalgebra::{Const, DMatrix, DMatrixView, Dyn};
-use std::{mem::ManuallyDrop, ptr, ptr::NonNull, slice};
+use std::{
+    mem::ManuallyDrop,
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr::{self, NonNull},
+    slice,
+};
+
+/// Check an output pointer for non-null and alignment before writing to it.
+#[inline]
+pub(crate) fn checked_out_ptr<T>(out: *mut T) -> Result<NonNull<T>, CoppStatus> {
+    let Some(ptr) = NonNull::new(out) else {
+        return Err(CoppStatus::NullPointer.into_ffi_status());
+    };
+    if !out.is_aligned() {
+        return Err(CoppStatus::InvalidArgument.into_ffi_status());
+    }
+    Ok(ptr)
+}
+
+/// Reject pairwise aliased or byte-overlapping output pointers before writing into them.
+#[inline]
+pub(crate) fn check_distinct_outs<T>(outs: &[NonNull<T>]) -> Result<(), CoppStatus> {
+    let size = std::mem::size_of::<T>();
+    for (i, first) in outs.iter().enumerate() {
+        let a = first.as_ptr() as usize;
+        for other in &outs[(i + 1)..] {
+            let b = other.as_ptr() as usize;
+            let overlap = if size == 0 { a == b } else { a.abs_diff(b) < size };
+            if overlap {
+                set_last_error_message(
+                    CoppStatus::InvalidArgument,
+                    "output pointers must not alias",
+                );
+                return Err(CoppStatus::InvalidArgument.into_ffi_status());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject byte-overlapping differently-typed output pointers before writing into them.
+#[inline]
+pub(crate) fn check_distinct_pair<A, B>(a: NonNull<A>, b: NonNull<B>) -> Result<(), CoppStatus> {
+    let a0 = a.as_ptr() as usize;
+    let b0 = b.as_ptr() as usize;
+    let size_a = std::mem::size_of::<A>();
+    let size_b = std::mem::size_of::<B>();
+    let overlap = if size_a == 0 || size_b == 0 {
+        a0 == b0
+    } else {
+        let a1 = a0.saturating_add(size_a);
+        let b1 = b0.saturating_add(size_b);
+        a0 < b1 && b0 < a1
+    };
+    if overlap {
+        set_last_error_message(
+            CoppStatus::InvalidArgument,
+            "output pointers must not alias",
+        );
+        return Err(CoppStatus::InvalidArgument.into_ffi_status());
+    }
+    Ok(())
+}
+
+/// Convert a C pointer+length pair to an immutable slice after verifying
+/// non-nullness, alignment, and `isize::MAX` byte-length limits when non-empty.
+///
+/// # Safety
+/// For non-empty slices (`len > 0`), `data` must point to at least `len`
+/// contiguous initialized `T` values valid for `'a`.
+#[inline]
+pub(crate) unsafe fn checked_slice<'a, T>(
+    data: *const T,
+    len: usize,
+) -> Result<&'a [T], CoppStatus> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if data.is_null() {
+        return Err(CoppStatus::NullPointer);
+    }
+    if !data.is_aligned() {
+        return Err(CoppStatus::InvalidArgument);
+    }
+    let elem_size = std::mem::size_of::<T>();
+    if elem_size > 0 && len > (isize::MAX as usize) / elem_size {
+        return Err(CoppStatus::InvalidArgument);
+    }
+    // SAFETY: Caller guarantees `data` points to `len` valid initialized `T` values,
+    // and null, alignment, and `isize::MAX` byte-length bounds are checked above.
+    Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+/// Convert a C pointer+length pair to a mutable slice after verifying
+/// non-nullness, alignment, and `isize::MAX` byte-length limits when non-empty.
+///
+/// # Safety
+/// For non-empty slices (`len > 0`), `data` must point to at least `len`
+/// contiguous initialized, uniquely borrowed `T` values valid for `'a`.
+#[inline]
+unsafe fn checked_mut_slice<'a, T>(
+    data: *mut T,
+    len: usize,
+) -> Result<&'a mut [T], CoppStatus> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if data.is_null() {
+        return Err(CoppStatus::NullPointer);
+    }
+    if !data.is_aligned() {
+        return Err(CoppStatus::InvalidArgument);
+    }
+    let elem_size = std::mem::size_of::<T>();
+    if elem_size > 0 && len > (isize::MAX as usize) / elem_size {
+        return Err(CoppStatus::InvalidArgument);
+    }
+    // SAFETY: Caller guarantees `data` points to `len` uniquely borrowed `T` values,
+    // and null, alignment, and `isize::MAX` byte-length bounds are checked above.
+    Ok(unsafe { slice::from_raw_parts_mut(data, len) })
+}
 
 /// Matrix memory layout used by [`CoppMatrixViewF64`].
 ///
@@ -13,15 +133,35 @@ use std::{mem::ManuallyDrop, ptr, ptr::NonNull, slice};
 /// slice, and padded column-major input (`leading_dim >= rows`) can be borrowed
 /// as a strided matrix view. Row-major input is accepted, but COPP copies it
 /// into column-major storage before passing it to COPP internals.
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoppMatrixLayout {
+pub struct CoppMatrixLayout(pub i32);
+
+#[allow(non_upper_case_globals)]
+impl CoppMatrixLayout {
     /// Column-major storage: element `(row, col)` is at
     /// `data[row + col * leading_dim]`.
-    ColumnMajor = 0,
+    pub const ColumnMajor: Self = Self(0);
     /// Row-major storage: element `(row, col)` is at
     /// `data[col + row * leading_dim]`.
-    RowMajor = 1,
+    pub const RowMajor: Self = Self(1);
+
+    #[inline(always)]
+    pub(crate) fn validate(self) -> Result<(), CoppStatus> {
+        match self {
+            Self::ColumnMajor | Self::RowMajor => Ok(()),
+            other => {
+                set_last_error_message(
+                    CoppStatus::InvalidArgument,
+                    format!(
+                        "matrix layout = {} is not a valid CoppMatrixLayout value",
+                        other.0
+                    ),
+                );
+                Err(CoppStatus::InvalidArgument)
+            }
+        }
+    }
 }
 
 /// Borrowed immutable `f64` matrix passed from C to COPP.
@@ -122,6 +262,7 @@ impl CoppMatrixViewF64 {
     }
 
     fn storage_len(&self) -> Result<usize, CoppStatus> {
+        self.layout.validate()?;
         if self.is_empty() {
             return Ok(0);
         }
@@ -145,6 +286,7 @@ impl CoppMatrixViewF64 {
                     .and_then(|offset| offset.checked_add(self.cols))
                     .ok_or(CoppStatus::InvalidShape)
             }
+            _ => Err(CoppStatus::InvalidArgument),
         }
     }
 
@@ -161,19 +303,14 @@ impl CoppMatrixViewF64 {
     /// values for the declared layout that remain valid for the returned
     /// lifetime.
     pub(crate) unsafe fn as_slice<'a>(&self) -> Result<&'a [f64], CoppStatus> {
+        self.layout.validate()?;
         if !self.is_strict_contiguous_column_major() {
             return Err(CoppStatus::InvalidShape);
         }
         let len = self.len()?;
-        if len == 0 {
-            return Ok(&[]);
-        }
-        if self.data.is_null() {
-            return Err(CoppStatus::NullPointer);
-        }
         // SAFETY: The checked fast-path layout requires `data` to point to at
         // least `rows * cols` contiguous f64 values for the duration of the call.
-        Ok(unsafe { slice::from_raw_parts(self.data, len) })
+        unsafe { checked_slice(self.data, len) }
     }
 
     /// Convert this C matrix descriptor into the raw storage slice implied by
@@ -185,15 +322,9 @@ impl CoppMatrixViewF64 {
     /// lifetime.
     unsafe fn storage_slice<'a>(&self) -> Result<&'a [f64], CoppStatus> {
         let len = self.storage_len()?;
-        if len == 0 {
-            return Ok(&[]);
-        }
-        if self.data.is_null() {
-            return Err(CoppStatus::NullPointer);
-        }
         // SAFETY: `storage_len` validates the declared layout and computes the
         // last reachable element count for this descriptor.
-        Ok(unsafe { slice::from_raw_parts(self.data, len) })
+        unsafe { checked_slice(self.data, len) }
     }
 
     /// Convert this C matrix descriptor into an owned column-major matrix.
@@ -204,36 +335,43 @@ impl CoppMatrixViewF64 {
     /// # Safety
     /// Same pointer validity contract as [`CoppMatrixViewF64::storage_slice`].
     pub(crate) unsafe fn to_dmatrix(self) -> Result<DMatrix<f64>, CoppStatus> {
+        self.layout.validate()?;
         let len = self.len()?;
         if len == 0 {
             return Ok(DMatrix::zeros(self.rows, self.cols));
         }
 
+        let mut values = Vec::new();
+        values.try_reserve_exact(len).map_err(|_| {
+            set_last_error_message(
+                CoppStatus::AllocationFailed,
+                format!("failed to allocate matrix buffer of length {len}"),
+            );
+            CoppStatus::AllocationFailed
+        })?;
+
         match self.layout {
             CoppMatrixLayout::ColumnMajor if self.is_strict_contiguous_column_major() => {
                 // SAFETY: Same C matrix-view contract as this function.
                 let data = unsafe { self.as_slice()? };
-                Ok(DMatrix::from_column_slice(self.rows, self.cols, data))
+                values.extend_from_slice(data);
+                Ok(DMatrix::from_vec(self.rows, self.cols, values))
             }
             CoppMatrixLayout::ColumnMajor => {
                 // SAFETY: Same C matrix-view contract as this function.
                 let data = unsafe { self.storage_slice()? };
-                let mut values = Vec::with_capacity(len);
                 for col in 0..self.cols {
                     let start = col * self.leading_dim;
                     values.extend_from_slice(&data[start..start + self.rows]);
                 }
                 Ok(DMatrix::from_vec(self.rows, self.cols, values))
             }
-            CoppMatrixLayout::RowMajor if self.leading_dim == self.cols => {
-                // SAFETY: Same C matrix-view contract as this function.
-                let data = unsafe { self.storage_slice()? };
-                Ok(DMatrix::from_row_slice(self.rows, self.cols, &data[..len]))
-            }
             CoppMatrixLayout::RowMajor => {
                 // SAFETY: Same C matrix-view contract as this function.
                 let data = unsafe { self.storage_slice()? };
-                let mut values = Vec::with_capacity(len);
+                if self.leading_dim < self.cols {
+                    return Err(CoppStatus::InvalidShape);
+                }
                 for col in 0..self.cols {
                     for row in 0..self.rows {
                         values.push(data[col + row * self.leading_dim]);
@@ -241,6 +379,7 @@ impl CoppMatrixViewF64 {
                 }
                 Ok(DMatrix::from_vec(self.rows, self.cols, values))
             }
+            _ => Err(CoppStatus::InvalidArgument),
         }
     }
 
@@ -252,6 +391,7 @@ impl CoppMatrixViewF64 {
     /// # Safety
     /// Same pointer validity contract as [`CoppMatrixViewF64::storage_slice`].
     pub(crate) unsafe fn as_input_matrix<'a>(&self) -> Result<CoppInputMatrix<'a>, CoppStatus> {
+        self.layout.validate()?;
         if self.is_empty() {
             return Ok(CoppInputMatrix::Borrowed(DMatrixView::from_slice(
                 &[],
@@ -299,15 +439,9 @@ impl CoppSliceF64 {
     /// For non-empty slices, `data` must point to at least `len` contiguous
     /// initialized `f64` values that remain valid for the returned lifetime.
     pub(crate) unsafe fn as_slice<'a>(&self) -> Result<&'a [f64], CoppStatus> {
-        if self.len == 0 {
-            return Ok(&[]);
-        }
-        if self.data.is_null() {
-            return Err(CoppStatus::NullPointer);
-        }
         // SAFETY: The C ABI contract requires `data` to point to at least
         // `len` contiguous f64 values for the duration of the call.
-        Ok(unsafe { slice::from_raw_parts(self.data, self.len) })
+        unsafe { checked_slice(self.data, self.len) }
     }
 }
 
@@ -333,15 +467,9 @@ impl CoppSliceMutF64 {
     /// initialized `f64` values that remain valid and uniquely borrowed for the
     /// returned lifetime.
     pub(crate) unsafe fn as_mut_slice<'a>(&self) -> Result<&'a mut [f64], CoppStatus> {
-        if self.len == 0 {
-            return Ok(&mut []);
-        }
-        if self.data.is_null() {
-            return Err(CoppStatus::NullPointer);
-        }
         // SAFETY: The C ABI contract requires `data` to point to at least
         // `len` contiguous f64 values that are uniquely mutable for this call.
-        Ok(unsafe { slice::from_raw_parts_mut(self.data, self.len) })
+        unsafe { checked_mut_slice(self.data, self.len) }
     }
 }
 
@@ -365,15 +493,9 @@ impl CoppSliceUsize {
     /// For non-empty slices, `data` must point to at least `len` contiguous
     /// initialized `usize` values that remain valid for the returned lifetime.
     pub(crate) unsafe fn as_slice<'a>(&self) -> Result<&'a [usize], CoppStatus> {
-        if self.len == 0 {
-            return Ok(&[]);
-        }
-        if self.data.is_null() {
-            return Err(CoppStatus::NullPointer);
-        }
         // SAFETY: The C ABI contract requires `data` to point to at least
         // `len` contiguous usize values for the duration of the call.
-        Ok(unsafe { slice::from_raw_parts(self.data, self.len) })
+        unsafe { checked_slice(self.data, self.len) }
     }
 }
 
@@ -496,9 +618,9 @@ impl CoppMatrixF64 {
         Self::from_vec(rows, cols, vec)
     }
 
-    /// Return a checked non-null output pointer.
+    /// Return a checked non-null, aligned output pointer.
     pub(crate) fn out_ptr(out: *mut Self) -> Result<NonNull<Self>, CoppStatus> {
-        NonNull::new(out).ok_or(CoppStatus::NullPointer)
+        checked_out_ptr(out)
     }
 
     /// Write an empty matrix descriptor to a checked output pointer.
@@ -533,7 +655,12 @@ impl CoppMatrixF64 {
         let Some(len) = self.rows.checked_mul(self.cols) else {
             return;
         };
-        if self.data.is_null() || self.capacity == 0 || len > self.capacity {
+        if self.data.is_null()
+            || !self.data.is_aligned()
+            || self.capacity == 0
+            || len > self.capacity
+            || self.capacity > (isize::MAX as usize) / std::mem::size_of::<f64>()
+        {
             return;
         }
 
@@ -569,9 +696,9 @@ impl CoppVecF64 {
         }
     }
 
-    /// Return a checked non-null output pointer.
+    /// Return a checked non-null, aligned output pointer.
     pub(crate) fn out_ptr(out: *mut Self) -> Result<NonNull<Self>, CoppStatus> {
-        NonNull::new(out).ok_or(CoppStatus::NullPointer)
+        checked_out_ptr(out)
     }
 
     /// Write an empty vector descriptor to a checked output pointer.
@@ -598,7 +725,12 @@ impl CoppVecF64 {
 
     /// Release a vector previously returned by COPP.
     pub(crate) fn free(self) {
-        if self.data.is_null() || self.capacity == 0 || self.len > self.capacity {
+        if self.data.is_null()
+            || !self.data.is_aligned()
+            || self.capacity == 0
+            || self.len > self.capacity
+            || self.capacity > (isize::MAX as usize) / std::mem::size_of::<f64>()
+        {
             return;
         }
 
@@ -636,7 +768,12 @@ impl CoppVecUsize {
 
     /// Release a vector previously returned by COPP.
     pub(crate) fn free(self) {
-        if self.data.is_null() || self.capacity == 0 || self.len > self.capacity {
+        if self.data.is_null()
+            || !self.data.is_aligned()
+            || self.capacity == 0
+            || self.len > self.capacity
+            || self.capacity > (isize::MAX as usize) / std::mem::size_of::<usize>()
+        {
             return;
         }
 
@@ -652,34 +789,38 @@ impl CoppVecUsize {
 /// Release a library-owned `f64` vector returned by COPP.
 ///
 /// # Safety
-/// `vec` must either be empty/null or have been returned by a COPP C ABI
+/// `vec` must either be zero-initialized or have been returned by a COPP C ABI
 /// function. Passing arbitrary pointers or modified capacity fields is invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_vec_f64_free(vec: CoppVecF64) {
-    vec.free();
-    clear_last_error();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        vec.free();
+    }));
 }
 
 /// Release a library-owned `usize` vector returned by COPP.
 ///
 /// # Safety
-/// `vec` must either be empty/null or have been returned by a COPP C ABI
+/// `vec` must either be zero-initialized or have been returned by a COPP C ABI
 /// function. Passing arbitrary pointers or modified capacity fields is invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_vec_usize_free(vec: CoppVecUsize) {
-    vec.free();
-    clear_last_error();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        vec.free();
+    }));
 }
 
 /// Release a library-owned `f64` matrix returned by COPP.
 ///
 /// # Safety
-/// `matrix` must either be empty/null or have been returned by a COPP C ABI
-/// function. Passing arbitrary pointers or modified capacity fields is invalid.
+/// `matrix` must either be zero-initialized or have been returned by a COPP C
+/// ABI function. Passing arbitrary pointers or modified capacity fields is
+/// invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_matrix_f64_free(matrix: CoppMatrixF64) {
-    matrix.free();
-    clear_last_error();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        matrix.free();
+    }));
 }
 
 #[cfg(test)]

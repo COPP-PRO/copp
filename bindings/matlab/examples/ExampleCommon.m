@@ -15,7 +15,7 @@ classdef ExampleCommon
         end
 
         function ctx = second_order_context(n)
-            %SECOND_ORDER_CONTEXT Build the common TOPP2/COPP2 example robot.
+            %SECOND_ORDER_CONTEXT Build the common TOPP2/COPP2 path instance.
             if nargin < 1
                 n = 1001;
             end
@@ -26,18 +26,28 @@ classdef ExampleCommon
             ctx.path = path;
             ctx.path_cleanup = onCleanup(@() path.release());
 
-            % 2) Sample q,dq,ddq into Robot and add vel/acc limits in [-1,1].
-            robot = copp.Robot(ctx.dim, Capacity=ctx.n);
+            % 2) Robot model, a unit point mass per axis (tau = d2q/dt2, which
+            %    the thermal energy of the COPP examples reads), and a limit set
+            %    with -1 <= dq_i/dt <= 1 and -1 <= d2q_i/dt2 <= 1.
+            robot = copp.Robot(ctx.dim, InverseDynamics=copp.PointMass(ctx.dim));
+            limits = copp.LimitSet(robot);
+            limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+                .with_component_velocity(ctx.limit_max, ctx.limit_min) ...
+                .with_component_acceleration(ctx.limit_max, ctx.limit_min));
             ctx.robot = robot;
-            ctx.robot_cleanup = onCleanup(@() robot.release());
-            ctx.robot.append_s(ctx.s);
-            ctx.robot.set_q_from_path_2nd(ctx.path);
-            ctx.robot.add_velocity_limits(ctx.limit_max, ctx.limit_min);
-            ctx.robot.add_acceleration_limits(ctx.limit_max, ctx.limit_min);
+            ctx.limits = limits;
+
+            % 3) Track the path on the stations, and turn the limits into the
+            %    constraint rows that the solvers read. A problem takes the
+            %    path instance with its rows, {ctx.instance, ctx.constraints}.
+            instance = robot.track(robot.config(), ctx.path, ctx.s);
+            ctx.instance = instance;
+            ctx.instance_cleanup = onCleanup(@() instance.release());
+            ctx.constraints = instance.generate_constraints(limits);
         end
 
         function ctx = third_order_context(n)
-            %THIRD_ORDER_CONTEXT Build the common TOPP3/COPP3 example robot.
+            %THIRD_ORDER_CONTEXT Build the common TOPP3/COPP3 path instance.
             if nargin < 1
                 n = 1001;
             end
@@ -48,21 +58,36 @@ classdef ExampleCommon
             ctx.path = path;
             ctx.path_cleanup = onCleanup(@() path.release());
 
-            % 2) Sample q,dq,ddq,dddq and add vel/acc/jerk limits in [-1,1].
-            robot = copp.Robot(ctx.dim, Capacity=ctx.n);
+            % 2) Robot model, a unit point mass per axis (tau = d2q/dt2, which
+            %    the thermal energy of the COPP examples reads), and a limit set
+            %    with -1 <= dq_i/dt <= 1, -1 <= d2q_i/dt2 <= 1, and
+            %    -1 <= d3q_i/dt3 <= 1.
+            robot = copp.Robot(ctx.dim, InverseDynamics=copp.PointMass(ctx.dim));
+            limits = copp.LimitSet(robot);
+            limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+                .with_component_velocity(ctx.limit_max, ctx.limit_min) ...
+                .with_component_acceleration(ctx.limit_max, ctx.limit_min) ...
+                .with_component_jerk(ctx.limit_max, ctx.limit_min));
             ctx.robot = robot;
-            ctx.robot_cleanup = onCleanup(@() robot.release());
-            ctx.robot.append_s(ctx.s);
-            ctx.robot.set_q_from_path_3rd(ctx.path);
-            ctx.robot.add_velocity_limits(ctx.limit_max, ctx.limit_min);
-            ctx.robot.add_acceleration_limits(ctx.limit_max, ctx.limit_min);
-            ctx.robot.add_jerk_limits(ctx.limit_max, ctx.limit_min);
+            ctx.limits = limits;
+
+            % 3) Track the path on the stations, and turn the limits into the
+            %    constraint rows that the solvers read. ScpSolver and the
+            %    problems take the path instance with its rows,
+            %    {ctx.instance, ctx.constraints}.
+            instance = robot.track(robot.config(), ctx.path, ctx.s);
+            ctx.instance = instance;
+            ctx.instance_cleanup = onCleanup(@() instance.release());
+            ctx.constraints = instance.generate_constraints(limits);
         end
 
-        function a_seed = solve_topp2_seed(robot, n)
-            %SOLVE_TOPP2_SEED Build a cheap a(s) seed for third-order examples.
+        function a_seed = solve_topp2_seed(input, n)
+            %SOLVE_TOPP2_SEED Solve TOPP2-RA on stations 1 to n, at rest at both ends.
+            %
+            % A third-order problem can be linearized around this a(s).
+            % ScpSolver computes such a reference by itself.
             problem = copp.solver.topp2_ra.Problem( ...
-                robot, ...
+                input, ...
                 idx_s_interval=[1, n], ...
                 a_boundary=[0, 0]);
             options = copp.solver.topp2_ra.Options();
@@ -99,21 +124,15 @@ classdef ExampleCommon
             fprintf("s(t) samples = %d\n", numel(s_t));
         end
 
-        function print_third_order(label, ctx, t_final, profile, s_t, previous_t_final)
-            %PRINT_THIRD_ORDER Print the common TOPP3/COPP3 summary.
-            if nargin < 6
-                previous_t_final = [];
-            end
-
+        function print_third_order(label, ctx, t_final, result, s_t)
+            %PRINT_THIRD_ORDER Print the common TOPP3/COPP3 summary of an ScpResult.
             fprintf("%s done.\n", label);
             fprintf("dim = %d, N = %d\n", ctx.dim, ctx.n);
-            if isempty(previous_t_final)
-                fprintf("t_final = %.6f s\n", t_final);
-            else
-                fprintf("t_final = %.6f s <= %.6f s\n", t_final, previous_t_final);
-            end
-            fprintf("a_profile.len() = %d\n", numel(profile.a));
-            fprintf("b_profile.len() = %d\n", numel(profile.b));
+            fprintf("iterations = %d, stop_reason = %s\n", ...
+                result.iterations, result.stop_reason);
+            fprintf("t_final = %.6f s\n", t_final);
+            fprintf("a_profile.len() = %d\n", numel(result.profile.a));
+            fprintf("b_profile.len() = %d\n", numel(result.profile.b));
             fprintf("s(t) samples = %d\n", numel(s_t));
         end
 
@@ -134,7 +153,6 @@ classdef ExampleCommon
             fprintf("[%.6f, %.6f], ", reach_bidir.a_min(km), reach_bidir.a_max(km));
             fprintf("[%.6f, %.6f]\n", reach_bidir.a_min(k1), reach_bidir.a_max(k1));
         end
-
     end
 
     methods (Static, Access = private)

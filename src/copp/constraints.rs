@@ -1,58 +1,56 @@
-//! Constraint storage and access layer for TOPP/COPP pipelines.
+//! Low-level constraint interface: a station-indexed constraint container shared by
+//! all TOPP/COPP solvers.
 //!
 //! # Method identity
-//! This module provides a circular-buffer based constraint container shared by:
+//! This module provides the low-level constraint interface: a circular-buffer based
+//! constraint container shared by:
 //! - **TOPP2 / COPP2** (first-order + second-order constraints),
 //! - **TOPP3 / COPP3** (plus nonlinear / linearized third-order constraints).
 //!
-//! # Data model (math + discrete code view)
-//! Continuous/discrete state definition:
-//! - $a(s) = \dot{s}^2$;
-//! - $b(s) = \ddot{s} = \frac{1}{2}\frac{\mathrm{d}a}{\mathrm{d}s}$;
-//! - $c(s) = \frac{\dddot{s}}{\dot{s}} = \frac{\mathrm{d}b}{\mathrm{d}s}$.
+//! # Data model
+//! | Mathematical definition | Discrete state at station $s_k$ | Code symbol at `s[k]` |
+//! |---|---|---|
+//! | $a(s) = \dot{s}^2$ | $a_k = \dot{s}_k^2$ | `a[k]` |
+//! | $b(s) = \ddot{s} = \frac{1}{2}\frac{\mathrm{d}a}{\mathrm{d}s}$ | $b_k = \ddot{s}_k$ | `b[k]` |
+//! | $c(s) = \frac{\dddot{s}}{\dot{s}} = \frac{\mathrm{d}b}{\mathrm{d}s}$ | $c_k = \frac{\dddot{s}_k}{\dot{s}_k}$ | `c[k]` |
 //!
-//! Continuous/discrete state definition at station $s_k$:
-//! - $a_k = \dot{s}_k^2$;
-//! - $b_k = \ddot{s}_k$;
-//! - $c_k = \frac{\dddot{s}_k}{\dot{s}_k}$.
-//!
-//! Discrete code symbols in this module:
-//! - `a[k]` corresponds to $a_k$,
-//! - `b[k]` corresponds to $b_k$,
-//! - `c[k]` corresponds to $c_k$.
-//!
-//! Constraint families:
+//! # Constraint families
 //! - first-order rows: $a(s) \le a\_{\text{max}}(s)$;
 //! - second-order rows: $f\_a(s) a(s) + f\_b(s) b(s) \le f\_{\text{max}}(s)$;
 //! - third-order rows: $\sqrt{a(s)}(g\_a(s) a(s) + g\_b(s) b(s) + g\_c(s) c(s) + g\_d(s)) \le g\_{\text{max}}(s)$;
 //! - linearized third-order rows: $h\_a(s) a(s) + h\_b(s) b(s) + h\_c(s) c(s) \le h\_{\text{max}}(s)$.
 //!
+//! For most users, prefer [`LimitSet`](crate::robot::LimitSet) as the entry point: it expresses
+//! these rows through limits with physical meaning, for example the velocity, acceleration, and
+//! jerk limits of [`KinematicLimits`](crate::robot::KinematicLimits) and the joint torque
+//! limits of [`TorqueLimits`](crate::robot::TorqueLimits).
+//! [`PathInstance::generate_constraints`](crate::robot::PathInstance::generate_constraints)
+//! turns them into rows on the stations of a path, and [`Constraints::add_limits`] adds such
+//! rows to existing constraints.
+//! Direct manipulation of [`Constraints`](crate::constraints::Constraints) is recommended for
+//! advanced users who need maximum flexibility and custom low-level constraint composition.
+//!
 //! # API layering
 //! - Public safe getters `get_*` (e.g. [`get_s`](Constraints::get_s), [`get_acc_constraints`](Constraints::get_acc_constraints), [`get_jerk_constraints`](Constraints::get_jerk_constraints))
-//!   return `Result<_, ConstraintError>` with explicit bounds contract.
+//!   return `Result<_, `[`ConstraintError`](crate::diag::ConstraintError)`>` with explicit bounds contract.
 //! - Internal fast getters `*_unchecked` are `pub(crate)` and require caller-side precondition guarantees.
-//!
-//! # User guidance
-//! - For most users, prefer [`Robot`](crate::robot::Robot) as the entry point so
-//!   constraints can be expressed with physical semantics ([`with_axial_velocity`](crate::robot::Robot::with_axial_velocity),
-//!   [`with_axial_acceleration`](crate::robot::Robot::with_axial_acceleration), torque-related APIs).
-//! - Direct manipulation of [`Constraints`](crate::constraints::Constraints) is recommended for advanced users who
-//!   need maximum flexibility and custom low-level constraint composition.
 //!
 //! # Contract summary
 //! - Public APIs validate station range before indexing.
 //! - Internal unchecked APIs are for hot paths and guarded by debug assertions.
-//! - Linearized jerk access requires builders to call
+//! - The container never stores solver state. Linearized third-order rows are
+//!   computed and owned by the problem built with
 //!   [`build_with_linearization(Topp3)`](crate::solver::topp3_socp::Topp3ProblemBuilder::build_with_linearization) or
-//!   [`build_with_linearization(Copp3)`](crate::solver::copp3_socp::Copp3ProblemBuilder::build_with_linearization) beforehand.
+//!   [`build_with_linearization(Copp3)`](crate::solver::copp3_socp::Copp3ProblemBuilder::build_with_linearization).
 //! - For robust solver behavior, keep zero-state `a=b=c=0` strictly feasible at every station.
 //!   In practice this means every active scalar RHS must stay strictly positive:
 //!   `amax > 0`, `acc_max > 0`, and `jerk_max > 0` (after sign normalization).
 
 use crate::copp::copp2::stable::basic::a_to_b_topp2;
-use crate::diag::{ConstraintError, CoppError};
-use crate::path::Path;
-use core::f64;
+use crate::diag::{
+    ConstraintError, CoppError, MAX_ALLOC_BYTES, check_alloc_bytes, try_reserve_vec,
+};
+use crate::math::float::FloatMulAdd;
 use itertools::{Itertools, izip};
 use nalgebra::{Const, DMatrix, DMatrixView, Dyn, Matrix, RowDVector, ViewStorage};
 use std::cmp::{max, min};
@@ -64,13 +62,82 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 /// The value is intentionally conservative and only serves as a tolerance
 /// around near-zero comparisons (for example, branch decisions on inequality
 /// coefficients). It is **not** a global optimization tolerance.
+#[cfg(test)]
 const EPSILON_NUMERIC: f64 = 1E-10;
 
-/// Constraint storage and query object used by TOPP/COPP solvers.
+/// Default tolerance of the path-regularity check run by the problem builders,
+/// see [`PathInstance::check_path_regularity`](crate::robot::PathInstance::check_path_regularity).
+/// It admits the rest boundary layer of coarse spline grids and flags paths
+/// turning by more than about one radian per station.
+pub const DEFAULT_PATH_REGULARITY_TOL: f64 = 0.2;
+
+/// Validate that allocating `num_matrices` dense `nrows x ncols` buffers of
+/// `elem_size`-byte elements stays within
+/// [`MAX_ALLOC_BYTES`](crate::diag::MAX_ALLOC_BYTES) without integer overflow.
+/// Returns `nrows * ncols` on success.
+#[inline]
+pub(crate) fn check_matrix_family_budget(
+    num_matrices: usize,
+    nrows: usize,
+    ncols: usize,
+    elem_size: usize,
+    caller: &'static str,
+) -> Result<usize, CoppError> {
+    let total_bytes = nrows
+        .checked_mul(ncols)
+        .and_then(|elems| elems.checked_mul(elem_size))
+        .and_then(|per_mat| per_mat.checked_mul(num_matrices));
+    check_alloc_bytes(total_bytes)
+        .map_err(|reason| CoppError::InvalidInput(caller.into(), reason))?;
+    // The check above rejects an overflow of this product.
+    Ok(nrows * ncols)
+}
+
+/// Fallibly allocate a `Vec<T>` of length `len` initialized to `elem`, bounded
+/// by [`MAX_ALLOC_BYTES`](crate::diag::MAX_ALLOC_BYTES) and using
+/// `Vec::try_reserve_exact` so out-of-memory requests return
+/// [`CoppError::InvalidInput`] instead of aborting the process.
+#[inline]
+pub(crate) fn try_alloc_vec_elem<T: Clone>(
+    len: usize,
+    elem: T,
+    caller: &'static str,
+) -> Result<Vec<T>, CoppError> {
+    let mut buf =
+        try_reserve_vec(len).map_err(|reason| CoppError::InvalidInput(caller.into(), reason))?;
+    buf.resize(len, elem);
+    Ok(buf)
+}
+
+/// Fallibly allocate an `nrows x ncols` [`DMatrix<T>`] filled with `elem`.
+#[inline]
+pub(crate) fn try_alloc_dmatrix_elem<T: Clone + nalgebra::Scalar>(
+    nrows: usize,
+    ncols: usize,
+    elem: T,
+    caller: &'static str,
+) -> Result<DMatrix<T>, CoppError> {
+    let len = check_matrix_family_budget(1, nrows, ncols, std::mem::size_of::<T>(), caller)?;
+    let buf = try_alloc_vec_elem(len, elem, caller)?;
+    Ok(DMatrix::from_vec(nrows, ncols, buf))
+}
+
+/// Fallibly allocate a zero-initialized `nrows x ncols` [`DMatrix<f64>`].
+#[inline]
+pub(crate) fn try_alloc_dmatrix_zeros(
+    nrows: usize,
+    ncols: usize,
+    caller: &'static str,
+) -> Result<DMatrix<f64>, CoppError> {
+    try_alloc_dmatrix_elem(nrows, ncols, 0.0, caller)
+}
+
+/// Low-level constraint interface: the constraint storage and query object used by
+/// TOPP/COPP solvers.
 ///
 /// # Mathematical symbols (with code mapping)
 /// For each path station $s_k$:
-/// - $a_k = \dot{s}_k^2$ (squared path speed), mapped to code symbol `a[k]`.
+/// - $a_k = \dot{s}_k^2$ (squared parameter speed), mapped to code symbol `a[k]`.
 /// - $b_k = \ddot{s}_k = \frac{1}{2}\frac{\mathrm{d}a}{\mathrm{d}s}(s_k)$ (path acceleration), mapped to `b[k]`.
 /// - $c_k = \frac{\dddot{s}_k}{\dot{s}_k} = \frac{\mathrm{d}b}{\mathrm{d}s}(s_k)$ (normalized jerk term), mapped to `c[k]`.
 ///
@@ -79,7 +146,7 @@ const EPSILON_NUMERIC: f64 = 1E-10;
 /// - Second-order: `acc_a[k]*a[k] + acc_b[k]*b[k] <= acc_max[k]`
 /// - Third-order (nonlinear):
 ///   `sqrt(a[k])*(jerk_a[k]*a[k] + jerk_b[k]*b[k] + jerk_c[k]*c[k] + jerk_d[k]) <= jerk_max[k]`
-/// - Third-order (linearized):
+/// - Third-order (linearized, computed and owned by TOPP3/COPP3 problems):
 ///   `jerk_a_linear[k]*a[k] + jerk_b[k]*b[k] + jerk_c[k]*c[k] <= jerk_max_linear[k]`
 ///
 /// # Storage model
@@ -88,7 +155,8 @@ const EPSILON_NUMERIC: f64 = 1E-10;
 /// physical column `(head_col + i) % capacity_col`.
 ///
 /// # API contract
-/// - `get_*` methods are safe public accessors and return `Result<_, ConstraintError>`.
+/// - `get_*` methods are safe public accessors and return
+///   `Result<_, `[`ConstraintError`](crate::diag::ConstraintError)`>`.
 /// - `*_unchecked` methods are internal fast-path helpers. Callers must satisfy
 ///   preconditions; debug builds assert them.
 ///
@@ -101,7 +169,7 @@ const EPSILON_NUMERIC: f64 = 1E-10;
 /// use copp::constraints::Constraints;
 /// use nalgebra::DMatrix;
 ///
-/// let mut constraints = Constraints::with_capacity(2, 8);
+/// let mut constraints = Constraints::with_capacity(8)?;
 ///
 /// let s = [0.0, 0.5, 1.0];
 /// constraints.with_s(s.as_slice())?;
@@ -139,18 +207,8 @@ const EPSILON_NUMERIC: f64 = 1E-10;
 pub struct Constraints {
     /// Allocated circular-buffer capacity in **columns**.
     pub(crate) capacity_col: usize,
-    /// Path dimension / degrees of freedom (`DoF`).
-    dim: usize,
     /// Path station grid values (`1 x capacity_col`).
     s: DMatrix<f64>,
-    /// Configuration values `q(s)` (`dim x capacity_col`).
-    pub(crate) q: DMatrix<f64>,
-    /// First derivative `dq/ds` (`dim x capacity_col`).
-    pub(crate) dq: DMatrix<f64>,
-    /// Second derivative `d2q/ds2` (`dim x capacity_col`).
-    pub(crate) ddq: DMatrix<f64>,
-    /// Third derivative `d3q/ds3` (`dim x capacity_col`).
-    pub(crate) dddq: DMatrix<f64>,
     /// First-order upper bound `amax` (`1 x capacity_col`).
     amax: DMatrix<f64>,
     /// Second-order coefficient `acc_a`.
@@ -169,32 +227,15 @@ pub struct Constraints {
     jerk_d: DMatrix<f64>,
     /// Nonlinear third-order right-hand side bound.
     jerk_max: DMatrix<f64>,
-    /// Linearized third-order coefficient for `a`.
-    jerk_a_linear: DMatrix<f64>,
-    /// Linearized third-order right-hand side bound.
-    jerk_max_linear: DMatrix<f64>,
-    /// Piecewise-constant valid row counts for `q`, `dq`, `ddq`.
-    valid_rows_q: ValidRows,
-    /// Piecewise-constant valid row counts for `dddq`.
-    valid_rows_dddq: ValidRows,
     /// Piecewise-constant valid row counts for second-order constraints.
     valid_rows_acc: ValidRows,
     /// Piecewise-constant valid row counts for third-order constraints.
     valid_rows_jerk: ValidRows,
-    /// Valid station-id interval for linearized jerk constraints `[left, right)`.
-    valid_ids_linear_jerk: (usize, usize),
-    /// Floor applied to `a` before evaluating `1/sqrt(a)` in third-order constraints.
-    ///
-    /// Set by [`Constraints::linearize_constraint_3order_with_floor`] and read back by
-    /// [`Constraints::stationary_constraint_topp3`], so that both paths floor the
-    /// *same* quantity. Flooring `sqrt(a)` instead of `a` squares the effective
-    /// floor and inflates `a^{-3/2}` by the square of that factor.
-    a_linearization_floor: f64,
     /// Physical column in circular buffer that corresponds to logical offset `0`.
     head_col: usize,
     /// Number of valid logical columns currently stored.
     len: usize,
-    /// Global station id of the first logical column (`head_col`).
+    /// Global station id of the first logical column ([`head_col`](Self::head_col)).
     idx_s: usize,
 }
 
@@ -217,16 +258,10 @@ pub type InputMatrix<'a> = Matrix<f64, Dyn, Dyn, ViewStorage<'a, f64, Dyn, Dyn, 
 /// Conversion helper trait for 1D-like first-order inputs.
 ///
 /// This trait normalizes different containers into a `1 x N` [`InputMatrix`](crate::constraints::InputMatrix) view.
-/// It is used by APIs such as `with_s()` and `with_constraint_1order()`.
+/// It is used by APIs such as [`with_s()`](Constraints::with_s) and [`with_constraint_1order()`](Constraints::with_constraint_1order).
 pub trait AsInputMatrix1D {
     /// Borrow input data as a `1 x N` matrix view.
     fn as_input_matrix(&self) -> InputMatrix<'_>;
-}
-
-impl AsInputMatrix1D for InputMatrix<'_> {
-    fn as_input_matrix(&self) -> InputMatrix<'_> {
-        *self
-    }
 }
 
 impl AsInputMatrix1D for [f64] {
@@ -241,10 +276,16 @@ impl AsInputMatrix1D for Vec<f64> {
     }
 }
 
+impl AsInputMatrix1D for InputMatrix<'_> {
+    fn as_input_matrix(&self) -> InputMatrix<'_> {
+        *self
+    }
+}
+
 /// Linearization point of one third-order row at one station.
 ///
 /// See [`Constraints::linearize_constraint_3order_adaptive`] for the derivation.
-/// `None` asks the caller to keep the uniform anchor: a non-finite `jerk_max` is
+/// `None` asks the caller to keep the uniform anchor: a non-finite [`jerk_max`](Constraints::jerk_max) is
 /// dropped downstream anyway, and a non-finite `amax` would let the anchor run to
 /// infinity, which collapses the row to `value <= -jerk_d`.
 #[inline]
@@ -258,7 +299,7 @@ fn adaptive_anchor_3order(
     if !jerk_max.is_finite() || !amax.is_finite() {
         return None;
     }
-    let value = jerk_a * a_lin + jerk_b * b_lin + jerk_c * c_lin + jerk_d;
+    let value = jerk_c.madd(c_lin, jerk_b.madd(b_lin, jerk_a * a_lin)) + jerk_d;
     if value <= 0.0 {
         // Slack at the reference state whatever `a` is, and it stays slack for
         // every anchor at or above `a_lin`.  Anchoring high is what removes the
@@ -280,67 +321,77 @@ fn adaptive_anchor_3order(
     Some((a_lin.sqrt() * a_active_sqrt).min(amax))
 }
 
+impl Default for Constraints {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Constraints {
     /// Default number of constraint stations preallocated for a new container.
     pub const DEFAULT_CAPACITY: usize = 1000;
 
     /// Construct a new container with default column capacity.
     ///
-    /// # Parameters
-    /// - `dim`: path dimension / DoF.
-    ///
     /// # Notes
-    /// Equivalent to `with_capacity(dim, DEFAULT_CAPACITY)`.
-    pub fn new(dim: usize) -> Self {
-        Self::with_capacity(dim, Self::DEFAULT_CAPACITY)
+    /// Equivalent to [`with_capacity(DEFAULT_CAPACITY)`](Self::with_capacity),
+    /// except that it panics if this small allocation runs out of memory.
+    pub fn new() -> Self {
+        Self::with_capacity(Self::DEFAULT_CAPACITY)
+            .expect("not enough memory for the default constraint storage")
     }
 
     /// Construct a new container with explicit column capacity.
     ///
     /// # Parameters
-    /// - `dim`: path dimension / DoF.
-    /// - `capacity_col`: initial number of allocated columns.
+    /// - `capacity_col`: initial number of allocated columns (stations). The
+    ///   container grows as needed when stations are added.
     ///
     /// # Initialization policy
     /// - Bound matrices are initialized to neutral values (`infinity` where applicable).
-    /// - Valid-row maps start empty and are progressively populated by `with_s()`.
-    pub fn with_capacity(dim: usize, capacity_col: usize) -> Self {
-        Constraints {
+    /// - Valid-row maps start empty and are progressively populated by [`with_s()`](Self::with_s).
+    /// - Rows are allocated when constraints are added, so the container does not
+    ///   need the number of joints.
+    ///
+    /// # Errors
+    /// Returns an error when the memory for `capacity_col` columns exceeds the
+    /// allocation limit, which the error states, or cannot be reserved.
+    pub fn with_capacity(capacity_col: usize) -> Result<Self, CoppError> {
+        const CALLER: &str = "Constraints::with_capacity";
+        // Rows allocated up front: `s` and `amax`.  Constraint rows grow on demand.
+        check_matrix_family_budget(1, 2, capacity_col, std::mem::size_of::<f64>(), CALLER)?;
+        Ok(Constraints {
             capacity_col,
-            dim,
-            s: DMatrix::<f64>::zeros(1, capacity_col),
-            q: DMatrix::<f64>::zeros(dim, capacity_col),
-            dq: DMatrix::<f64>::zeros(dim, capacity_col),
-            ddq: DMatrix::<f64>::zeros(dim, capacity_col),
-            dddq: DMatrix::<f64>::zeros(dim, capacity_col),
-            amax: DMatrix::<f64>::from_element(1, capacity_col, f64::INFINITY),
-            acc_a: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            acc_b: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            acc_max: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
-            jerk_a: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_b: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_c: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_d: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_max: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
-            jerk_a_linear: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_max_linear: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
+            s: try_alloc_dmatrix_zeros(1, capacity_col, CALLER)?,
+            amax: try_alloc_dmatrix_elem(1, capacity_col, f64::INFINITY, CALLER)?,
+            acc_a: try_alloc_dmatrix_zeros(0, capacity_col, CALLER)?,
+            acc_b: try_alloc_dmatrix_zeros(0, capacity_col, CALLER)?,
+            acc_max: try_alloc_dmatrix_elem(0, capacity_col, f64::INFINITY, CALLER)?,
+            jerk_a: try_alloc_dmatrix_zeros(0, capacity_col, CALLER)?,
+            jerk_b: try_alloc_dmatrix_zeros(0, capacity_col, CALLER)?,
+            jerk_c: try_alloc_dmatrix_zeros(0, capacity_col, CALLER)?,
+            jerk_d: try_alloc_dmatrix_zeros(0, capacity_col, CALLER)?,
+            jerk_max: try_alloc_dmatrix_elem(0, capacity_col, f64::INFINITY, CALLER)?,
             valid_rows_acc: BTreeMap::new(),
             valid_rows_jerk: BTreeMap::new(),
-            valid_rows_q: BTreeMap::new(),
-            valid_rows_dddq: BTreeMap::new(),
-            valid_ids_linear_jerk: (0, 0),
-            a_linearization_floor: EPSILON_NUMERIC,
             head_col: 0,
             len: 0,
             idx_s: 0,
-        }
+        })
     }
 
-    /// Calculate the physical column index in the circular buffer given a logical offset `col`.
-    /// This uses `head_col` as the memory offset (bias) for the circular buffer.
+    /// Calculate the physical column index for a logical circular-buffer offset.
+    /// Private invariant: `head_col < capacity_col` and `col <= capacity_col`.
+    /// Empty public operations return before indexing; nonempty append grows first.
     #[inline(always)]
     fn idx(&self, col: usize) -> usize {
-        (self.head_col + col) % self.capacity_col
+        debug_assert!(self.head_col < self.capacity_col && col <= self.capacity_col);
+        let tail = self.capacity_col - self.head_col;
+        if col >= tail {
+            col - tail
+        } else {
+            self.head_col + col
+        }
     }
 
     /// Current number of logical stations stored in the buffer.
@@ -349,13 +400,8 @@ impl Constraints {
         self.len
     }
 
-    /// Path dimension / DoF.
-    #[inline(always)]
-    pub(crate) fn dim(&self) -> usize {
-        self.dim
-    }
-
     /// Allocated circular-buffer capacity in columns.
+    #[cfg(any(test, feature = "cpp"))]
     #[inline(always)]
     pub(crate) fn capacity(&self) -> usize {
         self.capacity_col
@@ -404,9 +450,7 @@ impl Constraints {
         Ok(self.s_unchecked(idx_s))
     }
 
-    /// Number of rows currently allocated for first-order constraints.
-    ///
-    /// Normally this is `1`, but the method is intentionally generic.
+    /// Number of rows currently allocated for first-order constraints, normally `1`.
     #[inline(always)]
     pub fn amax_rows(&self) -> usize {
         self.amax.nrows()
@@ -448,7 +492,13 @@ impl Constraints {
         let start_idx = self.idx(idx_s_from - self.idx_s);
         let ncols_mat = self.s.ncols();
         let ncols_data = idx_s_to - idx_s_from;
-        let mut result = vec![0.0; ncols_data];
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(ncols_data)
+            .map_err(|_| ConstraintError::AllocationFailed {
+                message: format!("failed to allocate s_vec of length {ncols_data}"),
+            })?;
+        result.resize(ncols_data, 0.0);
         let func = |start_idx_: usize, ncols_: usize, offset: usize| {
             result[offset..(offset + ncols_)]
                 .copy_from_slice(&s_raw_slice[start_idx_..(start_idx_ + ncols_)]);
@@ -459,7 +509,7 @@ impl Constraints {
 
     /// Export first-order upper bounds in `[idx_s_from, idx_s_to)`.
     ///
-    /// Semantics and error behavior are identical to `s_vec()`.
+    /// Semantics and error behavior are identical to [`s_vec()`](Self::s_vec).
     pub fn amax_vec(
         &self,
         idx_s_from: usize,
@@ -476,7 +526,13 @@ impl Constraints {
         let start_idx = self.idx(idx_s_from - self.idx_s);
         let ncols_mat = self.amax.ncols();
         let ncols_data = idx_s_to - idx_s_from;
-        let mut result = vec![0.0; ncols_data];
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(ncols_data)
+            .map_err(|_| ConstraintError::AllocationFailed {
+                message: format!("failed to allocate amax_vec of length {ncols_data}"),
+            })?;
+        result.resize(ncols_data, 0.0);
         let func = |start_idx_: usize, ncols_: usize, offset: usize| {
             result[offset..(offset + ncols_)]
                 .copy_from_slice(&amax_raw_slice[start_idx_..(start_idx_ + ncols_)]);
@@ -496,6 +552,22 @@ impl Constraints {
             "amax_unchecked called with out-of-bounds idx_s={idx_s}"
         );
         self.amax[(0, self.idx(idx_s - self.idx_s))]
+    }
+
+    // First-order bound at `idx_s`, read from `amax_override = (idx_s_start, values)`
+    // where the working copy covers the station and from the stored rows elsewhere.
+    #[inline(always)]
+    pub(crate) fn amax_with_override_unchecked(
+        &self,
+        amax_override: Option<(usize, &[f64])>,
+        idx_s: usize,
+    ) -> f64 {
+        if let Some((idx_s_start, values)) = amax_override
+            && let Some(&value) = idx_s.checked_sub(idx_s_start).and_then(|k| values.get(k))
+        {
+            return value;
+        }
+        self.amax_unchecked(idx_s)
     }
 
     /// Get first-order upper bound `amax[idx_s]` with bounds validation.
@@ -520,24 +592,39 @@ impl Constraints {
         self.idx_s + self.len
     }
 
+    /// Count rows using the first exclusive right boundary after `idx_s`.
+    /// A single entry needs only that right-boundary comparison. Deliberately
+    /// do not inspect the stored left endpoint: the general lookup does not.
+    #[inline]
+    fn valid_row_count_at(valid_rows: &ValidRows, idx_s: usize) -> usize {
+        if valid_rows.len() == 1 {
+            match valid_rows.first_key_value() {
+                Some((&right, &(_, rows))) if idx_s < right => rows,
+                _ => 0,
+            }
+        } else {
+            let (_, &(_, rows)) = valid_rows
+                .range((Excluded(idx_s), Unbounded))
+                .next()
+                .unwrap_or((&0, &(0, 0)));
+            rows
+        }
+    }
+
     /// Get the second-order constraints at index `idx_s` without bounds checking.
     ///
     /// # Preconditions
     /// Caller must guarantee `idx_s` is within `[self.idx_s, self.idx_s + self.len)`.
-    pub(crate) fn acc_constraints_unchecked<'a>(
-        &'a self,
+    pub(crate) fn acc_constraints_unchecked(
+        &self,
         idx_s: usize,
-    ) -> (InputMatrix<'a>, InputMatrix<'a>, InputMatrix<'a>) {
+    ) -> (InputMatrix<'_>, InputMatrix<'_>, InputMatrix<'_>) {
         debug_assert!(
             self.check_s_in_bounds(idx_s, 1).is_ok(),
             "acc_constraints_unchecked called with out-of-bounds idx_s={idx_s}"
         );
         // Find the valid_rows for idx_s
-        let (_, &(_, valid_rows)) = self
-            .valid_rows_acc
-            .range((Excluded(idx_s), Unbounded))
-            .next()
-            .unwrap_or((&0, &(0, 0)));
+        let valid_rows = Self::valid_row_count_at(&self.valid_rows_acc, idx_s);
         // Return the constraints
         let idx = self.idx(idx_s - self.idx_s);
         (
@@ -555,10 +642,10 @@ impl Constraints {
     ///
     /// # Errors
     /// Returns [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) if `idx_s` is invalid.
-    pub fn get_acc_constraints<'a>(
-        &'a self,
+    pub fn get_acc_constraints(
+        &self,
         idx_s: usize,
-    ) -> Result<(InputMatrix<'a>, InputMatrix<'a>, InputMatrix<'a>), ConstraintError> {
+    ) -> Result<(InputMatrix<'_>, InputMatrix<'_>, InputMatrix<'_>), ConstraintError> {
         self.check_s_in_bounds(idx_s, 1)?;
         Ok(self.acc_constraints_unchecked(idx_s))
     }
@@ -567,26 +654,22 @@ impl Constraints {
     ///
     /// # Preconditions
     /// Caller must guarantee `idx_s` is within `[self.idx_s, self.idx_s + self.len)`.
-    pub(crate) fn jerk_constraints_unchecked<'a>(
-        &'a self,
+    pub(crate) fn jerk_constraints_unchecked(
+        &self,
         idx_s: usize,
     ) -> (
-        InputMatrix<'a>,
-        InputMatrix<'a>,
-        InputMatrix<'a>,
-        InputMatrix<'a>,
-        InputMatrix<'a>,
+        InputMatrix<'_>,
+        InputMatrix<'_>,
+        InputMatrix<'_>,
+        InputMatrix<'_>,
+        InputMatrix<'_>,
     ) {
         debug_assert!(
             self.check_s_in_bounds(idx_s, 1).is_ok(),
             "jerk_constraints_unchecked called with out-of-bounds idx_s={idx_s}"
         );
         // Find the valid_rows for idx_s
-        let (_, &(_, valid_rows)) = self
-            .valid_rows_jerk
-            .range((Excluded(idx_s), Unbounded))
-            .next()
-            .unwrap_or((&0, &(0, 0)));
+        let valid_rows = Self::valid_row_count_at(&self.valid_rows_jerk, idx_s);
         // Return the constraints
         let idx = self.idx(idx_s - self.idx_s);
         (
@@ -605,16 +688,16 @@ impl Constraints {
     ///
     /// # Errors
     /// Returns [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) if `idx_s` is invalid.
-    pub fn get_jerk_constraints<'a>(
-        &'a self,
+    pub fn get_jerk_constraints(
+        &self,
         idx_s: usize,
     ) -> Result<
         (
-            InputMatrix<'a>,
-            InputMatrix<'a>,
-            InputMatrix<'a>,
-            InputMatrix<'a>,
-            InputMatrix<'a>,
+            InputMatrix<'_>,
+            InputMatrix<'_>,
+            InputMatrix<'_>,
+            InputMatrix<'_>,
+            InputMatrix<'_>,
         ),
         ConstraintError,
     > {
@@ -622,145 +705,198 @@ impl Constraints {
         Ok(self.jerk_constraints_unchecked(idx_s))
     }
 
-    /// Get the linearized third-order constraints at index `idx_s` without bounds checking.
-    ///
-    /// This accessor assumes linearized jerk constraints are prepared via
-    /// [`Topp3ProblemBuilder::build_with_linearization`](crate::solver::topp3_socp::Topp3ProblemBuilder::build_with_linearization)
-    /// or [`Copp3ProblemBuilder::build_with_linearization`](crate::solver::copp3_socp::Copp3ProblemBuilder::build_with_linearization).
-    ///
-    /// # Preconditions
-    /// Caller must guarantee:
-    /// - `idx_s` is within `[self.idx_s, self.idx_s + self.len)`
-    /// - `idx_s` is within `self.valid_ids_linear_jerk`
-    pub(crate) fn jerk_linear_constraints_unchecked<'a>(
-        &'a self,
-        idx_s: usize,
-    ) -> (
-        InputMatrix<'a>,
-        InputMatrix<'a>,
-        InputMatrix<'a>,
-        InputMatrix<'a>,
-    ) {
-        debug_assert!(
-            self.check_s_in_bounds(idx_s, 1).is_ok(),
-            "jerk_linear_constraints_unchecked called with out-of-bounds idx_s={idx_s}"
-        );
-        debug_assert!(
-            idx_s >= self.valid_ids_linear_jerk.0 && idx_s < self.valid_ids_linear_jerk.1,
-            "jerk_linear_constraints_unchecked called outside linearized range: idx_s={idx_s}, valid=[{}, {})",
-            self.valid_ids_linear_jerk.0,
-            self.valid_ids_linear_jerk.1
-        );
-        // Find the valid_rows for idx_s
-        let (_, &(_, valid_rows)) = self
-            .valid_rows_jerk
-            .range((Excluded(idx_s), Unbounded))
-            .next()
-            .unwrap_or((&0, &(0, 0)));
-        // Return the constraints
-        let idx = self.idx(idx_s - self.idx_s);
-        (
-            self.jerk_a_linear.view((0, idx), (valid_rows, 1)),
-            self.jerk_b.view((0, idx), (valid_rows, 1)),
-            self.jerk_c.view((0, idx), (valid_rows, 1)),
-            self.jerk_max_linear.view((0, idx), (valid_rows, 1)),
+    /// Fallibly allocate a `nrows x ncols` `DMatrix<f64>` filled with `default_val`,
+    /// mapping capacity overflow or OOM into `ConstraintError::AllocationFailed`.
+    fn try_alloc_constraint_matrix(
+        nrows: usize,
+        ncols: usize,
+        default_val: f64,
+        caller: &'static str,
+    ) -> Result<DMatrix<f64>, ConstraintError> {
+        try_alloc_dmatrix_elem(nrows, ncols, default_val, caller).map_err(|err| {
+            ConstraintError::AllocationFailed {
+                message: err.to_string(),
+            }
+        })
+    }
+
+    fn prepare_grown_matrix(
+        mat: &DMatrix<f64>,
+        new_nrows: usize,
+        default_val: f64,
+        caller: &'static str,
+    ) -> Result<Option<DMatrix<f64>>, ConstraintError> {
+        if new_nrows <= mat.nrows() {
+            return Ok(None);
+        }
+        let mut grown =
+            Self::try_alloc_constraint_matrix(new_nrows, mat.ncols(), default_val, caller)?;
+        if mat.nrows() > 0 && mat.ncols() > 0 {
+            grown
+                .view_mut((0, 0), (mat.nrows(), mat.ncols()))
+                .copy_from(mat);
+        }
+        Ok(Some(grown))
+    }
+
+    fn max_rows_after_add(
+        valid_rows: &ValidRows,
+        idx_from: usize,
+        idx_to: usize,
+        add_rows: usize,
+    ) -> Result<usize, ConstraintError> {
+        let mut max_existing = 0_usize;
+        for (&idx_right, &(idx_left, n_rows)) in valid_rows.range((Excluded(idx_from), Unbounded)) {
+            if idx_left >= idx_to {
+                break;
+            }
+            if idx_right > idx_from {
+                max_existing = max_existing.max(n_rows);
+            }
+        }
+        max_existing
+            .checked_add(add_rows)
+            .ok_or_else(|| ConstraintError::AllocationFailed {
+                message: "Constraints row count overflow".into(),
+            })
+    }
+
+    fn total_matrix_rows(&self, caller: &'static str) -> Result<usize, ConstraintError> {
+        [
+            self.s.nrows(),
+            self.amax.nrows(),
+            self.acc_a.nrows(),
+            self.acc_b.nrows(),
+            self.acc_max.nrows(),
+            self.jerk_a.nrows(),
+            self.jerk_b.nrows(),
+            self.jerk_c.nrows(),
+            self.jerk_d.nrows(),
+            self.jerk_max.nrows(),
+        ]
+        .into_iter()
+        .try_fold(0_usize, |acc, r| acc.checked_add(r))
+        .ok_or_else(|| ConstraintError::AllocationFailed {
+            message: format!("{caller} row count overflow"),
+        })
+    }
+
+    // Check the memory of all matrices together before they grow by `extra_rows`
+    // rows in total.
+    fn check_row_growth_budget(
+        &self,
+        extra_rows: usize,
+        caller: &'static str,
+    ) -> Result<(), ConstraintError> {
+        if extra_rows == 0 {
+            return Ok(());
+        }
+        let new_total_rows = self
+            .total_matrix_rows(caller)?
+            .checked_add(extra_rows)
+            .ok_or_else(|| ConstraintError::AllocationFailed {
+                message: format!("{caller} row count overflow"),
+            })?;
+        check_matrix_family_budget(
+            1,
+            new_total_rows,
+            self.capacity_col,
+            std::mem::size_of::<f64>(),
+            caller,
         )
+        .map(|_| ())
+        .map_err(|err| ConstraintError::AllocationFailed {
+            message: err.to_string(),
+        })
     }
 
-    /// Get linearized third-order row views at station `idx_s`.
+    /// Expand all internal circular buffers to at least `new_capacity` columns.
+    /// On failure, no buffer is changed.
     ///
-    /// The linearized rows are prepared by
-    /// [`Topp3ProblemBuilder::build_with_linearization`](crate::solver::topp3_socp::Topp3ProblemBuilder::build_with_linearization)
-    /// or [`Copp3ProblemBuilder::build_with_linearization`](crate::solver::copp3_socp::Copp3ProblemBuilder::build_with_linearization).
-    /// Call this accessor when solver-side code needs to inspect the affine
-    /// third-order rows generated from the latest reference profile.
-    ///
-    /// # Returns
-    /// `(jerk_a_linear, jerk_b, jerk_c, jerk_max_linear)`, each a `valid_rows x 1`
-    /// view into internal storage.
-    ///
-    /// # Errors
-    /// - [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) if `idx_s` is outside current station window.
-    /// - [`ConstraintError::LinearJerkNotAvailable`](crate::diag::ConstraintError::LinearJerkNotAvailable) if `idx_s` is not covered by the
-    ///   latest linearization interval.
-    pub fn get_jerk_linear_constraints<'a>(
-        &'a self,
-        idx_s: usize,
-    ) -> Result<
-        (
-            InputMatrix<'a>,
-            InputMatrix<'a>,
-            InputMatrix<'a>,
-            InputMatrix<'a>,
-        ),
-        ConstraintError,
-    > {
-        self.check_s_in_bounds(idx_s, 1)?;
-        if idx_s < self.valid_ids_linear_jerk.0 || idx_s >= self.valid_ids_linear_jerk.1 {
-            return Err(ConstraintError::LinearJerkNotAvailable {
-                idx_s,
-                valid_range: self.valid_ids_linear_jerk,
-            });
-        }
-        Ok(self.jerk_linear_constraints_unchecked(idx_s))
-    }
-
-    /// Ensure buffer capacity is at least `new_capacity` columns.
-    ///
-    /// # Growth strategy
-    /// If expansion is required, target capacity is
-    /// `max(new_capacity, 2 * current_capacity + 1)`.
-    ///
-    /// # Guarantees
-    /// - Logical order of existing data is preserved.
-    /// - `head_col` is reset to `0` after re-layout.
-    /// - All backing matrices (`s`, derivative buffers, and constraint buffers)
-    ///   are expanded consistently.
-    #[inline(always)]
-    pub fn expand_capacity(&mut self, new_capacity: usize) {
+    /// - Does nothing if `new_capacity <= capacity_col`.
+    /// - Otherwise grows to at least `new_capacity`, doubling (+1) when the
+    ///   workspace budget allows, re-aligns ring contents to logical index `0`,
+    ///   and resets `head_col = 0`.
+    pub(crate) fn try_expand_capacity(
+        &mut self,
+        new_capacity: usize,
+    ) -> Result<(), ConstraintError> {
         if new_capacity <= self.capacity_col {
-            return;
+            return Ok(());
         }
-        let new_capacity = max(new_capacity, 2 * self.capacity_col + 1);
-
-        // Copy data from old matrices to new matrices.
+        let grown = self
+            .capacity_col
+            .checked_mul(2)
+            .and_then(|c| c.checked_add(1))
+            .ok_or_else(|| ConstraintError::AllocationFailed {
+                message: "Constraints::with_s column capacity overflow".into(),
+            })?;
         let id_from = self.head_col;
         let len_copy = min(self.len, self.capacity_col - self.head_col);
-        let matrices_to_move = [
-            (&mut self.s, 0.0),
-            (&mut self.q, 0.0),
-            (&mut self.dq, 0.0),
-            (&mut self.ddq, 0.0),
-            (&mut self.dddq, 0.0),
-            (&mut self.amax, f64::INFINITY),
-            (&mut self.acc_a, 0.0),
-            (&mut self.acc_b, 0.0),
-            (&mut self.acc_max, f64::INFINITY),
-            (&mut self.jerk_a, 0.0),
-            (&mut self.jerk_b, 0.0),
-            (&mut self.jerk_c, 0.0),
-            (&mut self.jerk_d, 0.0),
-            (&mut self.jerk_max, f64::INFINITY),
-            (&mut self.jerk_a_linear, 0.0),
-            (&mut self.jerk_max_linear, f64::INFINITY),
-        ];
-        for (mat, default_val) in matrices_to_move.into_iter() {
-            let mut new_mat = DMatrix::<f64>::from_element(mat.nrows(), new_capacity, default_val);
-            // Copy the data in two parts to handle the circular buffer wrap-around.
-            new_mat
-                .columns_mut(0, len_copy)
-                .copy_from(&mat.columns(id_from, len_copy));
-            // Copy the remaining part if needed.
-            if len_copy < self.len {
-                new_mat
-                    .columns_mut(len_copy, self.len - len_copy)
-                    .copy_from(&mat.columns(0, self.len - len_copy));
-            }
-            *mat = new_mat;
-        }
+        let len_self = self.len;
+
+        let total_rows = self.total_matrix_rows("Constraints::with_s")?;
+        // Spare capacity is optional. Keep the full budget check on the
+        // requested length even when doubling the workspace would exceed it.
+        let max_cols = MAX_ALLOC_BYTES / std::mem::size_of::<f64>() / total_rows;
+        let new_capacity = max(new_capacity, grown.min(max_cols));
+        check_matrix_family_budget(
+            1,
+            total_rows,
+            new_capacity,
+            std::mem::size_of::<f64>(),
+            "Constraints::with_s",
+        )
+        .map_err(|err| ConstraintError::AllocationFailed {
+            message: err.to_string(),
+        })?;
+
+        let alloc_and_copy =
+            |mat: &DMatrix<f64>, default_val: f64| -> Result<DMatrix<f64>, ConstraintError> {
+                let mut new_mat = Self::try_alloc_constraint_matrix(
+                    mat.nrows(),
+                    new_capacity,
+                    default_val,
+                    "Constraints::with_s",
+                )?;
+                if len_copy > 0 {
+                    new_mat
+                        .columns_mut(0, len_copy)
+                        .copy_from(&mat.columns(id_from, len_copy));
+                }
+                if len_copy < len_self {
+                    new_mat
+                        .columns_mut(len_copy, len_self - len_copy)
+                        .copy_from(&mat.columns(0, len_self - len_copy));
+                }
+                Ok(new_mat)
+            };
+
+        let new_s = alloc_and_copy(&self.s, 0.0)?;
+        let new_amax = alloc_and_copy(&self.amax, f64::INFINITY)?;
+        let new_acc_a = alloc_and_copy(&self.acc_a, 0.0)?;
+        let new_acc_b = alloc_and_copy(&self.acc_b, 0.0)?;
+        let new_acc_max = alloc_and_copy(&self.acc_max, f64::INFINITY)?;
+        let new_jerk_a = alloc_and_copy(&self.jerk_a, 0.0)?;
+        let new_jerk_b = alloc_and_copy(&self.jerk_b, 0.0)?;
+        let new_jerk_c = alloc_and_copy(&self.jerk_c, 0.0)?;
+        let new_jerk_d = alloc_and_copy(&self.jerk_d, 0.0)?;
+        let new_jerk_max = alloc_and_copy(&self.jerk_max, f64::INFINITY)?;
+
+        self.s = new_s;
+        self.amax = new_amax;
+        self.acc_a = new_acc_a;
+        self.acc_b = new_acc_b;
+        self.acc_max = new_acc_max;
+        self.jerk_a = new_jerk_a;
+        self.jerk_b = new_jerk_b;
+        self.jerk_c = new_jerk_c;
+        self.jerk_d = new_jerk_d;
+        self.jerk_max = new_jerk_max;
 
         self.capacity_col = new_capacity;
         self.head_col = 0;
+        Ok(())
     }
 
     /// Append strictly increasing station samples to the logical tail.
@@ -768,16 +904,16 @@ impl Constraints {
     /// # Parameters
     /// - `s_new`: a `1 x N` station segment; accepted via [`AsInputMatrix1D`](crate::constraints::AsInputMatrix1D).
     ///
-    /// For the higher-level robot wrapper, [`Robot::with_s`](crate::robot::Robot::with_s)
-    /// delegates to this method.
+    /// The new stations have no constraint rows yet. [`Constraints::add_limits`]
+    /// adds stations together with the rows of their limits.
     ///
     /// # Behavior
     /// - Rejects non-increasing input.
     /// - Rejects overlap with existing tail station (`s_new[0]` must be greater
     ///   than current last station when the buffer is non-empty).
-    /// - Expands capacity proactively.
+    /// - Uses reserved columns first, growing only when the append will not fit.
     /// - Appends zero-valid-row segments into all validity maps so downstream
-    ///   `with_q` / `with_constraint_*` calls can progressively fill data.
+    ///   `with_constraint_*` calls can progressively fill data.
     ///
     /// # Errors
     /// Returns [`ConstraintError::NonIncreasingS`](crate::diag::ConstraintError::NonIncreasingS) on monotonicity violations.
@@ -789,8 +925,14 @@ impl Constraints {
         s_new: &T,
     ) -> Result<&mut Self, ConstraintError> {
         let s_new = s_new.as_input_matrix();
+        if s_new.nrows() != 1 {
+            return Err(ConstraintError::NoMatchDimensions);
+        }
         if s_new.ncols() == 0 {
             return Ok(self);
+        }
+        if let Some(index) = s_new.iter().position(|val| !val.is_finite()) {
+            return Err(ConstraintError::NonIncreasingS { index });
         }
         // Check if s_new[0] > self.s[last]
         if self.len > 0 && s_new[0] <= self.s[self.idx(self.len - 1)] {
@@ -805,16 +947,21 @@ impl Constraints {
         if let Some((index, _)) = check_s_new_increasing {
             return Err(ConstraintError::NonIncreasingS { index });
         }
-        // Expand capacity if needed
-        self.expand_capacity(self.len + s_new.ncols() * 2);
+        // try_expand_capacity already accounts for geometric growth.
+        let needed = self
+            .len
+            .checked_add(s_new.ncols())
+            .ok_or_else(|| ConstraintError::AllocationFailed {
+                message: "Constraints::with_s station capacity overflow".into(),
+            })?;
+        self.try_expand_capacity(needed)?;
         // Add new s values
         let start_idx = self.idx(self.len);
-        Self::copy_from_matrix_to_cirmatrix(&mut self.s, &s_new, start_idx);
+        Self::try_copy_from_matrix_to_cirmatrix(&mut self.s, &s_new, start_idx)?;
         // Update valid_rows
-        Self::push_back_valid_rows(&mut self.valid_rows_q, s_new.ncols(), 0);
-        Self::push_back_valid_rows(&mut self.valid_rows_dddq, s_new.ncols(), 0);
-        Self::push_back_valid_rows(&mut self.valid_rows_acc, s_new.ncols(), 0);
-        Self::push_back_valid_rows(&mut self.valid_rows_jerk, s_new.ncols(), 0);
+        let base_idx_s = self.idx_s + self.len;
+        Self::push_back_valid_rows(&mut self.valid_rows_acc, base_idx_s, s_new.ncols(), 0);
+        Self::push_back_valid_rows(&mut self.valid_rows_jerk, base_idx_s, s_new.ncols(), 0);
 
         self.len += s_new.ncols();
 
@@ -829,14 +976,23 @@ impl Constraints {
     /// - `start_idx`: destination physical start column in `mat`.
     ///
     /// # Notes
-    /// - Automatically grows destination row count if needed.
+    /// - Automatically grows destination row count fallibly if needed.
     /// - Handles wrap-around by splitting into at most two contiguous writes.
-    fn copy_from_matrix_to_cirmatrix(mat: &mut DMatrix<f64>, data: &InputMatrix, start_idx: usize) {
+    fn try_copy_from_matrix_to_cirmatrix(
+        mat: &mut DMatrix<f64>,
+        data: &InputMatrix,
+        start_idx: usize,
+    ) -> Result<(), ConstraintError> {
         if data.ncols() == 0 {
-            return;
+            return Ok(());
         }
-        if data.nrows() > mat.nrows() {
-            mat.resize_vertically_mut(data.nrows(), 0.0);
+        if let Some(grown) = Self::prepare_grown_matrix(
+            mat,
+            data.nrows(),
+            0.0,
+            "Constraints::try_copy_from_matrix_to_cirmatrix",
+        )? {
+            *mat = grown;
         }
         let ncols_mat = mat.ncols();
         let func = |start_idx: usize, ncols: usize, offset: usize| {
@@ -844,6 +1000,7 @@ impl Constraints {
                 .copy_from(&data.columns(offset, ncols));
         };
         Self::circular_process(ncols_mat, start_idx, data.ncols(), func);
+        Ok(())
     }
 
     /// Execute a callback over a circular column interval as up to two segments.
@@ -882,9 +1039,9 @@ impl Constraints {
     /// Append per-column row blocks into an existing circular matrix region.
     ///
     /// # Intended usage
-    /// This helper is used by `with_constraint_2order()` / `with_constraint_3order()`
-    /// after `update_valid_rows()` has already increased row counts for the target
-    /// station interval.
+    /// This helper is used by [`with_constraint_2order()`](Self::with_constraint_2order) / [`with_constraint_3order()`](Self::with_constraint_3order)
+    /// after [`update_valid_rows()`](Self::update_valid_rows) has already increased row counts for the target
+    /// station interval. The matrix must already have the rows, so nothing is allocated here.
     ///
     /// # Parameters
     /// - `mat`: destination circular matrix containing stacked rows.
@@ -914,11 +1071,9 @@ impl Constraints {
         {
             let idx_left = idx_s_left - start_idx_s;
             let idx_right = idx_s_right - start_idx_s;
-            let start_idx_here = start_idx + idx_left;
+            let start_idx_here = (start_idx + idx_left) % ncols_mat;
             let ncols_data = idx_right - idx_left;
-            if mat.nrows() < num_valid_rows {
-                mat.resize_vertically_mut(num_valid_rows, 0.0);
-            }
+            debug_assert!(mat.nrows() >= num_valid_rows, "rows must be reserved first");
             let func = |start_idx_: usize, ncols: usize, offset: usize| {
                 mat.view_mut(
                     (num_valid_rows - data.nrows(), start_idx_),
@@ -941,17 +1096,23 @@ impl Constraints {
     ///
     /// # Parameters
     /// - `valid_rows`: piecewise-constant map to update.
+    /// - `base_idx_s`: logical start station index of the newly appended block.
     /// - `n_cols`: number of appended stations.
     /// - `num_valid_rows`: row count assigned to each appended station.
     ///
     /// If the new interval has the same row count as the current tail interval,
     /// both are merged to keep the map compact.
-    fn push_back_valid_rows(valid_rows: &mut ValidRows, n_cols: usize, num_valid_rows: usize) {
+    fn push_back_valid_rows(
+        valid_rows: &mut ValidRows,
+        base_idx_s: usize,
+        n_cols: usize,
+        num_valid_rows: usize,
+    ) {
         if n_cols == 0 {
             return;
         }
         if valid_rows.is_empty() {
-            valid_rows.insert(n_cols, (0, num_valid_rows));
+            valid_rows.insert(base_idx_s + n_cols, (base_idx_s, num_valid_rows));
             return;
         }
         let (&last_idx_right, &(last_idx_left, last_n_rows)) = valid_rows.iter().last().unwrap();
@@ -992,239 +1153,87 @@ impl Constraints {
         }
     }
 
-    /// Write path geometry derivatives on a station interval.
-    ///
-    /// This is the low-level entry point for users who populate
-    /// [`Constraints`](crate::constraints::Constraints) directly. Robot-centric
-    /// workflows usually call [`Robot::with_q`](crate::robot::Robot::with_q),
-    /// [`Robot::with_q_from_path_2nd`](crate::robot::Robot::with_q_from_path_2nd),
-    /// or [`Robot::with_q_from_path_3rd`](crate::robot::Robot::with_q_from_path_3rd),
-    /// which forward into this storage layer.
-    ///
-    /// # Parameters
-    /// - `q_new`: configuration values (`dim x N`).
-    /// - `dq_new`: first derivatives (`dim x N`).
-    /// - `ddq_new`: second derivatives (`dim x N`).
-    /// - `dddq_new`: optional third derivatives (`dim x N`).
-    /// - `idx_s`: global start station id (inclusive).
-    ///
-    /// # Behavior
-    /// - Performs shape checks and bounds checks.
-    /// - Overwrites corresponding circular-buffer ranges.
-    /// - Marks second-order derivative data as fully valid (`n_rows = dim`)
-    ///   over the updated range.
-    /// - If `dddq_new` is provided, writes it and marks third-order derivative
-    ///   data as valid over the updated range.
-    /// - If `dddq_new` is `None`, clears third-order derivative availability
-    ///   over the updated range.
-    ///
-    /// # Errors
-    /// - [`ConstraintError::NoMatchDimensions`](crate::diag::ConstraintError::NoMatchDimensions) on shape mismatch.
-    /// - [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) if target interval is invalid.
-    ///
-    /// # Returns
-    /// Returns `&mut Self` for chaining on success.
-    ///
-    /// # Example
-    /// The example below writes one-dimensional path geometry into a directly
-    /// constructed constraint container.
-    ///
-    /// ```rust
-    /// # fn main() -> Result<(), copp::diag::CoppError> {
-    /// use copp::constraints::Constraints;
-    /// use nalgebra::DMatrix;
-    ///
-    /// let mut constraints = Constraints::with_capacity(2, 3);
-    /// let s = [0.0, 0.5, 1.0];
-    /// constraints.with_s(s.as_slice())?;
-    ///
-    /// let q = DMatrix::from_row_slice(2, 3, &[
-    ///     0.0, 0.125, 0.5,
-    ///     1.0, 1.0, 1.0,
-    /// ]);
-    /// let dq = DMatrix::from_row_slice(2, 3, &[
-    ///     0.0, 0.5, 1.0,
-    ///     0.0, 0.0, 0.0,
-    /// ]);
-    /// let ddq = DMatrix::from_row_slice(2, 3, &[
-    ///     1.0, 1.0, 1.0,
-    ///     0.0, 0.0, 0.0,
-    /// ]);
-    ///
-    /// constraints.with_q(&q.as_view(), &dq.as_view(), &ddq.as_view(), None, 0)?;
-    /// assert_eq!(constraints.len(), 3);
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_q(
-        &mut self,
-        q_new: &InputMatrix,
-        dq_new: &InputMatrix,
-        ddq_new: &InputMatrix,
-        dddq_new: Option<&InputMatrix>,
-        idx_s: usize,
-    ) -> Result<&mut Self, ConstraintError> {
-        // Check dimensions and bounds
-        if q_new.nrows() != self.dim
-            || dq_new.shape() != q_new.shape()
-            || ddq_new.shape() != q_new.shape()
-            || dddq_new.is_some_and(|d| d.shape() != q_new.shape())
-        {
-            return Err(ConstraintError::NoMatchDimensions);
+    /// Validate that every entry in a constraint matrix is finite (`!NaN` and `!Inf`).
+    fn check_matrix_all_finite(
+        mat: &InputMatrix,
+        name: &'static str,
+    ) -> Result<(), ConstraintError> {
+        for col in 0..mat.ncols() {
+            for row in 0..mat.nrows() {
+                let value = mat[(row, col)];
+                if !value.is_finite() {
+                    return Err(ConstraintError::NonFiniteValue {
+                        name,
+                        row,
+                        col,
+                        value,
+                    });
+                }
+            }
         }
-        self.check_s_in_bounds(idx_s, dq_new.ncols())?;
-        if dq_new.ncols() == 0 {
-            return Ok(self);
-        }
-        // Add new derivatives
-        let start_idx = self.idx(idx_s - self.idx_s);
-
-        Self::copy_from_matrix_to_cirmatrix(&mut self.q, q_new, start_idx);
-        Self::copy_from_matrix_to_cirmatrix(&mut self.dq, dq_new, start_idx);
-        Self::copy_from_matrix_to_cirmatrix(&mut self.ddq, ddq_new, start_idx);
-        // Update valid_rows_dq
-        Self::update_valid_rows(
-            &mut self.valid_rows_q,
-            idx_s,
-            idx_s + dq_new.ncols(),
-            self.dim,
-            ModeUpdateValidRows::SetValues,
-        );
-        Self::merge_valid_rows(&mut self.valid_rows_q, idx_s, idx_s + dq_new.ncols());
-
-        if let Some(dddq_new) = dddq_new {
-            Self::copy_from_matrix_to_cirmatrix(&mut self.dddq, dddq_new, start_idx);
-            Self::update_valid_rows(
-                &mut self.valid_rows_dddq,
-                idx_s,
-                idx_s + dddq_new.ncols(),
-                self.dim,
-                ModeUpdateValidRows::SetValues,
-            );
-            Self::merge_valid_rows(&mut self.valid_rows_dddq, idx_s, idx_s + dddq_new.ncols());
-        } else {
-            self.clear_dddq(idx_s, dq_new.ncols())?;
-        }
-
-        Ok(self)
+        Ok(())
     }
 
-    /// Clear third-derivative data availability over a station interval.
-    ///
-    /// # Parameters
-    /// - `idx_s`: global start station id (inclusive).
-    /// - `len`: number of station samples to clear.
-    ///
-    /// # Behavior
-    /// - Validates that `[idx_s, idx_s + len)` is inside the stored station range.
-    /// - Marks `dddq` as unavailable over that interval.
-    /// - Zeros the stored `dddq` values in the covered circular-buffer columns.
-    fn clear_dddq(&mut self, idx_s: usize, len: usize) -> Result<&mut Self, ConstraintError> {
-        self.check_s_in_bounds(idx_s, len)?;
-        if len == 0 {
-            return Ok(self);
+    // The value checks of `with_constraint_1order` on nonempty input, which
+    // change nothing: every `amax` must be positive.
+    pub(crate) fn check_rows_1order(amax: &InputMatrix) -> Result<(), ConstraintError> {
+        if amax.iter().any(|&v| v.is_nan() || v <= 0.0) {
+            return Err(ConstraintError::NonPositiveA);
         }
-
-        let start_idx = self.idx(idx_s - self.idx_s);
-        let ncols_mat = self.dddq.ncols();
-        let nrows = self.dddq.nrows();
-        Self::circular_process(ncols_mat, start_idx, len, |start_idx_, ncols, _| {
-            self.dddq
-                .view_mut((0, start_idx_), (nrows, ncols))
-                .fill(0.0);
-        });
-
-        let idx_to = idx_s + len;
-        Self::update_valid_rows(
-            &mut self.valid_rows_dddq,
-            idx_s,
-            idx_to,
-            0,
-            ModeUpdateValidRows::SetValues,
-        );
-        Self::merge_valid_rows(&mut self.valid_rows_dddq, idx_s, idx_to);
-
-        Ok(self)
+        Ok(())
     }
 
-    /// Sample a path over a stored station interval and write derivatives up to second order.
-    ///
-    /// # Parameters
-    /// - `path`: geometric path to evaluate at stored station samples.
-    /// - `idx_s_from`: global start station id (inclusive).
-    /// - `idx_s_to`: global end station id (exclusive).
-    ///
-    /// # Behavior
-    /// - Exports station samples from `[idx_s_from, idx_s_to)`.
-    /// - Evaluates `q`, `dq`, and `ddq` with [`Path::evaluate_up_to_2nd`](crate::path::Path::evaluate_up_to_2nd).
-    /// - Writes the evaluated derivatives into the circular constraint buffers.
-    /// - Marks second-order path-derivative data as valid over the interval.
-    /// - Clears third-order path-derivative data over the interval.
-    ///
-    /// # Errors
-    /// - [`CoppError::ConstraintError`](crate::diag::CoppError::ConstraintError) if the station interval is empty, out of
-    ///   bounds, or the evaluated path dimension does not match `self.dim`.
-    /// - [`CoppError::PathError`](crate::diag::CoppError::PathError) if path evaluation fails, for example because a
-    ///   stored station is outside the path range.
-    ///
-    /// # Returns
-    /// Returns `&mut Self` for chaining on success.
-    pub(crate) fn with_q_from_path_2nd(
-        &mut self,
-        path: &Path,
-        idx_s_from: usize,
-        idx_s_to: usize,
-    ) -> Result<&mut Self, CoppError> {
-        let s = self.s_vec(idx_s_from, idx_s_to)?;
-        let derivs = path.evaluate_up_to_2nd(&s)?;
-        self.with_q(
-            &derivs.q.as_view(),
-            &derivs.dq.as_ref().unwrap().as_view(),
-            &derivs.ddq.as_ref().unwrap().as_view(),
-            None,
-            idx_s_from,
-        )?;
-        Ok(self)
+    // The value checks of `with_constraint_2order` on nonempty input of one
+    // shape, which change nothing.
+    pub(crate) fn check_rows_2order(
+        a: &InputMatrix,
+        b: &InputMatrix,
+        max: &InputMatrix,
+        is_negative: bool,
+    ) -> Result<(), ConstraintError> {
+        Self::check_matrix_all_finite(a, "acc_a")?;
+        Self::check_matrix_all_finite(b, "acc_b")?;
+        Self::check_rhs_bound_matrix(max, "acc_max", is_negative)
     }
 
-    /// Sample a path over a stored station interval and write derivatives up to third order.
+    // The value checks of `with_constraint_3order` on nonempty input of one
+    // shape, which change nothing.
+    pub(crate) fn check_rows_3order(
+        [a, b, c, d]: [&InputMatrix; 4],
+        max: &InputMatrix,
+        is_negative: bool,
+    ) -> Result<(), ConstraintError> {
+        Self::check_matrix_all_finite(a, "jerk_a")?;
+        Self::check_matrix_all_finite(b, "jerk_b")?;
+        Self::check_matrix_all_finite(c, "jerk_c")?;
+        Self::check_matrix_all_finite(d, "jerk_d")?;
+        Self::check_rhs_bound_matrix(max, "jerk_max", is_negative)
+    }
+
+    /// Validate an upper-bound RHS matrix (`acc_max` or `jerk_max`) with optional sign flip.
     ///
-    /// # Parameters
-    /// - `path`: geometric path to evaluate at stored station samples.
-    /// - `idx_s_from`: global start station id (inclusive).
-    /// - `idx_s_to`: global end station id (exclusive).
-    ///
-    /// # Behavior
-    /// - Exports station samples from `[idx_s_from, idx_s_to)`.
-    /// - Evaluates `q`, `dq`, `ddq`, and `dddq` with [`Path::evaluate_up_to_3rd`](crate::path::Path::evaluate_up_to_3rd).
-    /// - Writes the evaluated derivatives into the circular constraint buffers.
-    /// - Marks both second- and third-order path-derivative data as valid over
-    ///   the interval.
-    ///
-    /// # Errors
-    /// - [`CoppError::ConstraintError`](crate::diag::CoppError::ConstraintError) if the station interval is empty, out of
-    ///   bounds, or the evaluated path dimension does not match `self.dim`.
-    /// - [`CoppError::PathError`](crate::diag::CoppError::PathError) if path evaluation fails, for example because a
-    ///   stored station is outside the path range.
-    ///
-    /// # Returns
-    /// Returns `&mut Self` for chaining on success.
-    pub(crate) fn with_q_from_path_3rd(
-        &mut self,
-        path: &Path,
-        idx_s_from: usize,
-        idx_s_to: usize,
-    ) -> Result<&mut Self, CoppError> {
-        let s = self.s_vec(idx_s_from, idx_s_to)?;
-        let derivs = path.evaluate_up_to_3rd(&s)?;
-        self.with_q(
-            &derivs.q.as_view(),
-            &derivs.dq.as_ref().unwrap().as_view(),
-            &derivs.ddq.as_ref().unwrap().as_view(),
-            derivs.dddq.as_ref().map(|m| m.as_view()).as_ref(),
-            idx_s_from,
-        )?;
-        Ok(self)
+    /// Rejects `NaN` and any infinity that becomes `-Inf` after applying `is_negative`,
+    /// while preserving post-sign-flip `+Inf` as the documented unconstrained upper bound.
+    fn check_rhs_bound_matrix(
+        mat: &InputMatrix,
+        name: &'static str,
+        is_negative: bool,
+    ) -> Result<(), ConstraintError> {
+        for col in 0..mat.ncols() {
+            for row in 0..mat.nrows() {
+                let value = mat[(row, col)];
+                let effective = if is_negative { -value } else { value };
+                if effective.is_nan() || effective == f64::NEG_INFINITY {
+                    return Err(ConstraintError::NonFiniteValue {
+                        name,
+                        row,
+                        col,
+                        value,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Add / tighten first-order bound `amax` over an interval.
@@ -1254,6 +1263,7 @@ impl Constraints {
         if amax_new.ncols() == 0 || amax_new.nrows() == 0 {
             return Ok(self);
         }
+        Self::check_rows_1order(&amax_new)?;
         let amax_row: RowDVector<f64> = RowDVector::from_iterator(
             amax_new.ncols(),
             amax_new.column_iter().map(|col| col.min()),
@@ -1318,34 +1328,18 @@ impl Constraints {
         if acc_a_new.ncols() == 0 || acc_a_new.nrows() == 0 {
             return Ok(self);
         }
-        // Add new second-order constraints
-        let start_idx = self.idx(idx_s - self.idx_s);
-        Self::update_valid_rows(
-            &mut self.valid_rows_acc,
-            idx_s,
-            idx_s + acc_a_new.ncols(),
-            acc_a_new.nrows(),
-            ModeUpdateValidRows::AddValues,
-        );
-
-        [
-            (&mut self.acc_a, &acc_a_new),
-            (&mut self.acc_b, &acc_b_new),
-            (&mut self.acc_max, &acc_max_new),
-        ]
-        .into_iter()
-        .for_each(|(mat_self, mat_new)| {
-            Self::concat_from_matrix_to_cirmatrix(
-                mat_self,
-                &self.valid_rows_acc,
-                mat_new,
-                start_idx,
-                idx_s,
-                is_negative,
-            )
-        });
-
-        Self::merge_valid_rows(&mut self.valid_rows_acc, idx_s, idx_s + acc_a_new.ncols());
+        Self::check_rows_2order(acc_a_new, acc_b_new, acc_max_new, is_negative)?;
+        let idx_end =
+            idx_s
+                .checked_add(acc_a_new.ncols())
+                .ok_or(ConstraintError::OutOfSBounds {
+                    idx_s,
+                    len: acc_a_new.ncols(),
+                })?;
+        let target_rows =
+            Self::max_rows_after_add(&self.valid_rows_acc, idx_s, idx_end, acc_a_new.nrows())?;
+        self.reserve_rows(target_rows, 0)?;
+        self.write_rows_2order(acc_a_new, acc_b_new, acc_max_new, idx_s, is_negative);
         Ok(self)
     }
 
@@ -1359,10 +1353,6 @@ impl Constraints {
     /// - `idx_s`: global start station id.
     /// - `is_negative`: if `true`, inserted rows are sign-flipped.
     ///
-    /// # Side effects
-    /// If the inserted interval overlaps current `valid_ids_linear_jerk`, the
-    /// linearization-valid interval is cleared because source nonlinear rows changed.
-    ///
     /// # Errors
     /// - [`ConstraintError::NoMatchDimensions`](crate::diag::ConstraintError::NoMatchDimensions) for shape mismatch.
     /// - [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) for invalid interval.
@@ -1372,15 +1362,15 @@ impl Constraints {
     ///
     /// # Example
     /// The example below installs a single jerk upper-bound row at three
-    /// stations. After changing third-order rows, build a TOPP3/COPP3 problem
-    /// with `build_with_linearization()` before reading linearized jerk rows.
+    /// stations. A problem built with `build_with_linearization()` linearizes
+    /// these rows; the container itself keeps only their nonlinear form.
     ///
     /// ```rust
     /// # fn main() -> Result<(), copp::diag::CoppError> {
     /// use copp::constraints::Constraints;
     /// use nalgebra::DMatrix;
     ///
-    /// let mut constraints = Constraints::with_capacity(2, 3);
+    /// let mut constraints = Constraints::with_capacity(3)?;
     /// let s = [0.0, 0.5, 1.0];
     /// constraints.with_s(s.as_slice())?;
     ///
@@ -1432,53 +1422,230 @@ impl Constraints {
         if jerk_a_new.ncols() == 0 || jerk_a_new.nrows() == 0 {
             return Ok(self);
         }
-        if self.valid_ids_linear_jerk.1 > idx_s
-            && self.valid_ids_linear_jerk.0 < idx_s + jerk_a_new.ncols()
-        {
-            // clear the valid linear jerk constraints
-            self.valid_ids_linear_jerk = (0, 0);
-        }
-        // Add new third-order constraints
-        let start_idx = self.idx(idx_s - self.idx_s);
-
-        Self::update_valid_rows(
-            &mut self.valid_rows_jerk,
+        Self::check_rows_3order(
+            [jerk_a_new, jerk_b_new, jerk_c_new, jerk_d_new],
+            jerk_max_new,
+            is_negative,
+        )?;
+        let idx_end =
+            idx_s
+                .checked_add(jerk_a_new.ncols())
+                .ok_or(ConstraintError::OutOfSBounds {
+                    idx_s,
+                    len: jerk_a_new.ncols(),
+                })?;
+        let target_rows =
+            Self::max_rows_after_add(&self.valid_rows_jerk, idx_s, idx_end, jerk_a_new.nrows())?;
+        self.reserve_rows(0, target_rows)?;
+        self.write_rows_3order(
+            [jerk_a_new, jerk_b_new, jerk_c_new, jerk_d_new],
+            jerk_max_new,
             idx_s,
-            idx_s + jerk_a_new.ncols(),
-            jerk_a_new.nrows(),
-            ModeUpdateValidRows::AddValues,
+            is_negative,
         );
+        Ok(self)
+    }
 
-        [
-            (&mut self.jerk_a, &jerk_a_new),
-            (&mut self.jerk_b, &jerk_b_new),
-            (&mut self.jerk_c, &jerk_c_new),
-            (&mut self.jerk_d, &jerk_d_new),
-            (&mut self.jerk_max, &jerk_max_new),
-        ]
-        .into_iter()
-        .for_each(|(mat_self, mat_new)| {
+    // Grow the second-order matrices to at least `acc` rows and the
+    // third-order matrices to at least `jerk` rows. New rows hold the
+    // defaults and no station counts them, so growing changes no constraint,
+    // and a failure leaves the constraints as they were. Each family grows at
+    // once, so its matrices keep one height.
+    pub(crate) fn reserve_rows(&mut self, acc: usize, jerk: usize) -> Result<(), ConstraintError> {
+        const CALLER: &str = "Constraints::reserve_rows";
+        // Three second-order and five third-order matrices grow.
+        let acc_extra = acc
+            .saturating_sub(self.acc_a.nrows())
+            .checked_mul(3);
+        let jerk_extra = jerk
+            .saturating_sub(self.jerk_a.nrows())
+            .checked_mul(5);
+        let extra_rows = acc_extra
+            .zip(jerk_extra)
+            .and_then(|(acc, jerk)| acc.checked_add(jerk))
+            .ok_or_else(|| ConstraintError::AllocationFailed {
+                message: format!("{CALLER} row count overflow"),
+            })?;
+        self.check_row_growth_budget(extra_rows, CALLER)?;
+        let grow = |m: &DMatrix<f64>, rows: usize, default_val: f64| {
+            Self::prepare_grown_matrix(m, rows, default_val, CALLER)
+        };
+        let acc_a = grow(&self.acc_a, acc, 0.0)?;
+        let acc_b = grow(&self.acc_b, acc, 0.0)?;
+        let acc_max = grow(&self.acc_max, acc, f64::INFINITY)?;
+        for (slot, grown) in [
+            (&mut self.acc_a, acc_a),
+            (&mut self.acc_b, acc_b),
+            (&mut self.acc_max, acc_max),
+        ] {
+            if let Some(m) = grown {
+                *slot = m;
+            }
+        }
+        let jerk_a = grow(&self.jerk_a, jerk, 0.0)?;
+        let jerk_b = grow(&self.jerk_b, jerk, 0.0)?;
+        let jerk_c = grow(&self.jerk_c, jerk, 0.0)?;
+        let jerk_d = grow(&self.jerk_d, jerk, 0.0)?;
+        let jerk_max = grow(&self.jerk_max, jerk, f64::INFINITY)?;
+        for (slot, grown) in [
+            (&mut self.jerk_a, jerk_a),
+            (&mut self.jerk_b, jerk_b),
+            (&mut self.jerk_c, jerk_c),
+            (&mut self.jerk_d, jerk_d),
+            (&mut self.jerk_max, jerk_max),
+        ] {
+            if let Some(m) = grown {
+                *slot = m;
+            }
+        }
+        Ok(())
+    }
+
+    // Rows that the second- and third-order matrices need after `acc[j]`
+    // and `jerk[j]` rows are added at station id `idx_from + j`. Stations
+    // after the last one have no rows yet.
+    pub(crate) fn rows_after_adding(
+        &self,
+        idx_from: usize,
+        acc: &[usize],
+        jerk: &[usize],
+    ) -> Result<(usize, usize), ConstraintError> {
+        Ok((
+            Self::height_after(&self.valid_rows_acc, idx_from, acc)?,
+            Self::height_after(&self.valid_rows_jerk, idx_from, jerk)?,
+        ))
+    }
+
+    fn height_after(
+        valid_rows: &ValidRows,
+        idx_from: usize,
+        added: &[usize],
+    ) -> Result<usize, ConstraintError> {
+        let idx_to = idx_from + added.len();
+        let most = |lo: usize, hi: usize| {
+            added[lo - idx_from..hi - idx_from]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+        };
+        let mut height = 0;
+        let mut done = idx_from;
+        for (&idx_right, &(idx_left, n_rows)) in valid_rows.range((Excluded(idx_from), Unbounded)) {
+            if idx_left >= idx_to {
+                break;
+            }
+            let (lo, hi) = (idx_left.max(idx_from), idx_right.min(idx_to));
+            if lo > done {
+                height = height.max(most(done, lo));
+            }
+            let add = most(lo, hi);
+            if add > 0 {
+                let rows =
+                    n_rows
+                        .checked_add(add)
+                        .ok_or_else(|| ConstraintError::AllocationFailed {
+                            message: "Constraints row count overflow".into(),
+                        })?;
+                height = height.max(rows);
+            }
+            done = hi;
+        }
+        if done < idx_to {
+            height = height.max(most(done, idx_to));
+        }
+        Ok(height)
+    }
+
+    // Lower the first-order bounds from station id `idx_s` on to `amax`, one
+    // positive value per station. The values must be checked already.
+    pub(crate) fn write_rows_1order(&mut self, amax: &[f64], idx_s: usize) {
+        debug_assert!(self.check_s_in_bounds(idx_s, amax.len()).is_ok());
+        if amax.is_empty() {
+            return;
+        }
+        let start_idx = self.idx(idx_s - self.idx_s);
+        let ncols_mat = self.amax.ncols();
+        let func = |start_idx_: usize, ncols: usize, offset: usize| {
+            self.amax
+                .columns_mut(start_idx_, ncols)
+                .iter_mut()
+                .zip(&amax[offset..offset + ncols])
+                .for_each(|(a_self, &a_new)| *a_self = a_self.min(a_new));
+        };
+        Self::circular_process(ncols_mat, start_idx, amax.len(), func);
+    }
+
+    // Append second-order rows from station id `idx_s` on. The values must be
+    // checked and the rows reserved with `reserve_rows`, so nothing here can
+    // fail.
+    pub(crate) fn write_rows_2order(
+        &mut self,
+        a: &InputMatrix,
+        b: &InputMatrix,
+        max: &InputMatrix,
+        idx_s: usize,
+        is_negative: bool,
+    ) {
+        debug_assert!(a.shape() == b.shape() && a.shape() == max.shape());
+        debug_assert!(self.check_s_in_bounds(idx_s, a.ncols()).is_ok());
+        if a.ncols() == 0 || a.nrows() == 0 {
+            return;
+        }
+        let idx_end = idx_s + a.ncols();
+        let start_idx = self.idx(idx_s - self.idx_s);
+        Self::update_valid_rows(&mut self.valid_rows_acc, idx_s, idx_end, a.nrows());
+        for (mat, new) in [
+            (&mut self.acc_a, a),
+            (&mut self.acc_b, b),
+            (&mut self.acc_max, max),
+        ] {
             Self::concat_from_matrix_to_cirmatrix(
-                mat_self,
-                &self.valid_rows_jerk,
-                mat_new,
+                mat,
+                &self.valid_rows_acc,
+                new,
                 start_idx,
                 idx_s,
                 is_negative,
-            )
-        });
-
-        // Keep the linearized pair row-compatible with the rows just added.
-        let rows = self.jerk_a.nrows();
-        if self.jerk_a_linear.nrows() < rows {
-            self.jerk_a_linear.resize_vertically_mut(rows, 0.0);
-            self.jerk_max_linear
-                .resize_vertically_mut(rows, f64::INFINITY);
+            );
         }
+        Self::merge_valid_rows(&mut self.valid_rows_acc, idx_s, idx_end);
+    }
 
-        Self::merge_valid_rows(&mut self.valid_rows_jerk, idx_s, idx_s + jerk_a_new.ncols());
-
-        Ok(self)
+    // Append third-order rows from station id `idx_s` on, under the same
+    // conditions as `write_rows_2order`.
+    pub(crate) fn write_rows_3order(
+        &mut self,
+        [a, b, c, d]: [&InputMatrix; 4],
+        max: &InputMatrix,
+        idx_s: usize,
+        is_negative: bool,
+    ) {
+        debug_assert!([b, c, d, max].iter().all(|m| m.shape() == a.shape()));
+        debug_assert!(self.check_s_in_bounds(idx_s, a.ncols()).is_ok());
+        if a.ncols() == 0 || a.nrows() == 0 {
+            return;
+        }
+        let idx_end = idx_s + a.ncols();
+        let start_idx = self.idx(idx_s - self.idx_s);
+        Self::update_valid_rows(&mut self.valid_rows_jerk, idx_s, idx_end, a.nrows());
+        for (mat, new) in [
+            (&mut self.jerk_a, a),
+            (&mut self.jerk_b, b),
+            (&mut self.jerk_c, c),
+            (&mut self.jerk_d, d),
+            (&mut self.jerk_max, max),
+        ] {
+            Self::concat_from_matrix_to_cirmatrix(
+                mat,
+                &self.valid_rows_jerk,
+                new,
+                start_idx,
+                idx_s,
+                is_negative,
+            );
+        }
+        Self::merge_valid_rows(&mut self.valid_rows_jerk, idx_s, idx_end);
     }
 
     /// Linearize third-order jerk constraints around a reference profile `a_linear`.
@@ -1488,14 +1655,12 @@ impl Constraints {
     /// `sqrt(a) * (jerk_a*a + jerk_b*b + jerk_c*c + jerk_d) <= jerk_max`, i.e.,
     /// `jerk_a*a + jerk_b*b + jerk_c*c + jerk_d <= jerk_max / sqrt(a)`.
     ///
-    /// This method performs a first-order affine approximation around reference `a_linear`,
-    /// and writes the result into internal linearized buffers:
-    /// - `jerk_a_linear`
-    /// - `jerk_max_linear`
-    ///
-    /// so downstream LP/SOCP/RA stages can read linear constraints through
-    /// `get_jerk_linear_constraints()`.
-    /// Public callers normally trigger this through
+    /// This method performs a first-order affine approximation around reference
+    /// `a_linear` and returns, as a [`JerkLinearization`], the affine coefficients
+    /// `jerk_a_linear` and `jerk_max_linear` on `[start_idx_s, start_idx_s + a_linear.len())`.
+    /// The constraint rows are not modified: the TOPP3 or COPP3 problem that
+    /// requests the linearization owns the result. Public callers normally trigger
+    /// this through
     /// [`Topp3ProblemBuilder::build_with_linearization`](crate::solver::topp3_socp::Topp3ProblemBuilder::build_with_linearization)
     /// or [`Copp3ProblemBuilder::build_with_linearization`](crate::solver::copp3_socp::Copp3ProblemBuilder::build_with_linearization).
     ///
@@ -1511,24 +1676,22 @@ impl Constraints {
     /// - `a_linearization_floor`: strictly positive denominator floor for
     ///   `1/sqrt(a)` evaluation.
     pub(crate) fn linearize_constraint_3order_with_floor(
-        &mut self,
+        &self,
         a_linear: &[f64],
         start_idx_s: usize,
         a_linearization_floor: f64,
-    ) -> Result<(), ConstraintError> {
+    ) -> Result<JerkLinearization, ConstraintError> {
+        const CALLER: &str = "Constraints::linearize_constraint_3order_with_floor";
         if a_linear.is_empty() {
-            return Ok(());
+            return Ok(JerkLinearization::empty(start_idx_s, a_linearization_floor));
         }
         self.check_s_in_bounds(start_idx_s, a_linear.len())?;
-        if a_linearization_floor <= 0.0 {
+        if !a_linearization_floor.is_finite() || a_linearization_floor <= 0.0 {
             return Err(ConstraintError::NonPositiveLinearizationFloor);
         }
-        if a_linear.iter().any(|&a| a < 0.0) {
+        if a_linear.iter().any(|&a| !a.is_finite() || a < 0.0) {
             return Err(ConstraintError::NonPositiveA);
         }
-
-        // Record the floor so `stationary_constraint_topp3` floors the same quantity.
-        self.a_linearization_floor = a_linearization_floor;
 
         let a_linear_half = a_linear
             .iter()
@@ -1536,7 +1699,20 @@ impl Constraints {
             .collect_vec(); // 1 / sqrt(a_linear)
         let a_linear_one_half = a_linear_half.iter().map(|a| *a * *a * *a).collect_vec(); // 1 / (a_linear)^(3/2)
 
+        let target_rows = Self::max_rows_after_add(
+            &self.valid_rows_jerk,
+            start_idx_s,
+            start_idx_s + a_linear.len(),
+            0,
+        )?;
+        let mut jerk_a_linear =
+            Self::try_alloc_constraint_matrix(target_rows, a_linear.len(), 0.0, CALLER)?;
+        let mut jerk_max_linear =
+            Self::try_alloc_constraint_matrix(target_rows, a_linear.len(), f64::INFINITY, CALLER)?;
+
         let start_idx = self.idx(start_idx_s - self.idx_s);
+        let ncols_mat = self.jerk_max.ncols();
+        let mut non_finite_err: Option<ConstraintError> = None;
         for (&idx_s_right, &(idx_s_left, num_valid_rows)) in self
             .valid_rows_jerk
             .range((Excluded(start_idx_s), Unbounded))
@@ -1546,53 +1722,61 @@ impl Constraints {
             }
             let idx_left = idx_s_left.max(start_idx_s) - start_idx_s;
             let idx_right = idx_s_right.min(start_idx_s + a_linear.len()) - start_idx_s;
-            let start_idx_here = start_idx + idx_left;
+            let start_idx_here = (start_idx + idx_left) % ncols_mat;
             let ncols_data = idx_right - idx_left;
-            if self.jerk_a_linear.nrows() < num_valid_rows {
-                self.jerk_a_linear
-                    .resize_vertically_mut(num_valid_rows, 0.0);
-                self.jerk_max_linear
-                    .resize_vertically_mut(num_valid_rows, f64::INFINITY);
-            }
             // jerk_a * a[k] + jerk_b * b[k] + jerk_c * c[k] + jerk_d <= jerk_max / sqrt(a[k])
             // jerk_a * a[k] + jerk_b * b[k] + jerk_c * c[k] <= jerk_max * (1.5 * a_linear_half - 0.5 * a_linear_one_half * a[k]) - jerk_d
             // (jerk_a + 0.5 * jerk_max * a_linear_one_half) * a[k] + jerk_b * b[k] + jerk_c * c[k] <= 1.5 * jerk_max * a_linear_half - jerk_d
             let func = |start_idx_: usize, ncols: usize, offset: usize| {
-                // jerk_a_linear = jerk_a + 0.5 * jerk_max * a_linear_one_half
-                self.jerk_a_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .copy_from(&self.jerk_a.view((0, start_idx_), (num_valid_rows, ncols)));
-                self.jerk_a_linear
-                    .column_iter_mut()
-                    .zip(self.jerk_max.column_iter())
-                    .skip(start_idx_)
-                    .take(ncols)
-                    .zip(a_linear_one_half[(idx_left + offset)..(idx_left + offset + ncols)].iter())
-                    .for_each(|((mut jerk_a_linear, jerk_max), &a_lin_o_h)| {
-                        jerk_a_linear.axpy(0.5 * a_lin_o_h, &jerk_max, 1.0);
-                    });
-                // jerk_max_linear = 1.5 * jerk_max * a_linear_half - jerk_d
-                self.jerk_max_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .copy_from(&self.jerk_d.view((0, start_idx_), (num_valid_rows, ncols)));
-                self.jerk_max_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .neg_mut();
-                self.jerk_max_linear
-                    .column_iter_mut()
-                    .zip(self.jerk_max.column_iter())
-                    .skip(start_idx_)
-                    .take(ncols)
-                    .zip(a_linear_half[(idx_left + offset)..(idx_left + offset + ncols)].iter())
-                    .for_each(|((mut jerk_max_linear, jerk_max), &a_lin_h)| {
-                        jerk_max_linear.axpy(1.5 * a_lin_h, &jerk_max, 1.0);
-                    });
+                for c_local in 0..ncols {
+                    let col_phys = start_idx_ + c_local;
+                    let col = idx_left + offset + c_local;
+                    let col_global = start_idx_s + col;
+                    let a_lin_o_h = a_linear_one_half[col];
+                    let a_lin_h = a_linear_half[col];
+                    for row in 0..num_valid_rows {
+                        let bound = self.jerk_max[(row, col_phys)];
+                        if bound == f64::INFINITY {
+                            jerk_a_linear[(row, col)] = f64::INFINITY;
+                            jerk_max_linear[(row, col)] = f64::INFINITY;
+                            continue;
+                        }
+                        // jerk_a_linear = jerk_a + 0.5 * jerk_max * a_linear_one_half
+                        let a_val = (0.5 * a_lin_o_h).madd(bound, self.jerk_a[(row, col_phys)]);
+                        let m_val = (1.5 * a_lin_h).madd(bound, -self.jerk_d[(row, col_phys)]);
+                        jerk_a_linear[(row, col)] = a_val;
+                        jerk_max_linear[(row, col)] = m_val;
+                        if non_finite_err.is_none() {
+                            if !a_val.is_finite() {
+                                non_finite_err = Some(ConstraintError::NonFiniteValue {
+                                    name: "jerk_a_linear",
+                                    row,
+                                    col: col_global,
+                                    value: a_val,
+                                });
+                            } else if !m_val.is_finite() {
+                                non_finite_err = Some(ConstraintError::NonFiniteValue {
+                                    name: "jerk_max_linear",
+                                    row,
+                                    col: col_global,
+                                    value: m_val,
+                                });
+                            }
+                        }
+                    }
+                }
             };
-            Self::circular_process(self.jerk_max.ncols(), start_idx_here, ncols_data, func);
+            Self::circular_process(ncols_mat, start_idx_here, ncols_data, func);
         }
-
-        self.valid_ids_linear_jerk = (start_idx_s, start_idx_s + a_linear.len());
-        Ok(())
+        if let Some(err) = non_finite_err {
+            return Err(err);
+        }
+        Ok(JerkLinearization {
+            idx_s_start: start_idx_s,
+            jerk_a_linear,
+            jerk_max_linear,
+            floor: a_linearization_floor,
+        })
     }
 
     /// Linearize third-order rows at a per-row anchor recovered from `a_linear`.
@@ -1609,7 +1793,7 @@ impl Constraints {
     /// Writing `value := jerk_a * a + jerk_b * b + jerk_c * c + jerk_d` at the state
     /// recovered from `a_linear`, a row is anchored
     ///
-    /// - at `amax` when `value <= 0`: the row is slack there for every `a`, and it
+    /// - at [`amax`](Self::amax) when `value <= 0`: the row is slack there for every `a`, and it
     ///   stays slack for every anchor at or above `a_linear[k]`;
     /// - at `sqrt(a_linear[k] * a_active)` when `value > 0`, where
     ///   `a_active := (jerk_max / value)^2` is the `a` at which the row becomes
@@ -1618,16 +1802,23 @@ impl Constraints {
     ///   property form an interval spanned by the two, and the geometric mean sits
     ///   inside it.
     ///
+    /// The rows are returned as a [`JerkLinearization`], exactly as by
+    /// [`Self::linearize_constraint_3order_with_floor`]; the constraint rows are
+    /// not modified.
+    ///
     /// # Numerical safety
     /// - `b_linear` must belong to the same feasible profile as `a_linear`; the
     ///   anchors are only guaranteed to keep that profile feasible when it does.
     /// - `value <= 0` is tested before `a_active` is formed, so `a_linear[k] == 0`
     ///   together with `value == 0` cannot produce `sqrt(0 * inf)`.
-    /// - Rows whose `jerk_max` or `amax` is not finite keep the uniform anchor.
+    /// - Rows whose [`jerk_max`](Self::jerk_max) or [`amax`](Self::amax) is not finite keep the uniform anchor.
     /// - The anchor is floored by `a_linearization_floor` exactly as in
     ///   [`Self::linearize_constraint_3order_with_floor`].
     ///
     /// # Parameters
+    /// - `amax_override`: optional working copy `(idx_s_start, values)` of the
+    ///   first-order bounds; where it covers a station, its value replaces
+    ///   [`amax`](Self::amax).
     /// - `a_linear`: reference profile.
     /// - `b_linear`: path acceleration of the same feasible profile as `a_linear`.
     /// - `start_idx_s`: global start index of both slices.
@@ -1636,30 +1827,33 @@ impl Constraints {
     /// - `num_stationary`: effective boundary pair. Its one-sided
     ///   `delta b / delta s` values are excluded because stationary intervals
     ///   use the separate constant-time-jerk boundary model.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn linearize_constraint_3order_adaptive(
-        &mut self,
+        &self,
+        amax_override: Option<(usize, &[f64])>,
         a_linear: &[f64],
         b_linear: &[f64],
         start_idx_s: usize,
         a_linearization_floor: f64,
         num_stationary: (usize, usize),
-    ) -> Result<(), ConstraintError> {
+    ) -> Result<JerkLinearization, ConstraintError> {
+        const CALLER: &str = "Constraints::linearize_constraint_3order_adaptive";
         if a_linear.is_empty() {
-            return Ok(());
+            return Ok(JerkLinearization::empty(start_idx_s, a_linearization_floor));
         }
         self.check_s_in_bounds(start_idx_s, a_linear.len())?;
-        if a_linearization_floor <= 0.0 {
+        if !a_linearization_floor.is_finite() || a_linearization_floor <= 0.0 {
             return Err(ConstraintError::NonPositiveLinearizationFloor);
         }
-        if a_linear.iter().any(|&a| a < 0.0) {
+        if a_linear.iter().any(|&a| !a.is_finite() || a < 0.0) {
             return Err(ConstraintError::NonPositiveA);
         }
 
-        // Record the floor so `stationary_constraint_topp3` floors the same quantity.
-        self.a_linearization_floor = a_linearization_floor;
-
         let n = a_linear.len();
-        let ordinary_interval_end = n - 1 - num_stationary.1;
+        if b_linear.len() != n {
+            return Err(ConstraintError::NoMatchDimensions);
+        }
+        let ordinary_interval_end = (n - 1).saturating_sub(num_stationary.1);
 
         // `c` is the one-sided difference of `b` the model uses.  One stored row is
         // emitted once with the forward stencil and once with the backward one, so
@@ -1669,11 +1863,11 @@ impl Constraints {
         // in `stationary_constraint_topp3`; their delta-b/delta-s is not this
         // model's `c` and must not participate in adaptive anchor selection.
         let max_rows = self.jerk_a.nrows();
-        let mut anchor_half = DMatrix::zeros(max_rows, n);
-        let mut anchor_one_half = DMatrix::zeros(max_rows, n);
+        let mut anchor_half = Self::try_alloc_constraint_matrix(max_rows, n, 0.0, CALLER)?;
+        let mut anchor_one_half = Self::try_alloc_constraint_matrix(max_rows, n, 0.0, CALLER)?;
         for k in 0..n {
             let idx_s = start_idx_s + k;
-            let amax = self.amax_unchecked(idx_s);
+            let amax = self.amax_with_override_unchecked(amax_override, idx_s);
             let (jerk_a, jerk_b, jerk_c, jerk_d, jerk_max) = self.jerk_constraints_unchecked(idx_s);
             let mut c_stencils = [f64::NAN; 2];
             if k >= num_stationary.0 && k < ordinary_interval_end {
@@ -1695,18 +1889,15 @@ impl Constraints {
                 let mut anchor: Option<f64> = None;
                 let mut keep_uniform = false;
                 for &c_lin in c_stencils.iter().filter(|c| c.is_finite()) {
-                    match adaptive_anchor_3order(
+                    if let Some(value) = adaptive_anchor_3order(
                         coefficients,
                         (a_linear[k], b_linear[k], c_lin),
                         amax,
                     ) {
-                        Some(value) => {
-                            anchor = Some(anchor.map_or(value, |held: f64| held.min(value)));
-                        }
-                        None => {
-                            keep_uniform = true;
-                            break;
-                        }
+                        anchor = Some(anchor.map_or(value, |held: f64| held.min(value)));
+                    } else {
+                        keep_uniform = true;
+                        break;
                     }
                 }
                 let anchor = if keep_uniform {
@@ -1720,9 +1911,17 @@ impl Constraints {
             }
         }
 
+        let target_rows =
+            Self::max_rows_after_add(&self.valid_rows_jerk, start_idx_s, start_idx_s + n, 0)?;
+        let mut jerk_a_linear = Self::try_alloc_constraint_matrix(target_rows, n, 0.0, CALLER)?;
+        let mut jerk_max_linear =
+            Self::try_alloc_constraint_matrix(target_rows, n, f64::INFINITY, CALLER)?;
+
         let start_idx = self.idx(start_idx_s - self.idx_s);
+        let ncols_mat = self.jerk_max.ncols();
         let anchor_half = &anchor_half;
         let anchor_one_half = &anchor_one_half;
+        let mut non_finite_err: Option<ConstraintError> = None;
         for (&idx_s_right, &(idx_s_left, num_valid_rows)) in self
             .valid_rows_jerk
             .range((Excluded(start_idx_s), Unbounded))
@@ -1732,64 +1931,69 @@ impl Constraints {
             }
             let idx_left = idx_s_left.max(start_idx_s) - start_idx_s;
             let idx_right = idx_s_right.min(start_idx_s + n) - start_idx_s;
-            let start_idx_here = start_idx + idx_left;
+            let start_idx_here = (start_idx + idx_left) % ncols_mat;
             let ncols_data = idx_right - idx_left;
-            if self.jerk_a_linear.nrows() < num_valid_rows {
-                self.jerk_a_linear
-                    .resize_vertically_mut(num_valid_rows, 0.0);
-                self.jerk_max_linear
-                    .resize_vertically_mut(num_valid_rows, f64::INFINITY);
-            }
             // Same algebra as `linearize_constraint_3order_with_floor`, but the
             // anchor is per row, so the scalar of `axpy` becomes a column of
             // `anchor_*` and the update turns into a component-wise multiply-add.
-            // The access pattern is unchanged: one `copy_from` and one pass.
             let func = |start_idx_: usize, ncols: usize, offset: usize| {
-                // jerk_a_linear = jerk_a + 0.5 * jerk_max * anchor_one_half
-                self.jerk_a_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .copy_from(&self.jerk_a.view((0, start_idx_), (num_valid_rows, ncols)));
-                self.jerk_a_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .zip_zip_apply(
-                        &self.jerk_max.view((0, start_idx_), (num_valid_rows, ncols)),
-                        &anchor_one_half.view((0, idx_left + offset), (num_valid_rows, ncols)),
-                        |jerk_a_linear, jerk_max, a_lin_o_h| {
-                            *jerk_a_linear += 0.5 * jerk_max * a_lin_o_h;
-                        },
-                    );
-                // jerk_max_linear = 1.5 * jerk_max * anchor_half - jerk_d
-                self.jerk_max_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .copy_from(&self.jerk_d.view((0, start_idx_), (num_valid_rows, ncols)));
-                self.jerk_max_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .neg_mut();
-                self.jerk_max_linear
-                    .view_mut((0, start_idx_), (num_valid_rows, ncols))
-                    .zip_zip_apply(
-                        &self.jerk_max.view((0, start_idx_), (num_valid_rows, ncols)),
-                        &anchor_half.view((0, idx_left + offset), (num_valid_rows, ncols)),
-                        |jerk_max_linear, jerk_max, a_lin_h| {
-                            *jerk_max_linear += 1.5 * jerk_max * a_lin_h;
-                        },
-                    );
+                for c_local in 0..ncols {
+                    let col_phys = start_idx_ + c_local;
+                    let col_anchor = idx_left + offset + c_local;
+                    let col_global = start_idx_s + col_anchor;
+                    for row in 0..num_valid_rows {
+                        let bound = self.jerk_max[(row, col_phys)];
+                        if bound == f64::INFINITY {
+                            jerk_a_linear[(row, col_anchor)] = f64::INFINITY;
+                            jerk_max_linear[(row, col_anchor)] = f64::INFINITY;
+                            continue;
+                        }
+                        let a_lin_o_h = anchor_one_half[(row, col_anchor)];
+                        let a_lin_h = anchor_half[(row, col_anchor)];
+                        let a_val = (0.5 * a_lin_o_h).madd(bound, self.jerk_a[(row, col_phys)]);
+                        let m_val = (1.5 * a_lin_h).madd(bound, -self.jerk_d[(row, col_phys)]);
+                        jerk_a_linear[(row, col_anchor)] = a_val;
+                        jerk_max_linear[(row, col_anchor)] = m_val;
+                        if non_finite_err.is_none() {
+                            if !a_val.is_finite() {
+                                non_finite_err = Some(ConstraintError::NonFiniteValue {
+                                    name: "jerk_a_linear",
+                                    row,
+                                    col: col_global,
+                                    value: a_val,
+                                });
+                            } else if !m_val.is_finite() {
+                                non_finite_err = Some(ConstraintError::NonFiniteValue {
+                                    name: "jerk_max_linear",
+                                    row,
+                                    col: col_global,
+                                    value: m_val,
+                                });
+                            }
+                        }
+                    }
+                }
             };
-            Self::circular_process(self.jerk_max.ncols(), start_idx_here, ncols_data, func);
+            Self::circular_process(ncols_mat, start_idx_here, ncols_data, func);
         }
-
-        self.valid_ids_linear_jerk = (start_idx_s, start_idx_s + n);
-        Ok(())
+        if let Some(err) = non_finite_err {
+            return Err(err);
+        }
+        Ok(JerkLinearization {
+            idx_s_start: start_idx_s,
+            jerk_a_linear,
+            jerk_max_linear,
+            floor: a_linearization_floor,
+        })
     }
 
-    /// Update valid-row map on interval `[idx_from, idx_to)`.
+    /// Add rows to the valid-row map on interval `[idx_from, idx_to)`.
     ///
     /// # Parameters
     /// - `valid_rows`: map to modify.
     /// - `idx_from`: inclusive start station id.
     /// - `idx_to`: exclusive end station id.
-    /// - `n_rows`: row count argument applied per `mode`.
-    /// - `mode`: [`SetValues`](ModeUpdateValidRows::SetValues) to overwrite, [`AddValues`](ModeUpdateValidRows::AddValues) to accumulate.
+    /// - `n_rows`: number of rows added at every station of the interval.
     ///
     /// # Invariant handling
     /// The function splits leaves at boundaries when necessary so update is exact
@@ -1799,7 +2003,6 @@ impl Constraints {
         idx_from: usize,
         idx_to: usize,
         n_rows: usize,
-        mode: ModeUpdateValidRows,
     ) {
         // Locate idx_to and split the leaf
         if let Some((&idx_right, (idx_left, n_rows_right))) = valid_rows.range_mut(idx_to..).next()
@@ -1823,18 +2026,8 @@ impl Constraints {
             valid_rows.insert(idx_from, (idx_left_old, n_rows_old));
         }
         // Update entries in [idx_from, idx_to)
-        let iter = valid_rows.range_mut((Excluded(idx_from), Included(idx_to)));
-        match mode {
-            ModeUpdateValidRows::SetValues => {
-                for (_, (_, n_rows_entry)) in iter {
-                    *n_rows_entry = n_rows;
-                }
-            }
-            ModeUpdateValidRows::AddValues => {
-                for (_, (_, n_rows_entry)) in iter {
-                    *n_rows_entry += n_rows;
-                }
-            }
+        for (_, (_, n_rows_entry)) in valid_rows.range_mut((Excluded(idx_from), Included(idx_to))) {
+            *n_rows_entry += n_rows;
         }
     }
 
@@ -1913,30 +2106,6 @@ impl Constraints {
         }
     }
 
-    /// Check whether `q`, `dq`, and `ddq` are fully available in `[start_idx_s, end_idx_s)`.
-    ///
-    /// Returns `true` only when each covered station has `n_rows == dim` in
-    /// `valid_rows_q`.
-    pub(crate) fn check_given_q(&self, start_idx_s: usize, end_idx_s: usize) -> bool {
-        let (&end_idx_s_new, _) = self.valid_rows_q.range(end_idx_s..).next().unwrap();
-        self.valid_rows_q
-            .range((Excluded(start_idx_s), Included(end_idx_s_new)))
-            .into_iter()
-            .all(|(&_, &(_, n_rows))| n_rows == self.dim)
-    }
-
-    /// Check whether `dddq` is fully available in `[start_idx_s, end_idx_s)`.
-    ///
-    /// Returns `true` only when each covered station has `n_rows == dim` in
-    /// `valid_rows_dddq`.
-    pub(crate) fn check_given_dddq(&self, start_idx_s: usize, end_idx_s: usize) -> bool {
-        let (&end_idx_s_new, _) = self.valid_rows_dddq.range(end_idx_s..).next().unwrap();
-        self.valid_rows_dddq
-            .range((Excluded(start_idx_s), Included(end_idx_s_new)))
-            .into_iter()
-            .all(|(&_, &(_, n_rows))| n_rows == self.dim)
-    }
-
     /// Remove a prefix of logical stations from the front.
     ///
     /// # Modes
@@ -1944,9 +2113,10 @@ impl Constraints {
     /// - [`ModePopConstraints::PopNCols`](crate::constraints::ModePopConstraints::PopNCols)`(n)`: remove first `n` logical stations.
     ///
     /// # Notes
+    /// - The remaining stations keep their station ids: [`idx_s_start`](Constraints::idx_s_start)
+    ///   becomes the id of the first of them, and [`idx_s_end`](Constraints::idx_s_end) stays.
     /// - `amax` values in removed columns are reset to `+inf`.
     /// - Valid-row maps are trimmed and re-anchored.
-    /// - `idx_s` increases and `head_col` advances accordingly.
     pub fn pop_front(&mut self, mode: ModePopConstraints) {
         // Determine ncols to pop and idx_s_cut
         let idx_s_cut = match mode {
@@ -1958,14 +2128,16 @@ impl Constraints {
         }
         let ncols = idx_s_cut - self.idx_s;
         if ncols >= self.len {
+            let idx_s_cut = self.idx_s + self.len;
             self.clear(true);
+            self.idx_s = idx_s_cut;
             return;
         }
         // Update amax
         let ncols_mat = self.amax.ncols();
         let start_idx = self.idx(0);
         let clear_amax = |start_idx: usize, ncols: usize, _: usize| {
-            self.amax.columns_mut(start_idx, ncols).fill(f64::INFINITY)
+            self.amax.columns_mut(start_idx, ncols).fill(f64::INFINITY);
         };
         Self::circular_process(ncols_mat, start_idx, ncols, clear_amax);
         // Update valid_rows
@@ -1973,13 +2145,11 @@ impl Constraints {
             let tree_to_keep = valid_rows.split_off(&(key_cut + 1));
             *valid_rows = tree_to_keep;
             if let Some((&_, (idx_s_left, _))) = valid_rows.iter_mut().next() {
-                *idx_s_left = key_cut;
+                *idx_s_left = (*idx_s_left).max(key_cut);
             }
         };
         pop_front_valid_rows(&mut self.valid_rows_acc, idx_s_cut);
         pop_front_valid_rows(&mut self.valid_rows_jerk, idx_s_cut);
-        pop_front_valid_rows(&mut self.valid_rows_q, idx_s_cut);
-        pop_front_valid_rows(&mut self.valid_rows_dddq, idx_s_cut);
         // Update parameters
         self.head_col = self.idx(ncols);
         self.idx_s += ncols;
@@ -2014,21 +2184,20 @@ impl Constraints {
         let ncols_mat = self.amax.ncols();
         let start_idx = self.idx(self.len - ncols);
         let clear_amax = |start_idx: usize, ncols: usize, _: usize| {
-            self.amax.columns_mut(start_idx, ncols).fill(f64::INFINITY)
+            self.amax.columns_mut(start_idx, ncols).fill(f64::INFINITY);
         };
         Self::circular_process(ncols_mat, start_idx, ncols, clear_amax);
         // Update valid_rows
         let pop_back_valid_rows = |valid_rows: &mut ValidRows, key_cut: usize| {
-            valid_rows.split_off(&key_cut);
-            if let Some((&idx_s_right, &(idx_s_left, n_rows))) = valid_rows.iter().last() {
-                valid_rows.remove(&idx_s_right);
+            let removed = valid_rows.split_off(&key_cut);
+            if let Some((_, &(idx_s_left, n_rows))) = removed.iter().next()
+                && idx_s_left < key_cut
+            {
                 valid_rows.insert(key_cut, (idx_s_left, n_rows));
             }
         };
         pop_back_valid_rows(&mut self.valid_rows_acc, idx_s_cut);
         pop_back_valid_rows(&mut self.valid_rows_jerk, idx_s_cut);
-        pop_back_valid_rows(&mut self.valid_rows_q, idx_s_cut);
-        pop_back_valid_rows(&mut self.valid_rows_dddq, idx_s_cut);
         // Update parameters
         self.len -= ncols;
     }
@@ -2050,9 +2219,13 @@ impl Constraints {
         }
         self.valid_rows_acc.clear();
         self.valid_rows_jerk.clear();
-        self.valid_rows_q.clear();
-        self.valid_rows_dddq.clear();
         self.amax.fill(f64::INFINITY);
+    }
+
+    // Number the stations from `idx_s_start` on; there are none yet.
+    pub(crate) fn start_at(&mut self, idx_s_start: usize) {
+        debug_assert!(self.is_empty());
+        self.idx_s = idx_s_start;
     }
 
     /// Compute total row count over station interval in a [`ValidRows`] map.
@@ -2060,10 +2233,14 @@ impl Constraints {
     /// Returns:
     /// `sum_{k in [idx_from, idx_to)} valid_rows(k)`.
     fn count_rows(valid_rows: &ValidRows, idx_from: usize, idx_to: usize) -> usize {
+        if idx_from >= idx_to {
+            return 0;
+        }
         let mut n_rows_total: usize = 0;
-        for (&idx_right, &(idx_left, n_rows)) in
-            valid_rows.range((Excluded(idx_from), Included(idx_to)))
-        {
+        for (&idx_right, &(idx_left, n_rows)) in valid_rows.range((Excluded(idx_from), Unbounded)) {
+            if idx_left >= idx_to {
+                break;
+            }
             n_rows_total += (idx_right.min(idx_to) - idx_left.max(idx_from)) * n_rows;
         }
         n_rows_total
@@ -2086,14 +2263,16 @@ impl Constraints {
     /// - `idx_from`: global start station id.
     ///
     /// # Errors
-    /// Returns [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) if target range is invalid.
-    pub fn amax_substitute(
+    /// Returns [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) if target range is invalid,
+    /// or [`ConstraintError::NonPositiveA`](crate::diag::ConstraintError::NonPositiveA) if `amax_new` contains `NaN` or negative values.
+    #[cfg(test)]
+    pub(crate) fn amax_substitute(
         &mut self,
         amax_new: &[f64],
         idx_from: usize,
     ) -> Result<(), ConstraintError> {
         let ncols_data = amax_new.len();
-        self.check_s_in_bounds(idx_from, ncols_data)?;
+        self.check_amax_substitute(amax_new, idx_from)?;
         if ncols_data == 0 {
             return Ok(());
         }
@@ -2110,13 +2289,32 @@ impl Constraints {
         Ok(())
     }
 
-    /// Bounds on a stationary template's anchor from its zero-speed endpoint.
+    // Check replacement first-order bounds for `[idx_from, idx_from + amax_new.len())`
+    // as `amax_substitute` does, without writing them: the range must lie in the
+    // stored station window and no value may be `NaN` or negative.
+    pub(crate) fn check_amax_substitute(
+        &self,
+        amax_new: &[f64],
+        idx_from: usize,
+    ) -> Result<(), ConstraintError> {
+        self.check_s_in_bounds(idx_from, amax_new.len())?;
+        if amax_new.iter().any(|&v| v.is_nan() || v < 0.0) {
+            return Err(ConstraintError::NonPositiveA);
+        }
+        Ok(())
+    }
+
+    /// Bounds on a stationary template's anchor from its zero-parameter-speed endpoint.
     ///
     /// For anchor value `A` at signed distance `D`, the template has
     /// `sqrt(a) * c = A^(3/2) / (4.5 * D^2)`, including at the endpoint.
     /// The other terms in the original jerk row vanish there; substituting
     /// `a = 0` into an ordinary finite-c row would incorrectly drop this limit.
     /// Both the start and end templates have a positive path-jerk limit.
+    ///
+    /// Returns `(upper, lower)` bounds on the anchor value `A`. Invalid input
+    /// and infeasible rows give the crossed pair `(NEG_INFINITY, INFINITY)`,
+    /// i.e. an empty interval.
     pub(crate) fn stationary_boundary_jerk_anchor_bounds(
         &self,
         idx_s_boundary: usize,
@@ -2181,6 +2379,245 @@ impl Constraints {
             (upper, lower)
         }
     }
+}
+
+/// Linearized third-order rows, computed for a TOPP3 or COPP3 problem and owned by it.
+///
+/// Column `k` belongs to station `idx_s_start + k`. Together with `jerk_b` and
+/// `jerk_c` of the constraint rows it forms
+/// `jerk_a_linear[k]*a[k] + jerk_b[k]*b[k] + jerk_c[k]*c[k] <= jerk_max_linear[k]`.
+/// `floor` is the lower bound applied to `a` before `1/sqrt(a)` is evaluated. The
+/// stationary-boundary bounds read it back, so both third-order paths floor the
+/// same quantity.
+#[derive(Clone, Debug)]
+pub(crate) struct JerkLinearization {
+    idx_s_start: usize,
+    jerk_a_linear: DMatrix<f64>,
+    jerk_max_linear: DMatrix<f64>,
+    floor: f64,
+}
+
+impl JerkLinearization {
+    // A linearization without stations, as returned for an empty reference profile.
+    pub(crate) fn empty(idx_s_start: usize, floor: f64) -> Self {
+        Self {
+            idx_s_start,
+            jerk_a_linear: DMatrix::zeros(0, 0),
+            jerk_max_linear: DMatrix::zeros(0, 0),
+            floor,
+        }
+    }
+
+    // Stations `[start, end)` covered by the rows.
+    #[inline]
+    pub(crate) fn idx_s_range(&self) -> (usize, usize) {
+        (
+            self.idx_s_start,
+            self.idx_s_start + self.jerk_a_linear.ncols(),
+        )
+    }
+
+    // Test fixtures that read no linearized rows: no stations, default floor.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self::empty(0, EPSILON_NUMERIC)
+    }
+
+    // Test fixtures: the view of `constraints` with these rows and without a
+    // working copy of the first-order bounds.
+    #[cfg(test)]
+    pub(crate) fn rows<'a>(&'a self, constraints: &'a Constraints) -> Rows3<'a> {
+        Rows3::new(constraints, self, None)
+    }
+}
+
+/// Read-only view of the rows that third-order solvers read.
+///
+/// The view joins the borrowed constraint rows with data the problem owns: the
+/// linearized third-order rows, and in sequential convex programming with
+/// `amax_substitute` a working copy `(idx_s_start, values)` of the first-order
+/// bounds. Where the working copy covers a station, its value replaces `amax`.
+/// The constraint rows themselves are never modified.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows3<'a> {
+    constraints: &'a Constraints,
+    linear: &'a JerkLinearization,
+    amax: Option<(usize, &'a [f64])>,
+}
+
+impl<'a> Rows3<'a> {
+    // View of `constraints` with the linearized rows `linear` and an optional
+    // working copy `amax = (idx_s_start, values)` of the first-order bounds.
+    #[inline(always)]
+    pub(crate) fn new(
+        constraints: &'a Constraints,
+        linear: &'a JerkLinearization,
+        amax: Option<(usize, &'a [f64])>,
+    ) -> Self {
+        Self {
+            constraints,
+            linear,
+            amax,
+        }
+    }
+
+    /// First-order upper bound at `idx_s`, taken from the working copy where it
+    /// covers the station.
+    ///
+    /// # Preconditions
+    /// Caller must guarantee that `idx_s` is within the stored station window.
+    #[inline(always)]
+    pub(crate) fn amax_unchecked(&self, idx_s: usize) -> f64 {
+        self.constraints
+            .amax_with_override_unchecked(self.amax, idx_s)
+    }
+
+    /// Linearized third-order rows at station `idx_s` without bounds checking.
+    ///
+    /// # Returns
+    /// `(jerk_a_linear, jerk_b, jerk_c, jerk_max_linear)`, each a `valid_rows x 1` view.
+    ///
+    /// # Preconditions
+    /// Caller must guarantee that `idx_s` is within the stored station window and,
+    /// when the station has third-order rows, within the linearized range.
+    #[inline(always)]
+    pub(crate) fn jerk_linear_constraints_unchecked(
+        &self,
+        idx_s: usize,
+    ) -> (
+        InputMatrix<'a>,
+        InputMatrix<'a>,
+        InputMatrix<'a>,
+        InputMatrix<'a>,
+    ) {
+        let constraints = self.constraints;
+        debug_assert!(
+            constraints.check_s_in_bounds(idx_s, 1).is_ok(),
+            "jerk_linear_constraints_unchecked called with out-of-bounds idx_s={idx_s}"
+        );
+        let valid_rows = Constraints::valid_row_count_at(&constraints.valid_rows_jerk, idx_s);
+        let idx = constraints.idx(idx_s - constraints.idx_s);
+        let jerk_b = constraints.jerk_b.view((0, idx), (valid_rows, 1));
+        let jerk_c = constraints.jerk_c.view((0, idx), (valid_rows, 1));
+        if valid_rows == 0 {
+            // Nothing was linearized here: empty views need no linearized column.
+            return (
+                constraints.jerk_a.view((0, idx), (0, 1)),
+                jerk_b,
+                jerk_c,
+                constraints.jerk_max.view((0, idx), (0, 1)),
+            );
+        }
+        debug_assert!(
+            idx_s >= self.linear.idx_s_start
+                && idx_s - self.linear.idx_s_start < self.linear.jerk_a_linear.ncols(),
+            "jerk_linear_constraints_unchecked called outside linearized range: idx_s={idx_s}, valid={:?}",
+            self.linear.idx_s_range()
+        );
+        let col = idx_s - self.linear.idx_s_start;
+        (
+            self.linear.jerk_a_linear.view((0, col), (valid_rows, 1)),
+            jerk_b,
+            jerk_c,
+            self.linear.jerk_max_linear.view((0, col), (valid_rows, 1)),
+        )
+    }
+
+    /// Linearized third-order rows at station `idx_s`.
+    ///
+    /// # Returns
+    /// `(jerk_a_linear, jerk_b, jerk_c, jerk_max_linear)`, each a `valid_rows x 1` view.
+    ///
+    /// # Errors
+    /// - [`ConstraintError::OutOfSBounds`](crate::diag::ConstraintError::OutOfSBounds) if `idx_s` is outside the stored station window.
+    /// - [`ConstraintError::LinearJerkNotAvailable`](crate::diag::ConstraintError::LinearJerkNotAvailable) if `idx_s` is outside the linearized range.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn get_jerk_linear_constraints(
+        &self,
+        idx_s: usize,
+    ) -> Result<
+        (
+            InputMatrix<'a>,
+            InputMatrix<'a>,
+            InputMatrix<'a>,
+            InputMatrix<'a>,
+        ),
+        ConstraintError,
+    > {
+        self.constraints.check_s_in_bounds(idx_s, 1)?;
+        let valid_range = self.linear.idx_s_range();
+        if idx_s < valid_range.0 || idx_s >= valid_range.1 {
+            return Err(ConstraintError::LinearJerkNotAvailable { idx_s, valid_range });
+        }
+        Ok(self.jerk_linear_constraints_unchecked(idx_s))
+    }
+
+    // Forwarders to the constraint rows, which the working data leaves unchanged.
+    // None of them reads `amax`: first-order bounds go through the getters above.
+    #[inline(always)]
+    pub(crate) fn s_unchecked(&self, idx_s: usize) -> f64 {
+        self.constraints.s_unchecked(idx_s)
+    }
+
+    #[inline]
+    pub(crate) fn s_vec(
+        &self,
+        idx_s_from: usize,
+        idx_s_to: usize,
+    ) -> Result<Vec<f64>, ConstraintError> {
+        self.constraints.s_vec(idx_s_from, idx_s_to)
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_s_in_bounds(
+        &self,
+        idx_left: usize,
+        len: usize,
+    ) -> Result<(), ConstraintError> {
+        self.constraints.check_s_in_bounds(idx_left, len)
+    }
+
+    #[inline]
+    pub(crate) fn count_rows_acc(&self, idx_from: usize, idx_to: usize) -> usize {
+        self.constraints.count_rows_acc(idx_from, idx_to)
+    }
+
+    #[inline]
+    pub(crate) fn count_rows_jerk(&self, idx_from: usize, idx_to: usize) -> usize {
+        self.constraints.count_rows_jerk(idx_from, idx_to)
+    }
+
+    #[inline(always)]
+    pub(crate) fn acc_constraints_unchecked(
+        &self,
+        idx_s: usize,
+    ) -> (InputMatrix<'a>, InputMatrix<'a>, InputMatrix<'a>) {
+        self.constraints.acc_constraints_unchecked(idx_s)
+    }
+
+    #[inline(always)]
+    pub(crate) fn jerk_constraints_unchecked(
+        &self,
+        idx_s: usize,
+    ) -> (
+        InputMatrix<'a>,
+        InputMatrix<'a>,
+        InputMatrix<'a>,
+        InputMatrix<'a>,
+        InputMatrix<'a>,
+    ) {
+        self.constraints.jerk_constraints_unchecked(idx_s)
+    }
+
+    #[inline(always)]
+    pub(crate) fn stationary_boundary_jerk_anchor_bounds(
+        &self,
+        idx_s_boundary: usize,
+        ds_anchor: f64,
+    ) -> (f64, f64) {
+        self.constraints
+            .stationary_boundary_jerk_anchor_bounds(idx_s_boundary, ds_anchor)
+    }
 
     /// Derive equivalent scalar bounds for stationary boundary handling in TOPP3.
     ///
@@ -2223,6 +2660,17 @@ impl Constraints {
         };
         // Preconditions already verified above, so `*_unchecked` access is valid here.
         let s_start = self.s_unchecked(idx_s_start + id_start);
+        let amax_b = self.amax_unchecked(idx_s_start + id_start);
+        if amax_b != f64::INFINITY && !(amax_b.is_finite() && amax_b >= 0.0) {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        let (_, _, acc_max_b) = self.acc_constraints_unchecked(idx_s_start + id_start);
+        if acc_max_b
+            .iter()
+            .any(|&m| m != f64::INFINITY && !(m.is_finite() && m >= 0.0))
+        {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
         let ds_stationary = self.s_unchecked(idx_s_start + id_a) - s_start;
         let (mut amax_stationary, mut amin_stationary) =
             self.stationary_boundary_jerk_anchor_bounds(idx_s_start + id_start, ds_stationary);
@@ -2241,7 +2689,7 @@ impl Constraints {
             // on `a` (1e-10 on the root == 1e-20 on `a`) and inflates `a^{-3/2}` by
             // 1e15. `linearize_constraint_3order_with_floor` floors `a` directly, so
             // both third-order paths must use the same recorded floor.
-            let a_linear_half = 1.0 / i_s.1.max(self.a_linearization_floor).sqrt();
+            let a_linear_half = 1.0 / i_s.1.max(self.linear.floor).sqrt();
             let a_linear_one_half = a_linear_half * a_linear_half * a_linear_half;
             (i_s.0, ds_to_start, alpha, a_linear_half, a_linear_one_half)
         };
@@ -2265,32 +2713,34 @@ impl Constraints {
                 .collect()
         };
         // 1st-order constraints at the start
-        vec_prepare.iter().for_each(|(i, _, alpha, _, _)| {
+        for (i, _, alpha, _, _) in &vec_prepare {
             let amax_curr = self.amax_unchecked(idx_s_start + i);
             if amax_curr.is_finite() {
-                amax_stationary = amax_stationary.min(alpha * amax_curr);
+                amax_stationary = amax_stationary.min(amax_curr / alpha);
             }
-        });
+        }
         // 2nd-order constraints at the start
-        vec_prepare
-            .iter()
-            .for_each(|(i, ds_to_start, alpha, _, _)| {
-                let (acc_a, acc_b, acc_max) = self.acc_constraints_unchecked(idx_s_start + i);
-                izip!(acc_a.iter(), acc_b.iter(), acc_max.iter()).for_each(
-                    |(&a_coeff, &b_coeff, &amax_curr)| {
-                        if amax_curr.is_finite() {
-                            let coef = (a_coeff + b_coeff / (1.5 * ds_to_start)) * alpha;
-                            if coef > EPSILON_NUMERIC {
-                                amax_stationary = amax_stationary.min(amax_curr / coef);
-                            } else if coef < -EPSILON_NUMERIC {
-                                amin_stationary = amin_stationary.max(amax_curr / coef);
-                            }
+        for (i, ds_to_start, alpha, _, _) in &vec_prepare {
+            let (acc_a, acc_b, acc_max) = self.acc_constraints_unchecked(idx_s_start + i);
+            izip!(acc_a.iter(), acc_b.iter(), acc_max.iter()).for_each(
+                |(&a_coeff, &b_coeff, &amax_curr)| {
+                    if amax_curr.is_finite() {
+                        let coef = (a_coeff + b_coeff / (1.5 * ds_to_start)) * alpha;
+                        // This coefficient has physical units. A tiny
+                        // nonzero value can still impose a finite bound
+                        // on a large anchor; an absolute zero threshold
+                        // would discard constraints after a unit change.
+                        if coef > 0.0 {
+                            amax_stationary = amax_stationary.min(amax_curr / coef);
+                        } else if coef < 0.0 {
+                            amin_stationary = amin_stationary.max(amax_curr / coef);
                         }
-                    },
-                )
-            });
+                    }
+                },
+            );
+        }
         // 3rd-order constraints at the start
-        for &(i, ds_to_start, alpha, a_linear_half, a_linear_one_half) in vec_prepare.iter() {
+        for &(i, ds_to_start, alpha, a_linear_half, a_linear_one_half) in &vec_prepare {
             let (jerk_a, jerk_b, jerk_c, jerk_d, jerk_max) =
                 self.jerk_constraints_unchecked(idx_s_start + i);
             for (&a_coeff, &b_coeff, &c_coeff, &d_coeff, &jmax_curr) in izip!(
@@ -2306,12 +2756,14 @@ impl Constraints {
                         + c_coeff / (4.5 * ds_to_start * ds_to_start)
                         + 0.5 * jmax_curr * a_linear_one_half)
                         * alpha;
-                    if coeff > EPSILON_NUMERIC {
+                    // Use the same nonzero-row rule as the acceleration
+                    // bounds above; small magnitude is not a zero row.
+                    if coeff > 0.0 {
                         amax_stationary = amax_stationary
-                            .min((1.5 * jmax_curr * a_linear_half - d_coeff) / coeff);
-                    } else if coeff < -EPSILON_NUMERIC {
+                            .min(((1.5 * jmax_curr).madd(a_linear_half, -d_coeff)) / coeff);
+                    } else if coeff < 0.0 {
                         amin_stationary = amin_stationary
-                            .max((1.5 * jmax_curr * a_linear_half - d_coeff) / coeff);
+                            .max(((1.5 * jmax_curr).madd(a_linear_half, -d_coeff)) / coeff);
                     }
                 }
             }
@@ -2319,7 +2771,9 @@ impl Constraints {
 
         (amax_stationary, amin_stationary)
     }
+}
 
+impl Constraints {
     /// Evaluate maximum violation magnitudes of the TOPP2 constraints for a profile.
     ///
     /// `a_profile` holds `a = s_dot^2` on the stations starting at `idx_s_start`.
@@ -2332,8 +2786,17 @@ impl Constraints {
     /// positive when violated. The first-order term covers `0 <= a[k] <= amax[k]`.
     /// Returns `NaN`s if the station range is unavailable or `b` cannot be
     /// reconstructed from `a_profile`, e.g. because it contains a non-finite value.
+    ///
+    /// A solver meets active limits only within its tolerance, so compare the values
+    /// of a solved profile with a small positive tolerance rather than with `0`.
     pub fn exceed_topp2(&self, idx_s_start: usize, a_profile: &[f64]) -> (f64, f64) {
-        let Ok(s) = self.s_vec(idx_s_start, idx_s_start + a_profile.len()) else {
+        if !a_profile.iter().all(|v| v.is_finite()) {
+            return (f64::NAN, f64::NAN);
+        }
+        let Some(idx_s_end) = idx_s_start.checked_add(a_profile.len()) else {
+            return (f64::NAN, f64::NAN);
+        };
+        let Ok(s) = self.s_vec(idx_s_start, idx_s_end) else {
             return (f64::NAN, f64::NAN);
         };
         let Ok(b_profile) = a_to_b_topp2(&s, a_profile) else {
@@ -2347,7 +2810,12 @@ impl Constraints {
             let idx_s = idx_s_start + i;
             let amax_curr = self.amax_unchecked(idx_s);
             if amax_curr.is_finite() {
-                excced_1order = excced_1order.max(a - amax_curr);
+                let val = a - amax_curr;
+                if !val.is_finite() {
+                    excced_1order = f64::NAN;
+                } else if !excced_1order.is_nan() {
+                    excced_1order = excced_1order.max(val);
+                }
             }
         }
         let mut excced_2order: f64 = 0.0;
@@ -2358,7 +2826,12 @@ impl Constraints {
                 izip!(acc_a_curr.iter(), acc_b_curr.iter(), acc_max_curr.iter())
             {
                 if acc_max.is_finite() {
-                    excced_2order = excced_2order.max(acc_a * a[0] + acc_b * b - acc_max);
+                    let val = acc_a.madd(a[0], acc_b * b) - acc_max;
+                    if !val.is_finite() {
+                        excced_2order = f64::NAN;
+                    } else if !excced_2order.is_nan() {
+                        excced_2order = excced_2order.max(val);
+                    }
                 }
             }
             let (acc_a_next, acc_b_next, acc_max_next) = self.acc_constraints_unchecked(idx_s + 1);
@@ -2366,7 +2839,12 @@ impl Constraints {
                 izip!(acc_a_next.iter(), acc_b_next.iter(), acc_max_next.iter())
             {
                 if acc_max.is_finite() {
-                    excced_2order = excced_2order.max(acc_a * a[1] + acc_b * b - acc_max);
+                    let val = acc_a.madd(a[1], acc_b * b) - acc_max;
+                    if !val.is_finite() {
+                        excced_2order = f64::NAN;
+                    } else if !excced_2order.is_nan() {
+                        excced_2order = excced_2order.max(val);
+                    }
                 }
             }
         }
@@ -2393,6 +2871,9 @@ impl Constraints {
     /// feasible and positive when violated. Returns `NaN`s if the station range is
     /// unavailable, the two profiles disagree in length, or either profile
     /// contains a non-finite value.
+    ///
+    /// A solver meets active limits only within its tolerance, so compare the values
+    /// of a solved profile with a small positive tolerance rather than with `0`.
     pub fn exceed_topp3(
         &self,
         idx_s_start: usize,
@@ -2407,17 +2888,37 @@ impl Constraints {
         {
             return (f64::NAN, f64::NAN, f64::NAN);
         }
-        let Ok(s) = self.s_vec(idx_s_start, idx_s_start + n) else {
+        if num_stationary
+            .0
+            .checked_add(num_stationary.1)
+            .and_then(|sum| sum.checked_add(2))
+            .is_none_or(|min_n| n < min_n)
+        {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        }
+        let Some(idx_s_end) = idx_s_start.checked_add(n) else {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        };
+        let Ok(s) = self.s_vec(idx_s_start, idx_s_end) else {
             return (f64::NAN, f64::NAN, f64::NAN);
         };
 
         // First order: 0 <= a[k] <= amax[k].
         let mut exceed_1order: f64 = 0.0;
         for (i, &a) in a_profile.iter().enumerate() {
-            exceed_1order = exceed_1order.max(-a);
+            if !a.is_finite() {
+                exceed_1order = f64::NAN;
+            } else if !exceed_1order.is_nan() {
+                exceed_1order = exceed_1order.max(-a);
+            }
             let amax = self.amax_unchecked(idx_s_start + i);
             if amax.is_finite() {
-                exceed_1order = exceed_1order.max(a - amax);
+                let val = a - amax;
+                if !val.is_finite() {
+                    exceed_1order = f64::NAN;
+                } else if !exceed_1order.is_nan() {
+                    exceed_1order = exceed_1order.max(val);
+                }
             }
         }
 
@@ -2427,7 +2928,12 @@ impl Constraints {
             let (acc_a, acc_b, acc_max) = self.acc_constraints_unchecked(idx_s_start + i);
             for (&r_a, &r_b, &r_max) in izip!(acc_a.iter(), acc_b.iter(), acc_max.iter()) {
                 if r_max.is_finite() {
-                    exceed_2order = exceed_2order.max(r_a * a + r_b * b - r_max);
+                    let val = r_a.madd(a, r_b * b) - r_max;
+                    if !val.is_finite() {
+                        exceed_2order = f64::NAN;
+                    } else if !exceed_2order.is_nan() {
+                        exceed_2order = exceed_2order.max(val);
+                    }
                 }
             }
         }
@@ -2437,7 +2943,7 @@ impl Constraints {
         // how the solver emits the rows.
         let mut exceed_3order: f64 = 0.0;
         let k_first = num_stationary.0;
-        let k_last = (n - 1).saturating_sub(num_stationary.1);
+        let k_last = n - 1 - num_stationary.1;
         for k in k_first..k_last {
             let ds = s[k + 1] - s[k];
             if ds <= 0.0 {
@@ -2464,8 +2970,18 @@ impl Constraints {
                     jerk_max.iter()
                 ) {
                     if r_max.is_finite() {
-                        exceed_3order =
-                            exceed_3order.max(a_sqrt * (r_a * a + r_b * b + r_c * c + r_d) - r_max);
+                        let base = r_a.madd(a, r_b * b);
+                        let inner = if r_c == 0.0 {
+                            base + r_d
+                        } else {
+                            r_c.madd(c, base) + r_d
+                        };
+                        let val = a_sqrt.madd(inner, -r_max);
+                        if !val.is_finite() {
+                            exceed_3order = f64::NAN;
+                        } else if !exceed_3order.is_nan() {
+                            exceed_3order = exceed_3order.max(val);
+                        }
                     }
                 }
             }
@@ -2527,7 +3043,7 @@ impl Constraints {
                 let exceed_ori = a_o - amax_curr;
                 let exceed_fea = a_f - amax_curr;
                 if exceed_fea > 0.0 {
-                    crate::verbosity_log!(
+                    crate::diag::copp_log!(
                         crate::diag::Verbosity::Debug,
                         "a_ori[{i}] = {a_o}, a_fea[{i}] = {a_f}, amax_curr = {amax_curr}"
                     );
@@ -2555,10 +3071,10 @@ impl Constraints {
                 izip!(acc_a_curr.iter(), acc_b_curr.iter(), acc_max_curr.iter())
             {
                 if acc_max.is_finite() {
-                    let exceed_ori = acc_a * a_o[0] + acc_b * b_o - acc_max;
-                    let exceed_fea = acc_a * a_f[0] + acc_b * b_f - acc_max;
+                    let exceed_ori = acc_a.madd(a_o[0], acc_b * b_o) - acc_max;
+                    let exceed_fea = acc_a.madd(a_f[0], acc_b * b_f) - acc_max;
                     if exceed_fea > 0.0 {
-                        crate::verbosity_log!(
+                        crate::diag::copp_log!(
                             crate::diag::Verbosity::Debug,
                             "a_ori[{}] = {}, b_ori[{}] = {}, exceed_ori={}, a_fea[{}] = {}, b_fea[{}] = {}, exceed_fea = {}",
                             i,
@@ -2584,10 +3100,10 @@ impl Constraints {
                 izip!(acc_a_next.iter(), acc_b_next.iter(), acc_max_next.iter())
             {
                 if acc_max.is_finite() {
-                    let exceed_ori = acc_a * a_o[1] + acc_b * b_o - acc_max;
-                    let exceed_fea = acc_a * a_f[1] + acc_b * b_f - acc_max;
+                    let exceed_ori = acc_a.madd(a_o[1], acc_b * b_o) - acc_max;
+                    let exceed_fea = acc_a.madd(a_f[1], acc_b * b_f) - acc_max;
                     if exceed_fea > 0.0 {
-                        crate::verbosity_log!(
+                        crate::diag::copp_log!(
                             crate::diag::Verbosity::Debug,
                             "a_ori[{}] = {}, b_ori[{}] = {}, exceed_ori={}, a_fea[{}] = {}, b_fea[{}] = {}, exceed_fea = {}",
                             i + 1,
@@ -2611,7 +3127,7 @@ impl Constraints {
         }
         alpha = 1.0 - alpha;
         for (a_o, a_f) in a_ori.iter_mut().zip(a_fea.iter()) {
-            *a_o += alpha * (a_f - *a_o);
+            *a_o = alpha.madd(a_f - *a_o, *a_o);
         }
 
         Ok(alpha)
@@ -2683,12 +3199,6 @@ impl Constraints {
     }
 }
 
-/// The mode for updating valid rows.
-enum ModeUpdateValidRows {
-    SetValues,
-    AddValues,
-}
-
 /// The mode for popping constraints.
 pub enum ModePopConstraints {
     /// [`ModePopConstraints::CutAtIdxS`](crate::constraints::ModePopConstraints::CutAtIdxS)`(cut)`: keep stations with `id >= cut` or `id < cut`.
@@ -2700,7 +3210,156 @@ pub enum ModePopConstraints {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::robot::Robot;
+
+    #[test]
+    fn single_segment_row_count_keeps_exclusive_right_and_ignored_left() {
+        let mut rows = ValidRows::new();
+        for idx in [0, 7, usize::MAX] {
+            assert_eq!(Constraints::valid_row_count_at(&rows, idx), 0);
+        }
+
+        rows.insert(10, (4, 3));
+        // The original query uses only right endpoints, even before the
+        // stored left endpoint. An extra left test would change its contract.
+        for idx in [0, 3, 4, 9] {
+            assert_eq!(Constraints::valid_row_count_at(&rows, idx), 3);
+        }
+        for idx in [10, 11, usize::MAX] {
+            assert_eq!(Constraints::valid_row_count_at(&rows, idx), 0);
+        }
+        rows.insert(10, (4, 0));
+        assert_eq!(Constraints::valid_row_count_at(&rows, 9), 0);
+
+        rows.clear();
+        rows.insert(4, (0, 2));
+        rows.insert(7, (4, 0));
+        rows.insert(11, (7, 5));
+        for (idx, expected) in [
+            (0, 2),
+            (3, 2),
+            (4, 0),
+            (6, 0),
+            (7, 5),
+            (10, 5),
+            (11, 0),
+            (usize::MAX, 0),
+        ] {
+            assert_eq!(Constraints::valid_row_count_at(&rows, idx), expected);
+        }
+
+        rows.clear();
+        rows.insert(0, (0, 9));
+        assert_eq!(Constraints::valid_row_count_at(&rows, 0), 0);
+    }
+
+    #[test]
+    fn circular_non_power_capacity_preserves_constraint_columns() -> Result<(), ConstraintError> {
+        fn append(constraints: &mut Constraints, s: &[f64]) -> Result<(), ConstraintError> {
+            let start = constraints.idx_s_end();
+            constraints.with_s(s)?;
+            let row = |offset: f64| DMatrix::from_fn(1, s.len(), |_, col| s[col] + offset);
+            constraints.amax_substitute(row(10.0).as_slice(), start)?;
+            constraints.with_constraint_2order(
+                &row(20.0).as_view(),
+                &row(30.0).as_view(),
+                &row(40.0).as_view(),
+                start,
+                false,
+            )?;
+            let d = DMatrix::from_fn(1, s.len(), |_, col| -s[col] - 80.0);
+            let limit = DMatrix::from_element(1, s.len(), 2.0);
+            constraints.with_constraint_3order(
+                &row(50.0).as_view(),
+                &row(60.0).as_view(),
+                &row(70.0).as_view(),
+                &d.as_view(),
+                &limit.as_view(),
+                start,
+                false,
+            )?;
+            Ok(())
+        }
+
+        fn check(constraints: &Constraints, expected: &[f64]) -> Result<(), ConstraintError> {
+            let start = constraints.idx_s_start();
+            let ones = vec![1.0; expected.len()];
+            let linear =
+                constraints.linearize_constraint_3order_with_floor(&ones, start, 1.0e-10)?;
+            let rows = linear.rows(constraints);
+            assert_eq!(constraints.s_vec(start, start + expected.len())?, expected);
+            for (offset, &s) in expected.iter().enumerate() {
+                let id = start + offset;
+                assert_eq!(constraints.get_s(id)?, s);
+                assert_eq!(constraints.get_amax(id)?, s + 10.0);
+                let (a, b, rhs) = constraints.get_acc_constraints(id)?;
+                assert_eq!(a.shape(), (1, 1));
+                assert_eq!(
+                    (a[(0, 0)], b[(0, 0)], rhs[(0, 0)]),
+                    (s + 20.0, s + 30.0, s + 40.0)
+                );
+                let (a, b, c, rhs) = rows.get_jerk_linear_constraints(id)?;
+                assert_eq!(a.shape(), (1, 1));
+                // At a_linear=1 and J=2, affine a gains 1 and RHS is 3-d.
+                assert_eq!(
+                    (a[(0, 0)], b[(0, 0)], c[(0, 0)], rhs[(0, 0)]),
+                    (s + 51.0, s + 60.0, s + 70.0, s + 83.0)
+                );
+            }
+            Ok(())
+        }
+
+        let mut constraints = Constraints::with_capacity(7).unwrap();
+        append(&mut constraints, &[0.0, 1.0, 2.0])?;
+        constraints.pop_front(ModePopConstraints::PopNCols(2));
+        append(&mut constraints, &[3.0, 4.0, 5.0])?;
+        constraints.pop_front(ModePopConstraints::PopNCols(2));
+        append(&mut constraints, &[6.0, 7.0])?;
+        assert_eq!((constraints.capacity_col, constraints.head_col), (7, 4));
+        check(&constraints, &[4.0, 5.0, 6.0, 7.0])?;
+
+        // Verify pop_back addressing and valid-row cut behavior on a wrapped ring buffer.
+        let mut back = constraints.clone();
+        back.pop_back(ModePopConstraints::PopNCols(1));
+        assert!(back.get_amax(7).is_err());
+        assert_eq!(back.s_vec(4, 7)?, [4.0, 5.0, 6.0]);
+        assert_eq!(back.amax_vec(4, 7)?, [14.0, 15.0, 16.0]);
+        back.with_s(&[7.0, 8.0][..])?;
+        back.amax_substitute(&[17.0, 18.0], 7)?;
+        assert_eq!((back.capacity_col, back.head_col), (7, 4));
+        assert_eq!(back.s_vec(4, 9)?, [4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(back.amax_vec(4, 9)?, [14.0, 15.0, 16.0, 17.0, 18.0]);
+
+        // The main wrap fixture keeps valid physical rows and checks all of them.
+        append(&mut constraints, &[8.0])?;
+        assert_eq!((constraints.capacity_col, constraints.head_col), (7, 4));
+        check(&constraints, &[4.0, 5.0, 6.0, 7.0, 8.0])?;
+        constraints.pop_front(ModePopConstraints::PopNCols(3));
+        assert_eq!(constraints.head_col, 0);
+        check(&constraints, &[7.0, 8.0])?;
+        assert!(constraints.get_acc_constraints(6).is_err());
+        let linear = constraints.linearize_constraint_3order_with_floor(&[1.0; 2], 7, 1.0e-10)?;
+        assert!(
+            linear
+                .rows(&constraints)
+                .get_jerk_linear_constraints(9)
+                .is_err()
+        );
+
+        let mut empty = Constraints::with_capacity(0).unwrap();
+        empty.with_s(&[][..])?;
+        assert!(empty.get_s(0).is_err());
+        assert!(empty.get_amax(0).is_err());
+        assert!(empty.get_acc_constraints(0).is_err());
+        assert!(
+            JerkLinearization::none()
+                .rows(&empty)
+                .get_jerk_linear_constraints(0)
+                .is_err()
+        );
+        append(&mut empty, &[0.0])?;
+        check(&empty, &[0.0])?;
+        Ok(())
+    }
 
     fn stationary_boundary_fixture(
         s: &[f64],
@@ -2708,12 +3367,12 @@ mod tests {
         coefficient: f64,
         rhs: f64,
     ) -> Result<Constraints, ConstraintError> {
-        let mut constraints = Constraints::with_capacity(1, s.len());
+        let mut constraints = Constraints::with_capacity(s.len()).unwrap();
         constraints.with_s(s)?;
         let zero = DMatrix::zeros(1, 1);
         let jerk_c = DMatrix::from_element(1, 1, coefficient);
-        // This finite term vanishes at the zero-speed boundary; it must not
-        // enter the anchor bound through a floored inverse-speed formula.
+        // This finite term vanishes at the zero-parameter-speed boundary; it must not
+        // enter the anchor bound through a floored inverse-parameter-speed formula.
         let jerk_d = DMatrix::from_element(1, 1, 1.0e100);
         let jerk_max = DMatrix::from_element(1, 1, rhs);
         constraints.with_constraint_3order(
@@ -2740,9 +3399,13 @@ mod tests {
                 let anchor = if reverse { boundary - count } else { count };
                 let distance = (s[anchor] - s[boundary]).abs();
                 let (upper, lower) = if reverse {
-                    constraints.stationary_constraint_topp3::<true>(&a_linear, 0, count)
+                    JerkLinearization::none()
+                        .rows(&constraints)
+                        .stationary_constraint_topp3::<true>(&a_linear, 0, count)
                 } else {
-                    constraints.stationary_constraint_topp3::<false>(&a_linear, 0, count)
+                    JerkLinearization::none()
+                        .rows(&constraints)
+                        .stationary_constraint_topp3::<false>(&a_linear, 0, count)
                 };
                 let expected = (4.5 * distance * distance * 3.0 / 0.75).cbrt().powi(2);
                 assert_eq!(lower, 0.0);
@@ -2752,9 +3415,13 @@ mod tests {
                 assert!(0.75 * path_jerk <= 3.0);
             }
             let opposite = if reverse {
-                constraints.stationary_constraint_topp3::<false>(&a_linear, 0, 1)
+                JerkLinearization::none()
+                    .rows(&constraints)
+                    .stationary_constraint_topp3::<false>(&a_linear, 0, 1)
             } else {
-                constraints.stationary_constraint_topp3::<true>(&a_linear, 0, 1)
+                JerkLinearization::none()
+                    .rows(&constraints)
+                    .stationary_constraint_topp3::<true>(&a_linear, 0, 1)
             };
             assert_eq!(opposite, (f64::INFINITY, 0.0));
         }
@@ -2770,7 +3437,7 @@ mod tests {
             (0.0, 1.0),
             (-1.0, 0.0),
             (-1.0, 1.0),
-            (f64::NAN, f64::INFINITY),
+            (1.0, f64::INFINITY),
         ] {
             let constraints = stationary_boundary_fixture(&s, 0, coefficient, rhs)?;
             assert_eq!(
@@ -2778,13 +3445,30 @@ mod tests {
                 (f64::INFINITY, 0.0),
             );
         }
+        // Public `with_constraint_3order` eagerly rejects non-finite LHS and invalid RHS,
+        // while `stationary_boundary_jerk_anchor_bounds` defensively handles them if
+        // injected directly into internal storage.
         for (coefficient, rhs) in [
-            (0.0, -1.0),
-            (1.0, -1.0),
+            (f64::NAN, f64::INFINITY),
             (1.0, f64::NAN),
             (1.0, f64::NEG_INFINITY),
             (f64::INFINITY, 1.0),
         ] {
+            assert!(matches!(
+                stationary_boundary_fixture(&s, 0, coefficient, rhs),
+                Err(ConstraintError::NonFiniteValue { .. })
+            ));
+            let mut constraints = stationary_boundary_fixture(&s, 0, 1.0, 1.0)?;
+            constraints.jerk_c[(0, 0)] = coefficient;
+            constraints.jerk_max[(0, 0)] = rhs;
+            let (upper, lower) = constraints.stationary_boundary_jerk_anchor_bounds(0, 1.0);
+            if rhs == f64::INFINITY {
+                assert_eq!((upper, lower), (f64::INFINITY, 0.0));
+            } else {
+                assert!(upper < lower);
+            }
+        }
+        for (coefficient, rhs) in [(0.0, -1.0), (1.0, -1.0)] {
             let constraints = stationary_boundary_fixture(&s, 0, coefficient, rhs)?;
             let (upper, lower) = constraints.stationary_boundary_jerk_anchor_bounds(0, 1.0);
             assert!(upper < lower);
@@ -2833,10 +3517,122 @@ mod tests {
         Ok(())
     }
 
+    fn assert_stationary_small_signed_bound(bounds: (f64, f64), expected: f64, sign: f64) {
+        let (upper, lower) = bounds;
+        let actual = if sign > 0.0 {
+            assert_eq!(lower, 0.0);
+            upper
+        } else {
+            assert_eq!(upper, f64::INFINITY);
+            lower
+        };
+        assert!(actual.is_finite() && actual > 0.0);
+        assert!(
+            (actual / expected - 1.0).abs() <= 64.0 * f64::EPSILON,
+            "small signed row lost its anchor bound: bounds={bounds:?}, expected={expected}, sign={sign}",
+        );
+    }
+
+    #[test]
+    fn stationary_boundary_acceleration_keeps_small_signed_anchor_coefficients()
+    -> Result<(), ConstraintError> {
+        let tiny = 2.0_f64.powi(-40);
+        for unit in [1.0, 1000.0, 1_048_576.0] {
+            let expected = 4.0 * unit * unit;
+            for reverse in [false, true] {
+                let anchor = usize::from(!reverse);
+                let distance = if reverse { -unit } else { unit };
+                for sign in [-1.0, 1.0] {
+                    let mut constraints = Constraints::with_capacity(2).unwrap();
+                    constraints.with_s(&[0.0, unit][..])?;
+                    let zero = DMatrix::zeros(1, 1);
+                    // b_anchor = a_anchor / (1.5 * signed distance).
+                    // The resulting scalar row is
+                    // sign * tiny / unit^2 * a_anchor <= sign * 4 * tiny.
+                    // Reverse handling must use the negative distance too.
+                    let coefficient = sign * tiny / (unit * unit);
+                    assert!(coefficient.abs() < EPSILON_NUMERIC);
+                    let acc_b = DMatrix::from_element(1, 1, 1.5 * distance * coefficient);
+                    let acc_max = DMatrix::from_element(1, 1, sign * 4.0 * tiny);
+                    constraints.with_constraint_2order(
+                        &zero.as_view(),
+                        &acc_b.as_view(),
+                        &acc_max.as_view(),
+                        anchor,
+                        false,
+                    )?;
+                    let mut a_linear = [0.0; 2];
+                    a_linear[anchor] = expected;
+                    let bounds = if reverse {
+                        JerkLinearization::none()
+                            .rows(&constraints)
+                            .stationary_constraint_topp3::<true>(&a_linear, 0, 1)
+                    } else {
+                        JerkLinearization::none()
+                            .rows(&constraints)
+                            .stationary_constraint_topp3::<false>(&a_linear, 0, 1)
+                    };
+                    assert_stationary_small_signed_bound(bounds, expected, sign);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stationary_boundary_jerk_keeps_small_signed_linearized_coefficients()
+    -> Result<(), ConstraintError> {
+        let tiny = 2.0_f64.powi(-40);
+        for unit in [1.0, 1000.0, 1_048_576.0] {
+            let expected = 4.0 * unit * unit;
+            for reverse in [false, true] {
+                let anchor = usize::from(!reverse);
+                for sign in [-1.0, 1.0] {
+                    let mut constraints = Constraints::with_capacity(2).unwrap();
+                    constraints.with_s(&[0.0, unit][..])?;
+                    let zero = DMatrix::zeros(1, 1);
+                    // With a_linear = 4*unit^2 and distance = +/-unit,
+                    // c_coeff/(4.5*distance^2) + J/(2*a_linear^(3/2))
+                    // is (sign + 1/16)*tiny/unit^2. Its generated RHS is
+                    // (4*sign + 1/4)*tiny, so both signs bound the same A.
+                    // J stays positive; this exercises the ordinary anchor
+                    // linearization, independently of the zero-parameter-speed row.
+                    let coefficient = (sign + 1.0 / 16.0) * tiny / (unit * unit);
+                    assert!(coefficient.abs() < EPSILON_NUMERIC);
+                    let jerk_c = DMatrix::from_element(1, 1, sign * 4.5 * tiny);
+                    let jerk_d = DMatrix::from_element(1, 1, (0.5 - 4.0 * sign) * tiny);
+                    let jerk_max = DMatrix::from_element(1, 1, tiny * unit);
+                    constraints.with_constraint_3order(
+                        &zero.as_view(),
+                        &zero.as_view(),
+                        &jerk_c.as_view(),
+                        &jerk_d.as_view(),
+                        &jerk_max.as_view(),
+                        anchor,
+                        false,
+                    )?;
+                    let mut a_linear = [0.0; 2];
+                    a_linear[anchor] = expected;
+                    let bounds = if reverse {
+                        JerkLinearization::none()
+                            .rows(&constraints)
+                            .stationary_constraint_topp3::<true>(&a_linear, 0, 1)
+                    } else {
+                        JerkLinearization::none()
+                            .rows(&constraints)
+                            .stationary_constraint_topp3::<false>(&a_linear, 0, 1)
+                    };
+                    assert_stationary_small_signed_bound(bounds, expected, sign);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn adaptive_linearization_ignores_stationary_boundary_stencils() -> Result<(), ConstraintError>
     {
-        let mut constraints = Constraints::with_capacity(1, 3);
+        let mut constraints = Constraints::with_capacity(3).unwrap();
         constraints.with_s(&[0.0, 1.0, 2.0][..])?;
         constraints.amax.fill(10.0);
 
@@ -2869,9 +3665,17 @@ mod tests {
             ([1.49, 1.0, 1.49], [-0.49, 0.0, 0.49], (0, 0), 0.49),
         ];
         for (a, b, num_stationary, c_ordinary) in cases {
-            constraints.linearize_constraint_3order_adaptive(&a, &b, 0, 1.0e-10, num_stationary)?;
-            let (jerk_a, jerk_b, jerk_c, jerk_max) =
-                constraints.jerk_linear_constraints_unchecked(1);
+            let linear = constraints.linearize_constraint_3order_adaptive(
+                None,
+                &a,
+                &b,
+                0,
+                1.0e-10,
+                num_stationary,
+            )?;
+            let (jerk_a, jerk_b, jerk_c, jerk_max) = linear
+                .rows(&constraints)
+                .jerk_linear_constraints_unchecked(1);
             let lhs = jerk_a[(0, 0)] * a[1] + jerk_b[(0, 0)] * b[1] + jerk_c[(0, 0)] * c_ordinary;
             assert!(
                 lhs <= jerk_max[(0, 0)],
@@ -2885,7 +3689,7 @@ mod tests {
 
     /// Three stations with `a <= 4`, `b <= 1` and `sqrt(a) * c <= 1` everywhere.
     fn exceed_topp3_fixture() -> Result<Constraints, ConstraintError> {
-        let mut constraints = Constraints::with_capacity(1, 3);
+        let mut constraints = Constraints::with_capacity(3).unwrap();
         constraints.with_s(&[0.0, 1.0, 2.0][..])?;
         constraints.amax.fill(4.0);
         let zero = DMatrix::zeros(1, 3);
@@ -2945,223 +3749,605 @@ mod tests {
     }
 
     #[test]
-    fn test_constraints() -> Result<(), ConstraintError> {
-        let n: usize = 100;
-        let qs = [|s: f64| s.sin(), |s: f64| s.cos()];
-        let dqs = [|s: f64| s.cos(), |s: f64| -s.sin()];
-        let ddqs = [|s: f64| -s.sin(), |s: f64| -s.cos()];
-        let dddqs = [|s: f64| -s.cos(), |s: f64| s.sin()];
-        let mut robot = Robot::with_capacity(2, 10);
+    fn test_constraints() -> Result<(), CoppError> {
+        let mut constraints = Constraints::with_capacity(10)?;
+        let s = DMatrix::from_fn(1, 54, |_, c| (c as f64) * 0.1);
+        constraints.with_s(&s.columns(0, 5))?;
+        assert_eq!(constraints.idx_s_start(), 0);
+        assert!(constraints.with_s(&s.columns(3, 5)).is_err());
+        assert_eq!(constraints.len(), 5);
 
-        let s = DMatrix::<f64>::from_fn(1, n, |_r, c| (c as f64) * 0.1);
-        let q = DMatrix::<f64>::from_fn(2, n, |r, c| qs[r]((c as f64) * 0.1));
-        let dq = DMatrix::<f64>::from_fn(2, n, |r, c| dqs[r]((c as f64) * 0.1));
-        let ddq = DMatrix::<f64>::from_fn(2, n, |r, c| ddqs[r]((c as f64) * 0.1));
-        let dddq = DMatrix::<f64>::from_fn(2, n, |r, c| dddqs[r]((c as f64) * 0.1));
-        // Test idx_s after adding s
-        robot.constraints.with_s(&s.columns(0, 5))?;
-        assert_eq!(robot.constraints.idx_s, 0);
-        // Test adding q
-        assert!(
-            robot
-                .constraints
-                .with_q(
-                    &q.as_view(),
-                    &dq.as_view(),
-                    &ddq.as_view(),
-                    Some(&dddq.as_view()),
-                    0,
-                )
-                .is_err()
-        );
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_q before adding q:"
-        );
-        println_validrows(&robot.constraints.valid_rows_q);
-        println_constraints(&robot.constraints);
-        robot.constraints.with_q(
-            &q.columns(0, 4),
-            &dq.columns(0, 4),
-            &ddq.columns(0, 4),
-            Some(&dddq.columns(0, 4)),
-            0,
-        )?;
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_q after adding q:"
-        );
-        println_validrows(&robot.constraints.valid_rows_q);
-        println_constraints(&robot.constraints);
-        assert_eq!(robot.constraints.valid_rows_q.len(), 2);
-        // Test adding non-increasing s
-        assert!(robot.constraints.with_s(&s.columns(3, 5)).is_err());
-        // Test adding more s
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "capacity before adding more s: {}",
-            robot.constraints.capacity_col
-        );
-        robot.constraints.with_s(&s.columns(5, 23))?;
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "capacity after adding more s: {}",
-            robot.constraints.capacity_col
-        );
-        // Test with axial velocity constraints
-        let axial_velocity_max = DMatrix::<f64>::from_element(2, 21, 1.0);
-        let axial_velocity_min = DMatrix::<f64>::from_element(2, 21, -2.0);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_q after adding new s:"
-        );
-        println_validrows(&robot.constraints.valid_rows_q);
-        assert!(
-            robot
-                .with_axial_velocity(
-                    &axial_velocity_max.as_view(),
-                    &axial_velocity_min.as_view(),
-                    1,
-                )
-                .is_err()
-        );
-        robot.constraints.with_q(
-            &q.columns(4, 24),
-            &dq.columns(4, 24),
-            &ddq.columns(4, 24),
-            Some(&dddq.columns(4, 24)),
-            4,
-        )?;
-        robot.with_axial_velocity(
-            &axial_velocity_max.as_view(),
-            &axial_velocity_min.as_view(),
-            1,
-        )?;
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_q after adding new q:"
-        );
-        println_validrows(&robot.constraints.valid_rows_q);
-        println_constraints(&robot.constraints);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "amax={:?}",
-            robot.constraints.amax
-        );
-        assert!(robot.constraints.amax[(0, 9)].is_finite());
-        // Test with_axial_acceleration constraints
-        let axial_acceleration_max = DMatrix::<f64>::from_element(2, 15, 0.5);
-        let axial_acceleration_min = DMatrix::<f64>::from_element(2, 15, -0.5);
-        robot.with_axial_acceleration(
-            &axial_acceleration_max.as_view(),
-            &axial_acceleration_min.as_view(),
+        constraints.with_s(&s.columns(5, 23))?;
+        assert!(constraints.capacity() >= 28);
+        assert_eq!(constraints.s_vec(0, 28)?, s.as_slice()[..28]);
+
+        let amax = vec![1.0; 21];
+        assert!(constraints.with_constraint_1order(&amax, 10).is_err());
+        constraints.with_constraint_1order(&amax, 1)?;
+        assert_eq!(constraints.get_amax(0)?, f64::INFINITY);
+        assert_eq!(constraints.amax_vec(1, 22)?, amax);
+        assert_eq!(constraints.get_amax(22)?, f64::INFINITY);
+
+        let ones = DMatrix::from_element(2, 28, 1.0);
+        let acc_max = DMatrix::from_element(2, 28, 0.5);
+        constraints.with_constraint_2order(
+            &ones.columns(0, 15),
+            &ones.columns(0, 15),
+            &acc_max.columns(0, 15),
             5,
+            false,
         )?;
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_acc after adding axial acceleration:"
-        );
-        println_validrows(&robot.constraints.valid_rows_acc);
-        // Test popping front constraints
-        robot
-            .constraints
-            .pop_front(ModePopConstraints::PopNCols(10));
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "After popping front 10 cols:"
-        );
-        println_constraints(&robot.constraints);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "amax={:?}",
-            robot.constraints.amax
-        );
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_q after popping front:"
-        );
-        println_validrows(&robot.constraints.valid_rows_q);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_acc after popping front:"
-        );
-        println_validrows(&robot.constraints.valid_rows_acc);
-        assert!(!robot.constraints.amax[(0, 9)].is_finite());
-        assert_eq!(robot.constraints.idx_s, 10);
-        // Test CircularMatrix indexing and multi-acc-constraints
-        let axial_acceleration_max = DMatrix::<f64>::from_element(2, 28, 0.5);
-        let axial_acceleration_min = DMatrix::<f64>::from_element(2, 28, -0.5);
-        robot.constraints.with_s(&s.columns(28, 26))?;
-        robot.constraints.with_q(
-            &q.columns(28, 26),
-            &dq.columns(28, 26),
-            &ddq.columns(28, 26),
-            Some(&dddq.columns(28, 26)),
-            28,
-        )?;
-        robot.with_axial_acceleration(
-            &axial_acceleration_max.as_view(),
-            &axial_acceleration_min.as_view(),
-            19,
-        )?;
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_acc after adding more axial acceleration:"
-        );
-        println_validrows(&robot.constraints.valid_rows_acc);
-        println_constraints(&robot.constraints);
-        // Test with axial velocity again
-        robot.with_axial_velocity(
-            &axial_velocity_max.as_view(),
-            &axial_velocity_min.as_view(),
-            15,
-        )?;
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "amax={:?}",
-            robot.constraints.amax
-        );
-        // Test pop back
-        robot.constraints.pop_back(ModePopConstraints::PopNCols(25));
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "After popping back 15 cols:"
-        );
-        println_constraints(&robot.constraints);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "amax={:?}",
-            robot.constraints.amax
-        );
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_q after popping back:"
-        );
-        println_validrows(&robot.constraints.valid_rows_q);
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "valid_rows_acc after popping back:"
-        );
-        println_validrows(&robot.constraints.valid_rows_acc);
+        assert_eq!(constraints.get_acc_constraints(4)?.0.nrows(), 0);
+        assert_eq!(constraints.get_acc_constraints(5)?.0.nrows(), 2);
 
+        constraints.pop_front(ModePopConstraints::PopNCols(10));
+        assert_eq!(constraints.idx_s_start(), 10);
+        assert_eq!(constraints.len(), 18);
+        assert_eq!(constraints.amax[(0, 9)], f64::INFINITY);
+        assert_eq!(constraints.get_amax(10)?, 1.0);
+        assert_eq!(constraints.get_acc_constraints(10)?.0.nrows(), 2);
+        assert_eq!(constraints.get_acc_constraints(20)?.0.nrows(), 0);
+
+        // The two sets of acceleration rows overlap only at station 19.
+        constraints.with_s(&s.columns(28, 26))?;
+        assert_eq!(constraints.s_vec(10, 54)?, s.as_slice()[10..]);
+        constraints.with_constraint_2order(
+            &ones.as_view(),
+            &ones.as_view(),
+            &acc_max.as_view(),
+            19,
+            false,
+        )?;
+        for idx in 10..54 {
+            let rows = match idx {
+                19 => 4,
+                10..47 => 2,
+                _ => 0,
+            };
+            assert_eq!(constraints.get_acc_constraints(idx)?.0.nrows(), rows);
+        }
+        constraints.with_constraint_1order(&amax, 15)?;
+        assert_eq!(constraints.amax_vec(10, 36)?, [1.0; 26]);
+        assert_eq!(constraints.get_amax(36)?, f64::INFINITY);
+
+        constraints.pop_back(ModePopConstraints::PopNCols(25));
+        assert_eq!(constraints.idx_s_start(), 10);
+        assert_eq!(constraints.idx_s_end(), 29);
+        assert_eq!(constraints.amax_vec(10, 29)?, [1.0; 19]);
+        assert_eq!(constraints.get_acc_constraints(19)?.0.nrows(), 4);
+        assert_eq!(constraints.get_acc_constraints(28)?.0.nrows(), 2);
+        assert!(constraints.get_acc_constraints(29).is_err());
+
+        // Reusing the removed columns must not restore the old bounds or rows.
+        constraints.with_s(&s.columns(29, 25))?;
+        assert_eq!(constraints.amax_vec(29, 54)?, [f64::INFINITY; 25]);
+        for idx in 29..54 {
+            assert_eq!(constraints.get_acc_constraints(idx)?.0.nrows(), 0);
+        }
         Ok(())
     }
 
-    fn println_validrows(valid_rows: &ValidRows) {
-        for (k, v) in valid_rows.iter() {
-            print!("  [{},{}): {}, ", v.0, k, v.1);
-        }
-        crate::verbosity_log!(crate::diag::Verbosity::Summary, "");
+    #[test]
+    fn append_uses_all_reserved_columns_before_growing() -> Result<(), CoppError> {
+        let mut ring = Constraints::with_capacity(4)?;
+        ring.with_s(&[0.0, 1.0, 2.0, 3.0][..])?;
+        assert_eq!(ring.capacity(), 4);
+        ring.amax_substitute(&[10.0, 11.0, 12.0, 13.0], 0)?;
+        ring.pop_front(ModePopConstraints::PopNCols(2));
+        ring.with_s(&[4.0, 5.0][..])?;
+        assert_eq!(ring.capacity(), 4);
+        assert_eq!(ring.s_vec(2, 6)?, [2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(
+            ring.amax_vec(2, 6)?,
+            [12.0, 13.0, f64::INFINITY, f64::INFINITY]
+        );
+        ring.with_s(&[6.0][..])?;
+        assert_eq!(ring.capacity(), 9);
+        assert_eq!(ring.s_vec(2, 7)?, [2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(ring.amax_vec(2, 4)?, [12.0, 13.0]);
+        Ok(())
     }
 
-    fn println_constraints(constraints: &Constraints) {
-        crate::verbosity_log!(
-            crate::diag::Verbosity::Summary,
-            "Constraints: idx_s: {}, len: {}, capacity_col: {}, head_col: {}",
-            constraints.idx_s,
-            constraints.len,
-            constraints.capacity_col,
-            constraints.head_col
+    #[test]
+    fn row_growth_enforces_combined_workspace_budget() -> Result<(), CoppError> {
+        let mut ring = Constraints::with_capacity(4)?;
+        let total = ring.total_matrix_rows("test")?;
+        let max_cols = MAX_ALLOC_BYTES / std::mem::size_of::<f64>() / total;
+        ring.capacity_col = max_cols;
+        assert!(matches!(
+            ring.check_row_growth_budget(3, "test"),
+            Err(ConstraintError::AllocationFailed { .. })
+        ));
+        assert!(ring.check_row_growth_budget(0, "test").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn with_capacity_rejects_overflow_and_excessive_budget() {
+        assert!(matches!(
+            Constraints::with_capacity(usize::MAX),
+            Err(CoppError::InvalidInput(..))
+        ));
+        assert!(matches!(
+            Constraints::with_capacity(usize::MAX / 4),
+            Err(CoppError::InvalidInput(..))
+        ));
+        let ok = Constraints::with_capacity(16).expect("small capacity must succeed");
+        assert_eq!(ok.capacity(), 16);
+        assert_eq!((ok.amax_rows(), ok.acc_rows(), ok.jerk_rows()), (1, 0, 0));
+    }
+
+    #[test]
+    fn pop_back_valid_rows_preserves_prior_blocks_and_trims_tail_cut() -> Result<(), ConstraintError>
+    {
+        let mut constraints = Constraints::with_capacity(8).unwrap();
+        let s: Vec<f64> = (0..6).map(|i| i as f64).collect();
+        constraints.with_s(s.as_slice())?;
+
+        let ones2 = DMatrix::from_element(2, 3, 1.0);
+        constraints.with_constraint_2order(
+            &ones2.as_view(),
+            &ones2.as_view(),
+            &ones2.as_view(),
+            0,
+            false,
+        )?;
+        let ones1 = DMatrix::from_element(1, 3, 2.0);
+        constraints.with_constraint_2order(
+            &ones1.as_view(),
+            &ones1.as_view(),
+            &ones1.as_view(),
+            3,
+            false,
+        )?;
+
+        constraints.pop_back(ModePopConstraints::PopNCols(1));
+        assert_eq!(constraints.idx_s_end(), 5);
+        assert!(constraints.get_acc_constraints(5).is_err());
+        assert_eq!(constraints.acc_constraints_unchecked(1).0.nrows(), 2);
+        assert_eq!(constraints.acc_constraints_unchecked(4).0.nrows(), 1);
+        assert_eq!(
+            Constraints::valid_row_count_at(&constraints.valid_rows_acc, 5),
+            0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn constraints_reject_non_finite_and_preserve_unconstrained_inf() {
+        let mut constraints = Constraints::with_capacity(4).unwrap();
+        constraints.with_s(&[0.0, 0.5, 1.0][..]).unwrap();
+
+        let valid = DMatrix::from_element(2, 3, 1.0);
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = valid.clone();
+            bad[(1, 1)] = bad_val;
+
+            // 2nd-order LHS coefficients reject all non-finite values.
+            assert!(matches!(
+                constraints.with_constraint_2order(
+                    &bad.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    0,
+                    false
+                ),
+                Err(ConstraintError::NonFiniteValue {
+                    name: "acc_a",
+                    row: 1,
+                    col: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                constraints.with_constraint_2order(
+                    &valid.as_view(),
+                    &bad.as_view(),
+                    &valid.as_view(),
+                    0,
+                    false
+                ),
+                Err(ConstraintError::NonFiniteValue {
+                    name: "acc_b",
+                    row: 1,
+                    col: 1,
+                    ..
+                })
+            ));
+
+            // 3rd-order LHS coefficients reject all non-finite values.
+            assert!(matches!(
+                constraints.with_constraint_3order(
+                    &bad.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    0,
+                    false
+                ),
+                Err(ConstraintError::NonFiniteValue {
+                    name: "jerk_a",
+                    row: 1,
+                    col: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                constraints.with_constraint_3order(
+                    &valid.as_view(),
+                    &bad.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    0,
+                    false
+                ),
+                Err(ConstraintError::NonFiniteValue {
+                    name: "jerk_b",
+                    row: 1,
+                    col: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                constraints.with_constraint_3order(
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    &bad.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    0,
+                    false
+                ),
+                Err(ConstraintError::NonFiniteValue {
+                    name: "jerk_c",
+                    row: 1,
+                    col: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                constraints.with_constraint_3order(
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    &valid.as_view(),
+                    &bad.as_view(),
+                    &valid.as_view(),
+                    0,
+                    false
+                ),
+                Err(ConstraintError::NonFiniteValue {
+                    name: "jerk_d",
+                    row: 1,
+                    col: 1,
+                    ..
+                })
+            ));
+        }
+
+        // RHS bounds reject NaN and post-sign-flip -Inf, while preserving post-sign-flip +Inf.
+        let mut rhs_nan = valid.clone();
+        rhs_nan[(0, 2)] = f64::NAN;
+        let mut rhs_neg_inf = valid.clone();
+        rhs_neg_inf[(0, 2)] = f64::NEG_INFINITY;
+        let mut rhs_pos_inf = valid.clone();
+        rhs_pos_inf[(0, 2)] = f64::INFINITY;
+
+        assert!(matches!(
+            constraints.with_constraint_2order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_nan.as_view(),
+                0,
+                false
+            ),
+            Err(ConstraintError::NonFiniteValue {
+                name: "acc_max",
+                row: 0,
+                col: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            constraints.with_constraint_2order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_neg_inf.as_view(),
+                0,
+                false
+            ),
+            Err(ConstraintError::NonFiniteValue {
+                name: "acc_max",
+                row: 0,
+                col: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            constraints.with_constraint_2order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_pos_inf.as_view(),
+                0,
+                true
+            ),
+            Err(ConstraintError::NonFiniteValue {
+                name: "acc_max",
+                row: 0,
+                col: 2,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            constraints.with_constraint_3order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_nan.as_view(),
+                0,
+                false
+            ),
+            Err(ConstraintError::NonFiniteValue {
+                name: "jerk_max",
+                row: 0,
+                col: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            constraints.with_constraint_3order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_neg_inf.as_view(),
+                0,
+                false
+            ),
+            Err(ConstraintError::NonFiniteValue {
+                name: "jerk_max",
+                row: 0,
+                col: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            constraints.with_constraint_3order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_pos_inf.as_view(),
+                0,
+                true
+            ),
+            Err(ConstraintError::NonFiniteValue {
+                name: "jerk_max",
+                row: 0,
+                col: 2,
+                ..
+            })
+        ));
+
+        // Failed calls must not have mutated stored row counts.
+        assert_eq!(constraints.get_acc_constraints(0).unwrap().0.nrows(), 0);
+        assert_eq!(constraints.get_jerk_constraints(0).unwrap().0.nrows(), 0);
+
+        // Documented unconstrained upper bounds (+Inf without flip, -Inf with is_negative=true) succeed.
+        constraints
+            .with_constraint_2order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_pos_inf.as_view(),
+                0,
+                false,
+            )
+            .unwrap();
+        constraints
+            .with_constraint_2order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_neg_inf.as_view(),
+                0,
+                true,
+            )
+            .unwrap();
+        constraints
+            .with_constraint_3order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_pos_inf.as_view(),
+                0,
+                false,
+            )
+            .unwrap();
+        constraints
+            .with_constraint_3order(
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &valid.as_view(),
+                &rhs_neg_inf.as_view(),
+                0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            constraints.get_acc_constraints(2).unwrap().2[(0, 0)],
+            f64::INFINITY
+        );
+        assert_eq!(
+            constraints.get_acc_constraints(2).unwrap().2[(2, 0)],
+            f64::INFINITY
+        );
+        assert_eq!(
+            constraints.get_jerk_constraints(2).unwrap().4[(0, 0)],
+            f64::INFINITY
+        );
+        assert_eq!(
+            constraints.get_jerk_constraints(2).unwrap().4[(2, 0)],
+            f64::INFINITY
+        );
+    }
+
+    #[test]
+    fn batch4_constraints_edge_cases_and_invalidation() -> Result<(), ConstraintError> {
+        let mut constraints = Constraints::with_capacity(4).unwrap();
+        // with_s rejects nrows != 1 without mutating len or capacity.
+        let bad_s = DMatrix::zeros(2, 2);
+        assert!(matches!(
+            constraints.with_s(&bad_s.as_view()),
+            Err(ConstraintError::NoMatchDimensions)
+        ));
+        assert_eq!(constraints.len(), 0);
+
+        constraints.with_s(&[0.0, 1.0, 2.0, 3.0][..])?;
+        assert_eq!(constraints.idx_s, 0);
+
+        // count_rows includes partial intervals extending past idx_to.
+        let one = DMatrix::from_element(1, 4, 1.0);
+        let zero = DMatrix::zeros(1, 4);
+        constraints.with_constraint_2order(
+            &zero.as_view(),
+            &one.as_view(),
+            &one.as_view(),
+            0,
+            false,
+        )?;
+        assert_eq!(constraints.count_rows_acc(0, 2), 2);
+        assert_eq!(constraints.count_rows_acc(1, 3), 2);
+
+        // The rows store no linearization: changing amax or adding first-order
+        // rows leaves a linearization computed earlier usable.
+        constraints.with_constraint_3order(
+            &zero.as_view(),
+            &zero.as_view(),
+            &one.as_view(),
+            &zero.as_view(),
+            &one.as_view(),
+            0,
+            false,
+        )?;
+        let linear =
+            constraints.linearize_constraint_3order_with_floor(&[1.0, 1.0, 1.0, 1.0], 0, 1e-6)?;
+        assert_eq!(linear.idx_s_range(), (0, 4));
+        assert!(
+            linear
+                .rows(&constraints)
+                .get_jerk_linear_constraints(0)
+                .is_ok()
+        );
+        constraints.amax_substitute(&[2.0, 2.0], 0)?;
+        assert!(
+            linear
+                .rows(&constraints)
+                .get_jerk_linear_constraints(0)
+                .is_ok()
+        );
+        constraints.with_constraint_1order(&[1.5, 1.5][..], 0)?;
+        assert!(
+            linear
+                .rows(&constraints)
+                .get_jerk_linear_constraints(0)
+                .is_ok()
+        );
+
+        // Popped stations leave the view even inside the linearized range;
+        // pop_front of every station advances idx_s while pop_back preserves it.
+        constraints.pop_front(ModePopConstraints::PopNCols(1));
+        assert!(matches!(
+            linear.rows(&constraints).get_jerk_linear_constraints(0),
+            Err(ConstraintError::OutOfSBounds { .. })
+        ));
+        assert!(
+            linear
+                .rows(&constraints)
+                .get_jerk_linear_constraints(1)
+                .is_ok()
+        );
+        constraints.pop_back(ModePopConstraints::PopNCols(1));
+        assert!(matches!(
+            linear.rows(&constraints).get_jerk_linear_constraints(3),
+            Err(ConstraintError::OutOfSBounds { .. })
+        ));
+        assert!(
+            linear
+                .rows(&constraints)
+                .get_jerk_linear_constraints(2)
+                .is_ok()
+        );
+
+        let preserved_idx = constraints.idx_s;
+        constraints.pop_back(ModePopConstraints::PopNCols(constraints.len()));
+        assert_eq!(constraints.len(), 0);
+        assert_eq!(constraints.idx_s, preserved_idx);
+
+        // Stations added later have no linearized rows until a problem linearizes them.
+        constraints.with_s(&[10.0, 11.0][..])?;
+        assert!(matches!(
+            JerkLinearization::none()
+                .rows(&constraints)
+                .get_jerk_linear_constraints(preserved_idx),
+            Err(ConstraintError::LinearJerkNotAvailable { .. })
+        ));
+        let expected_idx = constraints.idx_s + constraints.len();
+        constraints.pop_front(ModePopConstraints::PopNCols(constraints.len()));
+        assert_eq!(constraints.len(), 0);
+        assert_eq!(constraints.idx_s, expected_idx);
+
+        // exceed_topp2/3 handle checked_add overflow and invalid num_stationary.
+        let fx = exceed_topp3_fixture()?;
+        let (e1, e2) = fx.exceed_topp2(usize::MAX, &[0.0, 0.0]);
+        assert!(e1.is_nan() && e2.is_nan());
+        let (e1, e2, e3) = fx.exceed_topp3(usize::MAX, &[1.0, 1.0], &[0.0, 0.0], (0, 0));
+        assert!(e1.is_nan() && e2.is_nan() && e3.is_nan());
+        let (e1, e2, e3) = fx.exceed_topp3(0, &[1.0, 1.0, 1.0], &[0.0, 0.0, 0.0], (2, 1));
+        assert!(e1.is_nan() && e2.is_nan() && e3.is_nan());
+
+        // Zero r_c does not poison finite feasibility even when c is huge, and finite overflow produces NaN.
+        let mut c0 = Constraints::with_capacity(3).unwrap();
+        c0.with_s(&[0.0, 1.0e-10, 2.0e-10][..])?;
+        let z = DMatrix::zeros(1, 3);
+        let o = DMatrix::from_element(1, 3, 1.0);
+        c0.with_constraint_3order(
+            &z.as_view(),
+            &z.as_view(),
+            &z.as_view(),
+            &z.as_view(),
+            &o.as_view(),
+            0,
+            false,
+        )?;
+        let (_, _, e3_ok) = c0.exceed_topp3(0, &[1.0, 1.0, 1.0], &[0.0, 1.0e308, 0.0], (0, 0));
+        assert_eq!(e3_ok, 0.0);
+
+        let mut c_ov = Constraints::with_capacity(3).unwrap();
+        c_ov.with_s(&[0.0, 1.0, 2.0][..])?;
+        let huge = DMatrix::from_element(1, 3, 1.0e308);
+        c_ov.with_constraint_3order(
+            &huge.as_view(),
+            &z.as_view(),
+            &z.as_view(),
+            &z.as_view(),
+            &o.as_view(),
+            0,
+            false,
+        )?;
+        let (_, _, e3_ov) = c_ov.exceed_topp3(0, &[4.0, 4.0, 4.0], &[0.0, 0.0, 0.0], (0, 0));
+        assert!(e3_ov.is_nan());
+
+        // `exceed_topp3` must preserve the `NaN` overflow sentinel across later finite samples.
+        let mut c_e1_nan = Constraints::with_capacity(2).unwrap();
+        c_e1_nan.with_s(&[0.0, 1.0][..])?;
+        c_e1_nan.with_constraint_1order(&[1.0e308, 10.0][..], 0)?;
+        let (e1_nan, _, _) = c_e1_nan.exceed_topp3(0, &[-1.0e308, 1.0], &[0.0, 0.0], (0, 0));
+        assert!(e1_nan.is_nan());
+
+        Ok(())
     }
 }

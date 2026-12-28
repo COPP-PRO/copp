@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
+#include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -17,32 +20,58 @@
 #else
 #define COPP_API
 #endif
+#define COPP_EXCEPTION_API
 #elif defined(__GNUC__) || defined(__clang__)
 #define COPP_API __attribute__((visibility("default")))
+#define COPP_EXCEPTION_API __attribute__((visibility("default")))
 #else
 #define COPP_API
+#define COPP_EXCEPTION_API
+#endif
+
+#if defined(_WIN32) && defined(COPP_CPP_SHARED) && COPP_CPP_SHARED && !defined(COPP_CPP_BUILDING_LIBRARY)
+#if defined(COPP_CPP_WINDOWS_ABI_MINGW) && COPP_CPP_WINDOWS_ABI_MINGW
+#if defined(_MSC_VER)
+#error "This shared C++ SDK (copp_cpp.dll) was built with the MinGW/GNU ABI and cannot be linked from MSVC toolchains. Use the C ABI SDK (copp.dll) or an MSVC-built C++ SDK instead."
+#endif
+#elif !defined(_MSC_VER)
+#error "The prebuilt shared C++ SDK (copp_cpp.dll) is built with the MSVC ABI and cannot be linked from MinGW or Clang-GNU toolchains. Use the C ABI SDK (copp.dll) instead."
+#endif
+#endif
+
+#if defined(_MSC_VER) && defined(COPP_CPP_SHARED) && COPP_CPP_SHARED && !defined(COPP_CPP_BUILDING_LIBRARY)
+#if (defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0) || defined(_DEBUG) || !defined(_DLL)
+#error "The prebuilt shared C++ SDK (copp_cpp.dll) requires the MSVC Release dynamic CRT (/MD, _ITERATOR_DEBUG_LEVEL == 0, e.g. cmake --build ... --config Release). Linking it from Debug (/MDd) or static CRT (/MT) causes STL ABI mismatch and memory corruption. For Debug (/MDd) or zero-redistributable builds, use the C ABI SDK (copp.dll)."
+#endif
+#pragma detect_mismatch("COPP_CPP_MSVC_CRT", "MD_Release_IDL0")
+#elif defined(_MSC_VER) && defined(COPP_CPP_BUILDING_LIBRARY) && defined(_DLL) && !defined(_DEBUG) && (!defined(_ITERATOR_DEBUG_LEVEL) || _ITERATOR_DEBUG_LEVEL == 0)
+#pragma detect_mismatch("COPP_CPP_MSVC_CRT", "MD_Release_IDL0")
 #endif
 
 namespace copp
 {
 
-    /// Coarse error category reported by the C++ facade.
+    /// Error categories reported by the C++ API.
     ///
-    /// The C++ layer currently converts Rust bridge failures into `Error` with a
-    /// copied diagnostic message. `invalid_input` is used for user-facing argument
-    /// and model errors; `bridge_error` is reserved for lower-level bridge failures.
+    /// The exception `Error` retains a copy of the diagnostic message. `invalid_input` indicates an invalid argument or model.
+    /// `infeasible` and `unbounded` describe the optimization problem. `solver_error` indicates a solver failure.
+    /// `bridge_error` indicates a failure in the interface to the underlying library.
     enum class Status
     {
         ok = 0,
-        invalid_input,
-        bridge_error,
+        invalid_input = 1,
+        bridge_error = 2,
+        infeasible = 4,
+        unbounded = 5,
+        solver_error = 6,
     };
 
-    /// Diagnostic verbosity for solver algorithms.
+    /// Alias for `Status` used when referring to machine-readable status codes.
+    using StatusCode = Status;
+
+    /// Solver diagnostic level.
     ///
-    /// Values mirror Rust `copp::diag::Verbosity`. `Silent` is the default
-    /// and emits no diagnostic output. Higher levels progressively add summary,
-    /// debug, and trace messages from the Rust solver core.
+    /// The default level `Silent` disables diagnostics. Higher levels add summary, debug and trace messages in turn.
     enum class Verbosity
     {
         Silent = 0,
@@ -51,18 +80,23 @@ namespace copp
         Trace = 3,
     };
 
-    /// Return the Rust crate version backing this C++ facade.
+    /// Return the version of the COPP library.
     ///
-    /// @return A semantic-version string copied from the Rust crate metadata.
+    /// @return A copy of the semantic version string.
     ///
     /// @code
     /// std::cout << "COPP version: " << copp::version() << "\n";
     /// @endcode
     COPP_API std::string version();
 
+    /// Classify a library error message by `Status`.
+    COPP_API Status classify_bridge_error_message(const std::string &message) noexcept;
+
     /// Closed station-index interval used by TOPP/COPP problem descriptors.
     ///
-    /// The interval is inclusive: `idx_s_start <= k <= idx_s_final`.
+    /// Both endpoints are included. Global station IDs lie in
+    /// @f$[\mathtt{idx\_s\_start},\mathtt{idx\_s\_final}]@f$.
+    /// Local index `k` corresponds to station ID `idx_s_start + k`.
     struct IndexInterval
     {
         std::size_t idx_s_start = 0;
@@ -71,7 +105,7 @@ namespace copp
 
     /// Second-order endpoint boundary values.
     ///
-    /// `a = (ds/dt)^2`; the pair encodes `a(idx_s_start)` and
+    /// @f$a = \left(\frac{\mathrm{d}s}{\mathrm{d}t}\right)^2@f$; the pair encodes `a(idx_s_start)` and
     /// `a(idx_s_final)`.
     struct Boundary2
     {
@@ -81,7 +115,7 @@ namespace copp
 
     /// Third-order endpoint boundary values.
     ///
-    /// `a = (ds/dt)^2` and `b = d^2s/dt^2`. The four fields encode endpoint
+    /// @f$a = \left(\frac{\mathrm{d}s}{\mathrm{d}t}\right)^2@f$ and @f$b = \frac{\mathrm{d}^2 s}{\mathrm{d}t^2}@f$. The four fields encode endpoint
     /// values at `idx_s_start` and the inferred final station.
     struct Boundary3
     {
@@ -93,10 +127,8 @@ namespace copp
 
     /// Exception type thrown by the default C++ API.
     ///
-    /// The message returned by `what()` is owned by this object and remains valid
-    /// for the lifetime of the exception. This is important because the bridge may
-    /// produce temporary Rust/C++ error objects internally.
-    class Error : public std::runtime_error
+    /// The exception owns the message returned by `what()`. It remains valid for the lifetime of the exception.
+    class COPP_EXCEPTION_API Error : public std::runtime_error
     {
     public:
         Error(Status status, std::string message)
@@ -110,9 +142,7 @@ namespace copp
 
     /// Memory layout for borrowed matrix views.
     ///
-    /// COPP's Rust implementation and `Matrix` storage use column-major layout.
-    /// Row-major views are accepted by selected public C++ functions and copied to
-    /// column-major storage before crossing the Rust bridge.
+    /// `Matrix` uses column-major storage. Some functions also accept row-major views and copy the data to column-major storage.
     enum class MatrixLayout
     {
         ColumnMajor,
@@ -189,8 +219,7 @@ namespace copp
     /// - column-major: `data[row + col * leading_dim]`
     /// - row-major: `data[col + row * leading_dim]`
     ///
-    /// The view only borrows memory; the caller owns the backing data. Functions
-    /// that need to keep data after the call copy it into Rust-owned storage.
+    /// The caller owns the buffer. Functions that retain the data after returning make a copy.
     ///
     /// @code
     /// std::vector<double> values{
@@ -251,11 +280,22 @@ namespace copp
             {
                 return 0;
             }
+            constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
             if (layout_ == MatrixLayout::ColumnMajor)
             {
-                return leading_dim_ * (cols_ - 1) + rows_;
+                const std::size_t span_cols = cols_ - 1;
+                if (span_cols != 0 && leading_dim_ > (kMaxSize - rows_) / span_cols)
+                {
+                    return kMaxSize;
+                }
+                return leading_dim_ * span_cols + rows_;
             }
-            return leading_dim_ * (rows_ - 1) + cols_;
+            const std::size_t span_rows = rows_ - 1;
+            if (span_rows != 0 && leading_dim_ > (kMaxSize - cols_) / span_rows)
+            {
+                return kMaxSize;
+            }
+            return leading_dim_ * span_rows + cols_;
         }
 
     private:
@@ -330,11 +370,109 @@ namespace copp
         std::size_t leading_dim_ = 0;
     };
 
+    namespace detail
+    {
+        inline void check_span_non_null(const void *data, std::size_t size)
+        {
+            if (data == nullptr && size != 0)
+            {
+                throw Error(Status::invalid_input, "null pointer with non-zero length");
+            }
+        }
+
+        template <typename T>
+        inline void check_rust_slice_bounds(const T *data, std::size_t size)
+        {
+            check_span_non_null(data, size);
+            if (size == 0)
+            {
+                return;
+            }
+            if (size > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(T))
+            {
+                throw Error(Status::invalid_input, "slice length exceeds PTRDIFF_MAX");
+            }
+            if ((reinterpret_cast<std::uintptr_t>(data) % alignof(T)) != 0)
+            {
+                throw Error(Status::invalid_input, "slice pointer is misaligned");
+            }
+        }
+
+        inline std::size_t checked_matrix_elements(std::size_t rows, std::size_t cols)
+        {
+            constexpr std::size_t kMaxMatrixElements = std::size_t{1} << 29;
+            if (cols != 0 &&
+                (rows > std::numeric_limits<std::size_t>::max() / cols ||
+                 rows * cols > kMaxMatrixElements))
+            {
+                throw Error(Status::invalid_input, "matrix dimensions overflow");
+            }
+            return rows * cols;
+        }
+
+        inline std::size_t checked_matrix_view_storage_size(
+            MatrixView view,
+            const char *name,
+            bool allow_empty = true)
+        {
+            if (view.layout() != MatrixLayout::ColumnMajor &&
+                view.layout() != MatrixLayout::RowMajor)
+            {
+                throw Error(Status::invalid_input, "unsupported MatrixLayout");
+            }
+            if (view.rows() == 0 || view.cols() == 0)
+            {
+                if (!allow_empty)
+                {
+                    throw Error(Status::invalid_input, std::string(name) + " must be non-empty");
+                }
+                return 0;
+            }
+            (void)checked_matrix_elements(view.rows(), view.cols());
+            constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
+            if (view.layout() == MatrixLayout::ColumnMajor)
+            {
+                if (view.leading_dim() < view.rows())
+                {
+                    throw Error(
+                        Status::invalid_input,
+                        std::string(name) + " leading dimension is smaller than rows");
+                }
+                const std::size_t span_cols = view.cols() - 1;
+                if (span_cols != 0 &&
+                    view.leading_dim() > (kMaxSize - view.rows()) / span_cols)
+                {
+                    throw Error(Status::invalid_input, "matrix dimensions overflow");
+                }
+                const std::size_t storage = view.leading_dim() * span_cols + view.rows();
+                check_rust_slice_bounds(view.data(), storage);
+                return storage;
+            }
+            else
+            {
+                if (view.leading_dim() < view.cols())
+                {
+                    throw Error(
+                        Status::invalid_input,
+                        std::string(name) + " leading dimension is smaller than cols");
+                }
+                const std::size_t span_rows = view.rows() - 1;
+                if (span_rows != 0 &&
+                    view.leading_dim() > (kMaxSize - view.cols()) / span_rows)
+                {
+                    throw Error(Status::invalid_input, "matrix dimensions overflow");
+                }
+                const std::size_t storage = view.leading_dim() * span_rows + view.cols();
+                check_rust_slice_bounds(view.data(), storage);
+                return storage;
+            }
+        }
+    } // namespace detail
+
     /// Lightweight owned column-major matrix.
     ///
-    /// This type is intentionally just storage plus shape. It does not implement
-    /// linear algebra. The data layout is always column-major and matches nalgebra:
-    /// `matrix(row, col)` is stored at `row + col * rows()`.
+    /// `Matrix` stores data and dimensions without providing linear algebra operations.
+    /// Element `matrix(row, col)` is stored at `row + col * rows()`.
     ///
     /// Eigen integration lives in `copp/eigen.hpp` as adapters over this storage
     /// rather than changing the core return type. This keeps the core API usable
@@ -352,14 +490,46 @@ namespace copp
     {
     public:
         Matrix() = default;
+        Matrix(const Matrix &) = default;
+        Matrix &operator=(const Matrix &) = default;
+
+        Matrix(Matrix &&other) noexcept
+            : rows_(std::exchange(other.rows_, 0)),
+              cols_(std::exchange(other.cols_, 0)),
+              data_(std::move(other.data_))
+        {
+        }
+
+        Matrix &operator=(Matrix &&other) noexcept
+        {
+            if (this != &other)
+            {
+                rows_ = std::exchange(other.rows_, 0);
+                cols_ = std::exchange(other.cols_, 0);
+                data_ = std::move(other.data_);
+            }
+            return *this;
+        }
 
         Matrix(std::size_t rows, std::size_t cols)
-            : rows_(rows), cols_(cols), data_(rows * cols) {}
+            : rows_(rows), cols_(cols)
+        {
+            const std::size_t count = detail::checked_matrix_elements(rows, cols);
+            try
+            {
+                data_.resize(count, 0.0);
+            }
+            catch (const std::bad_alloc &)
+            {
+                throw Error(Status::invalid_input, "matrix allocation failed");
+            }
+        }
 
         Matrix(std::size_t rows, std::size_t cols, std::vector<double> data)
             : rows_(rows), cols_(cols), data_(std::move(data))
         {
-            if (data_.size() != rows_ * cols_)
+            const std::size_t expected = detail::checked_matrix_elements(rows_, cols_);
+            if (data_.size() != expected)
             {
                 throw Error(Status::invalid_input, "Matrix data length does not match shape");
             }
@@ -474,8 +644,17 @@ namespace copp
         std::vector<double> &values() noexcept { return data_; }
         const std::vector<double> &values() const noexcept { return data_; }
 
-        MatrixView view() const noexcept
+        MatrixView view() const
         {
+            const std::size_t expected = detail::checked_matrix_elements(rows_, cols_);
+            if (rows_ == 0 || cols_ == 0)
+            {
+                return MatrixView::column_major(nullptr, rows_, cols_);
+            }
+            if (data_.size() < expected)
+            {
+                throw Error(Status::invalid_input, "Matrix storage size does not match shape");
+            }
             return MatrixView::column_major(data(), rows_, cols_);
         }
 
@@ -497,8 +676,7 @@ namespace copp
 
     /// Lightweight error payload returned by no-throw APIs.
     ///
-    /// `status` is intentionally coarse; `message` keeps the detailed Rust/C++
-    /// diagnostic suitable for logs or UI display.
+    /// `status` identifies the error category. `message` supplies the diagnostic text for logs or display.
     struct ErrorInfo
     {
         Status status = Status::ok;
@@ -576,6 +754,11 @@ namespace copp
 
     namespace detail
     {
+        inline Status status_from_bridge_message(const std::string &message) noexcept
+        {
+            return classify_bridge_error_message(message);
+        }
+
         template <typename Fn>
         auto expected_from(Fn &&fn) -> Expected<typename std::decay<decltype(fn())>::type>
         {

@@ -139,3 +139,43 @@ def test_path_evaluator_outputs_accept_arraylike():
 
     assert out.q.shape == (3, 1)
     assert np.allclose(out.q[:, 0], [0.0, 0.5, 1.0])
+
+
+def test_concurrent_path_evaluator_calls_do_not_steal_pending_exception():
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class CustomCallbackError(Exception):
+        pass
+
+    class BlockingErrorEvaluator:
+        dim = 1
+
+        def evaluate_up_to_2nd(self, s):
+            started.set()
+            release.wait(timeout=2.0)
+            raise CustomCallbackError("thread-A error")
+
+    path = copp.Path.from_evaluator_2nd(BlockingErrorEvaluator(), 0.0, 1.0)
+    captured = []
+
+    def worker():
+        try:
+            path.evaluate_up_to_2nd([0.5])
+        except BaseException as exc:
+            captured.append(exc)
+
+    thread_a = threading.Thread(target=worker)
+    thread_a.start()
+    assert started.wait(timeout=2.0)
+
+    with pytest.raises(copp.PathError, match="reentrant or concurrent"):
+        path.evaluate_up_to_2nd([0.5])
+
+    release.set()
+    thread_a.join(timeout=2.0)
+    assert len(captured) == 1
+    assert isinstance(captured[0], CustomCallbackError)
+    assert "thread-A error" in str(captured[0])

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <initializer_list>
 #include <optional>
 #include <vector>
@@ -14,40 +15,72 @@ namespace copp::solver::copp2_socp
 
     /// COPP2-SOCP problem descriptor.
     ///
-    /// The problem borrows a `Robot` and owns a copy of the objective
-    /// descriptors. The referenced robot must outlive the problem and solver
-    /// calls. Construction validates the closed station interval, boundary
-    /// values, and objective vector lengths against the current robot state.
+    /// The problem borrows its `ProblemInput`, a path instance with its
+    /// constraints or constraints alone, and owns a copy of the objective
+    /// descriptors. Keep the referenced objects for as long as the problem
+    /// is used: once one of them is destroyed or assigned to, solver calls
+    /// on the problem throw `copp::Error`, as `ProblemInput` describes.
+    /// Construction validates the closed station interval, boundary values,
+    /// and objective vector lengths against the current rows.
     ///
-    /// Torque objectives use the robot's installed inverse-dynamics callback
-    /// when present. Without a callback, the robot uses point-mass dynamics
-    /// (`tau = ddq`).
+    /// Torque objectives (`ThermalEnergy`, `TotalVariationTorque`) need the
+    /// torque coefficients of the stations. With a path instance they come
+    /// from the dynamics of its robot, which must have dynamics: attach
+    /// `copp::PointMass` for @f$\boldsymbol{\tau} = \ddot{\boldsymbol{q}}@f$.
+    /// With constraints alone, give the coefficients through
+    /// `ProblemInput::with_torque_coefficients`. Otherwise these objectives
+    /// are rejected.
     class COPP_API Problem
     {
     public:
+        /// Describe a COPP2 problem on the stations
+        /// from `idx_s_interval.idx_s_start` through `idx_s_interval.idx_s_final` (inclusive).
+        ///
+        /// @param input A path instance with its constraints, as
+        /// `copp::ProblemInput{instance, constraints}`, or constraints alone; borrowed.
+        /// @param objectives Objective terms; copied.
+        /// @param idx_s_interval Closed station-id interval of the problem.
+        /// @param a_boundary Values of @f$a = \dot{s}^2@f$ at both ends.
+        /// @param path_regularity_tol Tolerance of the path regularity check:
+        /// finite and not negative, or infinite to skip the check.
+        /// `std::nullopt` (default) uses the tolerance of the path instance;
+        /// without a path instance there is no check.
+        /// @throws copp::Error if the interval, the boundary, the objectives,
+        /// or the path regularity is invalid, the path instance of `input`
+        /// does not have the stations of the problem, the tolerance is invalid
+        /// while there is a path instance, an objective uses torque and
+        /// `input` has neither a path instance nor torque coefficients, the
+        /// torque coefficients do not cover the stations, or `input` refers to
+        /// a moved-from or destroyed object.
         Problem(
-            const Robot &robot,
+            ProblemInput input,
             std::vector<Objective> objectives,
             IndexInterval idx_s_interval,
-            Boundary2 a_boundary = {});
+            Boundary2 a_boundary = {},
+            std::optional<double> path_regularity_tol = std::nullopt);
 
+        /// Same as the vector overload, with the objectives in a brace list.
         Problem(
-            const Robot &robot,
+            ProblemInput input,
             std::initializer_list<Objective> objectives,
             IndexInterval idx_s_interval,
-            Boundary2 a_boundary = {});
+            Boundary2 a_boundary = {},
+            std::optional<double> path_regularity_tol = std::nullopt);
 
-        const Robot &robot() const noexcept { return *robot_; }
+        /// The rows the problem reads.
+        ProblemInput input() const noexcept { return input_; }
         const std::vector<Objective> &objectives() const noexcept { return objectives_; }
         IndexInterval idx_s_interval() const noexcept { return idx_s_interval_; }
         Boundary2 a_boundary() const noexcept { return a_boundary_; }
+        std::optional<double> path_regularity_tol() const noexcept { return path_regularity_tol_; }
         std::size_t s_len() const noexcept { return s_len_; }
 
     private:
-        const Robot *robot_ = nullptr;
+        ProblemInput input_;
         std::vector<Objective> objectives_;
         IndexInterval idx_s_interval_;
         Boundary2 a_boundary_;
+        std::optional<double> path_regularity_tol_;
         std::size_t s_len_ = 0;
     };
 

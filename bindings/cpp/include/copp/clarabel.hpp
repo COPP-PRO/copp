@@ -9,6 +9,7 @@ namespace copp::clarabel
 {
     namespace detail
     {
+        /// Internal tag that skips loading Clarabel defaults when constructing settings or options.
         struct NoInitTag
         {
             explicit constexpr NoInitTag() = default;
@@ -54,18 +55,15 @@ namespace copp::clarabel
         std::size_t nnz_l = 0;
     };
 
-    /// Advanced raw Clarabel settings.
+    /// Advanced Clarabel settings.
     ///
-    /// The field list mirrors Rust/Python `ClarabelSettings`, which mirrors the
-    /// current `clarabel::solver::DefaultSettings<f64>`. Constructing
-    /// `Settings{}` fetches COPP's Rust defaults through the private bridge, so
-    /// C++ defaults stay aligned with Rust/Python if Clarabel defaults change.
+    /// Constructing `copp::clarabel::Settings{}` loads the defaults of the Clarabel version used by COPP.
     struct COPP_API Settings
     {
         Settings();
         explicit Settings(detail::NoInitTag) noexcept {}
 
-        /// Return COPP's current Rust-side Clarabel defaults.
+        /// Return the current Clarabel defaults used by COPP.
         static Settings defaults();
 
         std::uint32_t max_iter;
@@ -118,7 +116,7 @@ namespace copp::clarabel
         Options();
         explicit Options(detail::NoInitTag) noexcept : clarabel_settings(detail::no_init) {}
 
-        /// Return COPP's current Rust-side default options.
+        /// Return the current default options used by COPP.
         static Options defaults();
 
         Verbosity verbosity;

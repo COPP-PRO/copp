@@ -7,6 +7,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "copp/copp.h"
 
@@ -14,10 +15,45 @@ static int expect_ok(enum CoppStatus status, const char *call)
 {
     if (status != COPP_STATUS_OK)
     {
-        fprintf(stderr, "%s failed: %s\n", call, copp_status_message(status));
+        fprintf(stderr,
+                "%s failed: %s (%s)\n",
+                call,
+                copp_status_message(status),
+                copp_last_error_message());
         return 1;
     }
     return 0;
+}
+
+/*
+ * Solve `problem`, whose `amax_substitute` is invalid, and report a failure
+ * unless TOPP3-LP rejects it with `COPP_STATUS_SOLVER_INVALID_INPUT` and
+ * leaves the profile empty.
+ */
+static int expect_invalid_substitute(struct Topp3Problem problem,
+                                     struct CoppClarabelOptions options,
+                                     const char *what)
+{
+    struct CoppProfile3rd rejected = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
+    enum CoppStatus status = topp3_lp(problem, options, &rejected);
+    int failed = 0;
+    if (status != COPP_STATUS_SOLVER_INVALID_INPUT)
+    {
+        fprintf(stderr,
+                "topp3_lp with %s returned %s (%s), expected %s\n",
+                what,
+                copp_status_message(status),
+                copp_last_error_message(),
+                copp_status_message(COPP_STATUS_SOLVER_INVALID_INPUT));
+        failed = 1;
+    }
+    if (rejected.a.data != NULL || rejected.b.data != NULL)
+    {
+        fprintf(stderr, "topp3_lp with %s returned a profile\n", what);
+        failed = 1;
+    }
+    copp_profile_3rd_free(rejected);
+    return failed;
 }
 
 int main(void)
@@ -54,14 +90,20 @@ int main(void)
 
     struct CoppPath *path = NULL;
     struct CoppRobot *robot = NULL;
+    struct CoppLimitSet *limits = NULL;
+    struct CoppPathInstance *instance = NULL;
+    struct CoppConstraints *constraints = NULL;
+    struct CoppSpace joints;
     struct CoppVecF64 a_seed = {NULL, 0, 0};
     struct CoppVecF64 t_s = {NULL, 0, 0};
     struct CoppProfile3rd profile = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
     struct CoppProfile3rd helper_profile = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
-    struct Copp3SocpResult expert_result = {0};
+    struct Copp3SocpResult expert_result;
     struct CoppPathOptions path_options;
+    struct CoppKinematicLimits kinematic = {0};
     struct Topp2RaOptions ra_options;
     struct CoppClarabelOptions lp_options;
+    memset(&expert_result, 0, sizeof(expert_result));
 
     struct CoppMatrixViewF64 waypoints_view =
         COPP_MATRIX_VIEW_F64_COLUMN_MAJOR(waypoints, DIM, NUM_WAYPOINTS);
@@ -76,62 +118,66 @@ int main(void)
         return 1;
     }
 
-    status = copp_robot_create(DIM, NUM_POINTS, &robot);
+    status = copp_robot_create(DIM, NULL, NULL, &robot);
     if (expect_ok(status, "copp_robot_create"))
     {
         copp_path_free(path);
         return 1;
     }
 
+    status = copp_robot_config(robot, &joints);
+    if (expect_ok(status, "copp_robot_config"))
+    {
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    status = copp_limit_set_create(robot, &limits);
+    if (expect_ok(status, "copp_limit_set_create"))
+    {
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+
+    /*
+     * Every joint i keeps vel_min[i] <= dq_i/dt <= vel_max[i],
+     * acc_min[i] <= d^2q_i/dt^2 <= acc_max[i], and
+     * jerk_min[i] <= d^3q_i/dt^3 <= jerk_max[i] at every station.
+     */
+    kinematic.component_velocity = copp_signed_bound(
+        copp_bound_per_component(vel_max, DIM),
+        copp_bound_per_component(vel_min, DIM));
+    kinematic.component_acceleration = copp_signed_bound(
+        copp_bound_per_component(acc_max, DIM),
+        copp_bound_per_component(acc_min, DIM));
+    kinematic.component_jerk = copp_signed_bound(
+        copp_bound_per_component(jerk_max, DIM),
+        copp_bound_per_component(jerk_min, DIM));
+    status = copp_limit_set_add_kinematic(limits, joints, &kinematic);
+    if (expect_ok(status, "copp_limit_set_add_kinematic"))
+    {
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+
     struct CoppSliceF64 s_slice = {s, NUM_POINTS};
-    status = copp_robot_append_s(robot, s_slice);
-    if (expect_ok(status, "copp_robot_append_s"))
+    status = copp_robot_track_path(robot, joints, path, s_slice, &instance);
+    if (expect_ok(status, "copp_robot_track_path"))
     {
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
-
-    status = copp_robot_sample_path_3rd(robot, path, 0, NUM_POINTS);
-    if (expect_ok(status, "copp_robot_sample_path_3rd"))
+    status = copp_path_instance_generate_constraints(instance, limits, &constraints);
+    if (expect_ok(status, "copp_path_instance_generate_constraints"))
     {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-
-    status = copp_add_axial_velocity_limits(
-        robot,
-        0,
-        NUM_POINTS,
-        (struct CoppSliceF64){vel_max, DIM},
-        (struct CoppSliceF64){vel_min, DIM});
-    if (expect_ok(status, "copp_add_axial_velocity_limits"))
-    {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-    status = copp_add_axial_acceleration_limits(
-        robot,
-        0,
-        NUM_POINTS,
-        (struct CoppSliceF64){acc_max, DIM},
-        (struct CoppSliceF64){acc_min, DIM});
-    if (expect_ok(status, "copp_add_axial_acceleration_limits"))
-    {
-        copp_robot_free(robot);
-        copp_path_free(path);
-        return 1;
-    }
-    status = copp_add_axial_jerk_limits(
-        robot,
-        0,
-        NUM_POINTS,
-        (struct CoppSliceF64){jerk_max, DIM},
-        (struct CoppSliceF64){jerk_min, DIM});
-    if (expect_ok(status, "copp_add_axial_jerk_limits"))
-    {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -140,14 +186,20 @@ int main(void)
     status = topp2_ra_default_options(&ra_options);
     if (expect_ok(status, "topp2_ra_default_options"))
     {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
-    struct Topp2Problem topp2_problem = {robot, 0, NUM_POINTS - 1, 0.0, 0.0};
+    struct Topp2Problem topp2_problem = {instance, constraints, 0, NUM_POINTS - 1, 0.0, 0.0};
     status = topp2_ra(topp2_problem, ra_options, &a_seed);
     if (expect_ok(status, "topp2_ra"))
     {
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -159,6 +211,9 @@ int main(void)
     if (expect_ok(status, "copp_clarabel_default_options"))
     {
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -166,7 +221,8 @@ int main(void)
     lp_options.clarabel_settings.max_iter = 400;
 
     struct Topp3Problem problem = {
-        robot,
+        instance,
+        constraints,
         0,
         (struct CoppSliceF64){a_seed.data, a_seed.len},
         0.0,
@@ -176,11 +232,15 @@ int main(void)
         1,
         1,
         1e-10,
+        (struct CoppSliceF64){NULL, 0},
     };
     status = topp3_lp(problem, lp_options, &profile);
     if (expect_ok(status, "topp3_lp"))
     {
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -204,6 +264,9 @@ int main(void)
     {
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -219,6 +282,9 @@ int main(void)
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -240,6 +306,9 @@ int main(void)
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -265,6 +334,9 @@ int main(void)
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -278,12 +350,12 @@ int main(void)
     assert(status == COPP_STATUS_SOLVER_INVALID_INPUT);
     assert(rejected.a.data == NULL);
 
-    /* The accepted profile must stay inside the robot constraints. */
+    /* The accepted profile must stay inside the constraint rows. */
     double exceed_1order = NAN;
     double exceed_2order = NAN;
     double exceed_3order = NAN;
-    status = copp_robot_exceed_topp3(
-        robot,
+    status = copp_constraints_exceed_topp3(
+        constraints,
         problem.idx_s_start,
         (struct CoppSliceF64){adaptive.a.data, adaptive.a.len},
         (struct CoppSliceF64){adaptive.b.data, adaptive.b.len},
@@ -292,7 +364,7 @@ int main(void)
         &exceed_1order,
         &exceed_2order,
         &exceed_3order);
-    if (expect_ok(status, "copp_robot_exceed_topp3"))
+    if (expect_ok(status, "copp_constraints_exceed_topp3"))
     {
         copp_profile_3rd_free(adaptive);
         copp_profile_3rd_free(helper_profile);
@@ -300,6 +372,9 @@ int main(void)
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
@@ -313,8 +388,8 @@ int main(void)
     assert(exceed_3order <= 1e-6);
 
     /* Profiles of different lengths report NaN with an OK status. */
-    status = copp_robot_exceed_topp3(
-        robot,
+    status = copp_constraints_exceed_topp3(
+        constraints,
         problem.idx_s_start,
         (struct CoppSliceF64){adaptive.a.data, adaptive.a.len},
         (struct CoppSliceF64){adaptive.b.data, adaptive.b.len - 1},
@@ -323,7 +398,7 @@ int main(void)
         &exceed_1order,
         &exceed_2order,
         &exceed_3order);
-    if (expect_ok(status, "copp_robot_exceed_topp3 mismatched lengths"))
+    if (expect_ok(status, "copp_constraints_exceed_topp3 mismatched lengths"))
     {
         copp_profile_3rd_free(adaptive);
         copp_profile_3rd_free(helper_profile);
@@ -331,11 +406,93 @@ int main(void)
         copp_vec_f64_free(t_s);
         copp_profile_3rd_free(profile);
         copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
         copp_robot_free(robot);
         copp_path_free(path);
         return 1;
     }
     assert(isnan(exceed_1order) && isnan(exceed_2order) && isnan(exceed_3order));
+
+    /*
+     * `amax_substitute` replaces the first-order bound of the rows on the
+     * stations of the problem by a[k] <= amax_substitute[k]. Half the TOPP2-RA
+     * profile is below the first profile at some station, so the bound is
+     * active, and the solved profile must keep it.
+     */
+    double amax_half[NUM_POINTS];
+    int half_is_active = 0;
+    for (size_t k = 0; k < NUM_POINTS; ++k)
+    {
+        amax_half[k] = 0.5 * a_seed.data[k];
+        if (profile.a.data[k] > amax_half[k])
+        {
+            half_is_active = 1;
+        }
+    }
+    assert(half_is_active);
+    struct CoppProfile3rd substituted = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
+    struct Topp3Problem substituted_problem = problem;
+    substituted_problem.amax_substitute = (struct CoppSliceF64){amax_half, NUM_POINTS};
+    status = topp3_lp(substituted_problem, lp_options, &substituted);
+    if (expect_ok(status, "topp3_lp with amax_substitute"))
+    {
+        copp_profile_3rd_free(adaptive);
+        copp_profile_3rd_free(helper_profile);
+        copp3_socp_result_free(expert_result);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
+    assert(substituted.a.len == NUM_POINTS);
+    for (size_t k = 0; k < NUM_POINTS; ++k)
+    {
+        assert(substituted.a.data[k] <= amax_half[k] + 1e-6);
+    }
+    copp_profile_3rd_free(substituted);
+
+    /*
+     * An `amax_substitute` needs one value per station of the problem, and each
+     * value must satisfy 0 <= amax_substitute[k], so a negative or NaN value is
+     * rejected as well.
+     */
+    double amax_invalid[NUM_POINTS];
+    memcpy(amax_invalid, a_seed.data, sizeof(amax_invalid));
+    struct Topp3Problem invalid_problem = problem;
+    int invalid_substitutes = 0;
+    invalid_problem.amax_substitute = (struct CoppSliceF64){a_seed.data, a_seed.len - 1};
+    invalid_substitutes +=
+        expect_invalid_substitute(invalid_problem, lp_options, "a short amax_substitute");
+    amax_invalid[NUM_POINTS / 2] = -1.0;
+    invalid_problem.amax_substitute = (struct CoppSliceF64){amax_invalid, NUM_POINTS};
+    invalid_substitutes +=
+        expect_invalid_substitute(invalid_problem, lp_options, "a negative amax_substitute value");
+    amax_invalid[NUM_POINTS / 2] = NAN;
+    invalid_substitutes +=
+        expect_invalid_substitute(invalid_problem, lp_options, "a NaN amax_substitute value");
+    if (invalid_substitutes != 0)
+    {
+        copp_profile_3rd_free(rejected);
+        copp_profile_3rd_free(adaptive);
+        copp_profile_3rd_free(helper_profile);
+        copp3_socp_result_free(expert_result);
+        copp_vec_f64_free(t_s);
+        copp_profile_3rd_free(profile);
+        copp_vec_f64_free(a_seed);
+        copp_constraints_free(constraints);
+        copp_path_instance_free(instance);
+        copp_limit_set_free(limits);
+        copp_robot_free(robot);
+        copp_path_free(path);
+        return 1;
+    }
 
     printf("TOPP3-LP C smoke test passed: t_final=%.17g, len=%zu\n",
            t_final,
@@ -348,6 +505,9 @@ int main(void)
     copp_vec_f64_free(t_s);
     copp_profile_3rd_free(profile);
     copp_vec_f64_free(a_seed);
+    copp_constraints_free(constraints);
+    copp_path_instance_free(instance);
+    copp_limit_set_free(limits);
     copp_robot_free(robot);
     copp_path_free(path);
     return 0;

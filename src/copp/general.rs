@@ -11,7 +11,7 @@
 //! - Types here are intentionally small and dependency-free.
 //! - Approximate comparison uses a mixed tolerance
 //!   $\max(\text{abs\_tol},\ \text{rel\_tol}\cdot\max(|x_1|,|x_2|))$.
-//! - `approx_order()` is preferred over direct equality checks when decisions
+//! - [`approx_order()`] is preferred over direct equality checks when decisions
 //!   depend on floating-point values near boundaries.
 
 /// Time-grid policy used when interpolating path-parameterization outputs.
@@ -30,18 +30,21 @@
 /// - [`NonUniformTimeGrid`](InterpolationMode::NonUniformTimeGrid) returns one
 ///   output value per caller-provided time stamp.
 /// - Samples outside the computed trajectory time range are reported as `NaN`
-///   by the interpolation helpers.
+///   by these helpers.
 pub enum InterpolationMode<'a> {
     /// Uniform sampling grid.
     ///
     /// # Tuple fields
-    /// - `t0`: time stamp of the first path station (`s[0]`).
-    /// - `dt`: constant sampling period (`dt > 0` expected by callers).
+    /// - `t0`: first requested sampling time.
+    /// - `dt`: positive sampling period. Adjacent timestamps must remain distinct.
     /// - `include_final`: handling of non-integer final step.
     ///
     /// # Final-sample policy
+    /// Uniform ticks are placed using exact single-rounding `t0 + k * dt`.
     /// If final time `t_final` is not an integer multiple of `dt` from `t0`:
-    /// - `include_final = true`: append one final sample exactly at `t_final`.
+    /// - `include_final = true`: append one final sample exactly at `t_final`,
+    ///   or snap the last interior tick to `t_final` when their gap is within
+    ///   floating-point rounding noise of `t_final` (capped at `1e-5 * dt`).
     /// - `include_final = false`: stop at `t0 + n\,dt`, where `n` is the
     ///   largest integer satisfying `t0 + n\,dt \le t_final`.
     UniformTimeGrid(f64, f64, bool),
@@ -61,6 +64,7 @@ pub enum InterpolationMode<'a> {
 ///
 /// Returned by [`approx_order()`] when comparing `x1` and `x2` under mixed
 /// absolute/relative tolerance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApproxOrdering {
     /// `x1 < x2` under tolerance-aware comparison.
     Less,
@@ -83,12 +87,8 @@ pub(crate) enum ApproxOrdering {
 /// # Returns
 /// A non-negative scalar used as symmetric comparison band around zero for
 /// `dx = x1 - x2`.
-///
-/// # Naming note
-/// Function name keeps historical spelling (`threhold_approx`) for API
-/// compatibility.
 #[inline(always)]
-pub(crate) fn threhold_approx(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> f64 {
+pub(crate) fn threshold_approx(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> f64 {
     abs_tol.max(rel_tol * x1.abs().max(x2.abs()))
 }
 
@@ -96,7 +96,7 @@ pub(crate) fn threhold_approx(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> f
 ///
 /// # Decision rule
 /// Let `dx = x1 - x2` and
-/// `threshold = threhold_approx(x1, x2, abs_tol, rel_tol)`.
+/// `threshold = threshold_approx(x1, x2, abs_tol, rel_tol)`.
 ///
 /// - return [`ApproxOrdering::Greater`] if `dx > threshold`;
 /// - return [`ApproxOrdering::Less`] if `dx < -threshold`;
@@ -111,7 +111,16 @@ pub(crate) fn threhold_approx(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> f
 /// Tolerance-aware ordering relation between `x1` and `x2`.
 #[inline(always)]
 pub(crate) fn approx_order(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> ApproxOrdering {
-    let threshold = threhold_approx(x1, x2, abs_tol, rel_tol);
+    if !x1.is_finite() || !x2.is_finite() {
+        return if x1 == x2 {
+            ApproxOrdering::Equal
+        } else if x1 > x2 {
+            ApproxOrdering::Greater
+        } else {
+            ApproxOrdering::Less
+        };
+    }
+    let threshold = threshold_approx(x1, x2, abs_tol, rel_tol);
     let dx = x1 - x2;
     if dx > threshold {
         ApproxOrdering::Greater
@@ -119,5 +128,42 @@ pub(crate) fn approx_order(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> Appr
         ApproxOrdering::Less
     } else {
         ApproxOrdering::Equal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approx_order_handles_nonfinite_and_finite_inputs() {
+        assert_eq!(
+            approx_order(f64::INFINITY, f64::INFINITY, 1e-9, 1e-9),
+            ApproxOrdering::Equal
+        );
+        assert_eq!(
+            approx_order(f64::NEG_INFINITY, f64::NEG_INFINITY, 1e-9, 1e-9),
+            ApproxOrdering::Equal
+        );
+        assert_eq!(
+            approx_order(f64::INFINITY, 0.0, 1e-9, 1e-9),
+            ApproxOrdering::Greater
+        );
+        assert_eq!(
+            approx_order(0.0, f64::INFINITY, 1e-9, 1e-9),
+            ApproxOrdering::Less
+        );
+        assert_eq!(
+            approx_order(f64::NAN, 0.0, 1e-9, 1e-9),
+            ApproxOrdering::Less
+        );
+        assert_eq!(
+            approx_order(1.0, 1.0 + 5e-10, 1e-9, 1e-9),
+            ApproxOrdering::Equal
+        );
+        assert_eq!(
+            approx_order(2.0, 1.0, 1e-9, 1e-9),
+            ApproxOrdering::Greater
+        );
     }
 }

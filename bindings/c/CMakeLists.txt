@@ -119,8 +119,7 @@ if(COPP_LINK_STATIC)
     elseif(APPLE)
         list(APPEND COPP_STATIC_PLATFORM_LINK_OPTIONS
             "SHELL:-framework CoreFoundation"
-            "SHELL:-framework Security"
-            "SHELL:-framework SystemConfiguration"
+            "LINKER:-dead_strip_dylibs"
         )
         list(APPEND COPP_STATIC_PLATFORM_LINK_LIBRARIES m)
     elseif(UNIX)
@@ -155,6 +154,10 @@ endfunction()
 
 function(add_copp_c_test target source)
     add_copp_c_executable(${target} ${source})
+    target_compile_options(${target} PRIVATE
+        $<$<C_COMPILER_ID:MSVC>:/UNDEBUG>
+        $<$<NOT:$<C_COMPILER_ID:MSVC>>:-UNDEBUG>
+    )
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
@@ -181,18 +184,19 @@ if(COPP_BUILD_TESTS)
     add_copp_c_test(test_topp3_lp tests/test_topp3_lp.c)
     add_copp_c_test(test_topp3_socp tests/test_topp3_socp.c)
     add_copp_c_test(test_copp3_socp tests/test_copp3_socp.c)
+    add_copp_c_test(test_scp tests/test_scp.c)
     add_copp_c_test(test_path_evaluation tests/test_path_evaluation.c)
     add_copp_c_test(test_path_fitting tests/test_path_fitting.c)
     add_copp_c_test(test_robot_raw_constraints tests/test_robot_raw_constraints.c)
 endif()
 
 if(COPP_BUILD_EXAMPLES)
-    add_copp_c_example(example_topp2_ra examples/topp2_ra.c)
-    add_copp_c_example(example_reach_set2 examples/reach_set2.c)
-    add_copp_c_example(example_copp2_socp examples/copp2_socp.c)
-    add_copp_c_example(example_topp3_lp examples/topp3_lp.c)
-    add_copp_c_example(example_topp3_socp examples/topp3_socp.c)
-    add_copp_c_example(example_copp3_socp examples/copp3_socp.c)
+    add_copp_c_example(example_topp2_ra examples/solvers/topp2_ra.c)
+    add_copp_c_example(example_reach_set2 examples/solvers/reach_set2.c)
+    add_copp_c_example(example_copp2_socp examples/solvers/copp2_socp.c)
+    add_copp_c_example(example_topp3_lp examples/solvers/topp3_lp.c)
+    add_copp_c_example(example_topp3_socp examples/solvers/topp3_socp.c)
+    add_copp_c_example(example_copp3_socp examples/solvers/copp3_socp.c)
 endif()
 
 if(COPP_INSTALL)
@@ -202,8 +206,11 @@ if(COPP_INSTALL)
     if(WIN32 AND NOT COPP_LINK_STATIC)
         install(FILES "${COPP_LIBRARY}"
                 DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-        install(FILES "${COPP_RUNTIME_DLL}"
+        install(PROGRAMS "${COPP_RUNTIME_DLL}"
                 DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    elseif(NOT COPP_LINK_STATIC)
+        install(PROGRAMS "${COPP_LIBRARY}"
+                DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     else()
         install(FILES "${COPP_LIBRARY}"
                 DESTINATION "${CMAKE_INSTALL_LIBDIR}")
@@ -231,16 +238,53 @@ if(COPP_INSTALL)
         set(COPP_CONFIG_STATIC_LINK_OPTIONS "")
     endif()
 
+    set(_copp_raw_arch "")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES _copp_osx_arch_count)
+        if(_copp_osx_arch_count EQUAL 1)
+            set(_copp_raw_arch "${CMAKE_OSX_ARCHITECTURES}")
+        endif()
+    elseif(CMAKE_GENERATOR_PLATFORM)
+        set(_copp_raw_arch "${CMAKE_GENERATOR_PLATFORM}")
+    elseif(CMAKE_VS_PLATFORM_NAME)
+        set(_copp_raw_arch "${CMAKE_VS_PLATFORM_NAME}")
+    elseif(CMAKE_C_COMPILER_TARGET)
+        string(REGEX MATCH "^[^-]+" _copp_raw_arch "${CMAKE_C_COMPILER_TARGET}")
+    elseif(CMAKE_CXX_COMPILER_TARGET)
+        string(REGEX MATCH "^[^-]+" _copp_raw_arch "${CMAKE_CXX_COMPILER_TARGET}")
+    elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID)
+        set(_copp_raw_arch "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+    elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+        set(_copp_raw_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+    else()
+        set(_copp_raw_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    string(TOLOWER "${_copp_raw_arch}" _copp_raw_arch_lower)
+    if(_copp_raw_arch_lower MATCHES "^(amd64|x86_64|x64|em64t)$")
+        set(COPP_CONFIG_TARGET_ARCH "x86_64")
+    elseif(_copp_raw_arch_lower MATCHES "^(arm64|aarch64)$")
+        set(COPP_CONFIG_TARGET_ARCH "aarch64")
+    elseif(_copp_raw_arch_lower MATCHES "^(i[3-6]86|x86|win32)$")
+        set(COPP_CONFIG_TARGET_ARCH "x86")
+    else()
+        set(COPP_CONFIG_TARGET_ARCH "${_copp_raw_arch_lower}")
+    endif()
+
     configure_package_config_file(
         "${CMAKE_CURRENT_LIST_DIR}/cmake/coppConfig.cmake.in"
         "${CMAKE_CURRENT_BINARY_DIR}/coppConfig.cmake"
         INSTALL_DESTINATION "${COPP_INSTALL_CMAKE_DIR}"
         PATH_VARS CMAKE_INSTALL_INCLUDEDIR CMAKE_INSTALL_LIBDIR CMAKE_INSTALL_BINDIR
     )
+    if(PROJECT_VERSION_MAJOR EQUAL 0)
+        set(_copp_version_compatibility SameMinorVersion)
+    else()
+        set(_copp_version_compatibility SameMajorVersion)
+    endif()
     write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/coppConfigVersion.cmake"
         VERSION "${PROJECT_VERSION}"
-        COMPATIBILITY SameMajorVersion
+        COMPATIBILITY ${_copp_version_compatibility}
     )
 
     install(FILES
@@ -271,7 +315,8 @@ if(COPP_BUILD_INSTALL_TESTS)
     )
     add_test(
         NAME test_find_package_copp_run
-        COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${COPP_INSTALL_TEST_BUILD_DIR}" --output-on-failure -C "$<CONFIG>"
+        COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -C "$<CONFIG>"
+        WORKING_DIRECTORY "${COPP_INSTALL_TEST_BUILD_DIR}"
     )
 
     set_tests_properties(test_find_package_copp_configure PROPERTIES DEPENDS test_install_copp_package)

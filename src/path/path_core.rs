@@ -1,4 +1,5 @@
-use crate::diag::PathError;
+use crate::diag::{PathError, check_alloc_bytes, try_reserve_vec};
+use crate::math::float::FloatMulAdd;
 use crate::path::OutOfRangeMode;
 use crate::path::autodiff::Jet3;
 use crate::path::smoothing::{SmoothedSpline, SmoothingConfig, SmoothingReport};
@@ -41,8 +42,8 @@ pub trait PathEvaluator2nd: Send + Sync {
     /// with temporary derivative buffers. Override this method if computing
     /// only `q` is substantially cheaper for the evaluator.
     fn evaluate_q(&self, s: &[f64], q: &mut [f64]) -> Result<(), PathError> {
-        let mut dq = vec![0.0; q.len()];
-        let mut ddq = vec![0.0; q.len()];
+        let mut dq = try_alloc_zeroed_f64(1, q.len())?;
+        let mut ddq = try_alloc_zeroed_f64(1, q.len())?;
         self.evaluate_up_to_2nd(s, q, &mut dq, &mut ddq)
     }
 
@@ -81,7 +82,8 @@ pub trait PathEvaluator3rd: PathEvaluator2nd {
     ) -> Result<(), PathError>;
 }
 
-/// Compatibility alias for third-order explicit path evaluators.
+/// Compatibility alias of [`PathEvaluator3rd`]; it will be deprecated in a
+/// future release.
 ///
 /// New code should prefer [`PathEvaluator2nd`] or [`PathEvaluator3rd`] to make
 /// the supported derivative order explicit.
@@ -91,8 +93,8 @@ impl<T: PathEvaluator3rd + ?Sized> PathEvaluator for T {}
 
 /// Output of path evaluation.
 ///
-/// `dq`, `ddq`, `dddq` are `None` when the evaluation did not request them
-/// (e.g. `evaluate_q` only fills `q`; `evaluate_up_to_2nd` fills `q/dq/ddq`).
+/// [`dq`](Self::dq), [`ddq`](Self::ddq), [`dddq`](Self::dddq) are `None` when the evaluation did not request them
+/// (e.g. [`evaluate_q`](Path::evaluate_q) only fills [`q`](Self::q); [`evaluate_up_to_2nd`](Path::evaluate_up_to_2nd) fills `q/dq/ddq`).
 #[derive(Debug)]
 pub struct PathDerivatives {
     /// Position samples with shape `(dim, s.len())`.
@@ -118,6 +120,8 @@ enum Order {
 /// Construct via [`Path::from_parametric`](crate::path::Path::from_parametric),
 /// [`Path::from_waypoints_interpolating`](crate::path::Path::from_waypoints_interpolating),
 /// [`Path::from_waypoints_fitting`](crate::path::Path::from_waypoints_fitting),
+/// [`Path::from_line_segment`](crate::path::Path::from_line_segment),
+/// [`Path::from_polyline_legs`](crate::path::Path::from_polyline_legs),
 /// [`Path::from_evaluator_2nd`](crate::path::Path::from_evaluator_2nd), or
 /// [`Path::from_evaluator_3rd`](crate::path::Path::from_evaluator_3rd), then
 /// query a batch of parameter values with the `evaluate_*` family of methods.
@@ -140,10 +144,21 @@ enum PathRepr {
     Spline(SplinePath),
     /// Tolerance-fitted selected axes plus waypoint interpolation of unselected axes.
     Smoothed(Box<SmoothedSpline>),
+    /// Exact straight-line segment with zero curvature and constant derivative.
+    Line(LinePath),
     /// User-provided path evaluator with explicit derivatives up to second order.
     Evaluator2nd(Arc<dyn PathEvaluator2nd>),
     /// User-provided path evaluator with explicit derivatives up to third order.
     Evaluator3rd(Arc<dyn PathEvaluator3rd>),
+}
+
+/// Exact linear path `q(s) = start + dq * (s - s_min)` over `[s_min, s_max]`.
+struct LinePath {
+    start: Vec<f64>,
+    end: Vec<f64>,
+    dq: Vec<f64>,
+    s_min: f64,
+    s_max: f64,
 }
 
 impl Path {
@@ -233,10 +248,15 @@ impl Path {
     ///
     /// # Errors
     ///
+    /// - [`PathError::InvalidDimension`](crate::diag::PathError::InvalidDimension) : `waypoints` has zero rows
+    /// - [`PathError::NotEnoughWaypoints`](crate::diag::PathError::NotEnoughWaypoints) : fewer than 2 columns
+    /// - [`PathError::NonFiniteWaypoint`](crate::diag::PathError::NonFiniteWaypoint) : non-finite coordinate
+    /// - [`PathError::DuplicateWaypoint`](crate::diag::PathError::DuplicateWaypoint) : consecutive identical columns
+    ///
     /// Returns [`PathError::Smoothing`](crate::diag::PathError::Smoothing) when:
     ///
-    /// - waypoint values, dimensions, axis indices, tolerances, or parameters
-    ///   violate their input contracts;
+    /// - axis indices, tolerances, parameters, or budgets violate their input
+    ///   contracts;
     /// - the selected-axis span count exceeds the configured segment budget;
     /// - the banded fit encounters an unsupported or non-finite numerical system;
     /// - refinement exhausts its pass budget or parameter resolution; or
@@ -326,7 +346,7 @@ impl Path {
     ///
     /// - `Some(report)` for a path successfully constructed by either
     ///   [`Path::from_waypoints_fitting`] or [`Path::from_waypoints_fitting_view`];
-    /// - `None` for analytic, strictly interpolated, and user-evaluator paths.
+    /// - `None` for a path built by any other constructor.
     ///
     /// [`SmoothingReport::max_errors`](crate::path::SmoothingReport::max_errors)
     /// contains Bernstein-derived whole-domain numerical bounds in physical input
@@ -381,7 +401,9 @@ impl Path {
     {
         validate_range(s_min, s_max)?;
 
-        let sample = q_fn(Jet3::constant((s_min + s_max) * 0.5));
+        let sample = {
+            q_fn(Jet3::constant(s_min + (s_max - s_min) * 0.5))
+        };
         if sample.is_empty() {
             return Err(PathError::InvalidDimension { dim: 0 });
         }
@@ -480,7 +502,9 @@ impl Path {
     ) -> Result<Self, PathError> {
         validate_range(s_min, s_max)?;
 
-        let dim = evaluator.dim();
+        let dim = {
+            evaluator.dim()
+        };
         if dim == 0 {
             return Err(PathError::InvalidDimension { dim });
         }
@@ -583,7 +607,9 @@ impl Path {
     ) -> Result<Self, PathError> {
         validate_range(s_min, s_max)?;
 
-        let dim = evaluator.dim();
+        let dim = {
+            evaluator.dim()
+        };
         if dim == 0 {
             return Err(PathError::InvalidDimension { dim });
         }
@@ -648,8 +674,12 @@ impl Path {
     /// # Errors
     /// - [`PathError::InvalidDimension`](crate::diag::PathError::InvalidDimension)   : `waypoints` has zero rows
     /// - [`PathError::NotEnoughWaypoints`](crate::diag::PathError::NotEnoughWaypoints) : fewer than 2 columns
-    /// - [`PathError::InvalidOrder`](crate::diag::PathError::InvalidOrder)       : `order < 3`
+    /// - [`PathError::NonFiniteWaypoint`](crate::diag::PathError::NonFiniteWaypoint)  : non-finite coordinate
+    /// - [`PathError::DuplicateWaypoint`](crate::diag::PathError::DuplicateWaypoint)  : consecutive identical columns
+    /// - [`PathError::InvalidOrder`](crate::diag::PathError::InvalidOrder)       : `order` is not an odd integer in `[3, MAX_SPLINE_ORDER]`
     /// - [`PathError::InvalidRange`](crate::diag::PathError::InvalidRange)       : invalid parameter range
+    /// - [`PathError::DimensionMismatch`](crate::diag::PathError::DimensionMismatch)  : wrong shape of a boundary derivative matrix
+    /// - [`PathError::EvaluatorError`](crate::diag::PathError::EvaluatorError)     : non-finite boundary derivative or spline coefficient
     /// - [`PathError::SingularSystem`](crate::diag::PathError::SingularSystem)     : spline system is singular (extremely rare)
     ///
     /// # Example
@@ -705,7 +735,9 @@ impl Path {
                 n: waypoints.ncols(),
             });
         }
-        if cfg.order < 3 {
+        if !(3..=super::spline::MAX_SPLINE_ORDER).contains(&cfg.order)
+            || cfg.order.is_multiple_of(2)
+        {
             return Err(PathError::InvalidOrder { order: cfg.order });
         }
         validate_range(cfg.s_min, cfg.s_max)?;
@@ -738,6 +770,169 @@ impl Path {
         Self::from_waypoints_interpolating_view(waypoints, cfg)
     }
 
+    /// Construct an exact straight-line path segment between `start` and `end`.
+    ///
+    /// On `[s_min, s_max]`, position interpolates linearly from `start` to
+    /// `end`, `dq` equals `(end - start) / (s_max - s_min)`, and `ddq` / `dddq`
+    /// are identically zero. Use this (or [`Path::from_polyline_legs`]) to
+    /// represent individual legs of a polyline when exact `C^0` corners or
+    /// 180-degree reversals must be preserved across a stop-and-go split.
+    ///
+    /// # Errors
+    /// - [`PathError::InvalidDimension`](crate::diag::PathError::InvalidDimension) : `start` is empty
+    /// - [`PathError::DimensionMismatch`](crate::diag::PathError::DimensionMismatch) : `start.len() != end.len()`
+    /// - [`PathError::NonFiniteWaypoint`](crate::diag::PathError::NonFiniteWaypoint) : `start` or `end` contains `NaN` or infinity
+    /// - [`PathError::InvalidRange`](crate::diag::PathError::InvalidRange) : `s_min >= s_max`, non-finite range, or derivative overflow
+    /// - [`PathError::DuplicateWaypoint`](crate::diag::PathError::DuplicateWaypoint) : `start == end`
+    pub fn from_line_segment(
+        start: &[f64],
+        end: &[f64],
+        s_min: f64,
+        s_max: f64,
+        out_of_range_mode: OutOfRangeMode,
+    ) -> Result<Self, PathError> {
+        let dim = start.len();
+        if dim == 0 {
+            return Err(PathError::InvalidDimension { dim });
+        }
+        if end.len() != dim {
+            return Err(PathError::DimensionMismatch);
+        }
+        for (row, &value) in start.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(PathError::NonFiniteWaypoint { row, col: 0, value });
+            }
+        }
+        for (row, &value) in end.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(PathError::NonFiniteWaypoint { row, col: 1, value });
+            }
+        }
+        validate_range(s_min, s_max)?;
+        if start == end {
+            return Err(PathError::DuplicateWaypoint { index: 0 });
+        }
+        let inv_ds = 1.0 / (s_max - s_min);
+        if !inv_ds.is_finite() || inv_ds <= 0.0 {
+            return Err(PathError::InvalidRange { s_min, s_max });
+        }
+        let mut dq = Vec::with_capacity(dim);
+        for (&a, &b) in start.iter().zip(end.iter()) {
+            let slope = (b - a) * inv_ds;
+            if !slope.is_finite() {
+                return Err(PathError::InvalidRange { s_min, s_max });
+            }
+            dq.push(slope);
+        }
+        if dq.iter().all(|&slope| slope == 0.0) {
+            return Err(PathError::InvalidRange { s_min, s_max });
+        }
+        Ok(Self {
+            dim,
+            s_min,
+            s_max,
+            out_of_range_mode,
+            repr: PathRepr::Line(LinePath {
+                start: start.to_vec(),
+                end: end.to_vec(),
+                dq,
+                s_min,
+                s_max,
+            }),
+        })
+    }
+
+    /// Split a `(dim, n_points)` waypoint polyline into exact straight-line leg paths.
+    ///
+    /// Each consecutive column pair `(p_k, p_{k+1})` becomes one [`Path`] over an
+    /// arc-length parameter interval `[s_k, s_{k+1}]` where `s_0 = 0` and
+    /// `s_{k+1} = s_k + ||p_{k+1} - p_k||_2`. Every leg has unit-norm velocity
+    /// `||dq/ds||_2 = 1` and zero higher derivatives, preserving exact corners
+    /// and 180-degree reversals when solved as separate stop-and-go segments.
+    ///
+    /// # Errors
+    /// - [`PathError::InvalidDimension`](crate::diag::PathError::InvalidDimension) : `waypoints` has zero rows
+    /// - [`PathError::NotEnoughWaypoints`](crate::diag::PathError::NotEnoughWaypoints) : fewer than 2 columns
+    /// - [`PathError::NonFiniteWaypoint`](crate::diag::PathError::NonFiniteWaypoint) : non-finite coordinate
+    /// - [`PathError::DuplicateWaypoint`](crate::diag::PathError::DuplicateWaypoint) : consecutive identical columns
+    /// - [`PathError::InvalidRange`](crate::diag::PathError::InvalidRange) : accumulated arc-length underflow/overflow
+    pub fn from_polyline_legs(waypoints: &DMatrix<f64>) -> Result<Vec<Self>, PathError> {
+        Self::from_polyline_legs_view(waypoints.as_view())
+    }
+
+    /// Borrowed-view companion to [`Path::from_polyline_legs`].
+    pub fn from_polyline_legs_view(waypoints: DMatrixView<'_, f64>) -> Result<Vec<Self>, PathError> {
+        let dim = waypoints.nrows();
+        let n_points = waypoints.ncols();
+        if dim == 0 {
+            return Err(PathError::InvalidDimension { dim });
+        }
+        if n_points < 2 {
+            return Err(PathError::NotEnoughWaypoints { n: n_points });
+        }
+        for col in 0..n_points {
+            for row in 0..dim {
+                let value = waypoints[(row, col)];
+                if !value.is_finite() {
+                    return Err(PathError::NonFiniteWaypoint { row, col, value });
+                }
+            }
+        }
+        let mut legs = Vec::with_capacity(n_points - 1);
+        let mut s_curr = 0.0_f64;
+        let mut start_buf = vec![0.0_f64; dim];
+        let mut end_buf = vec![0.0_f64; dim];
+        for k in 0..n_points - 1 {
+            let mut max_diff = 0.0_f64;
+            for row in 0..dim {
+                let a = waypoints[(row, k)];
+                let b = waypoints[(row, k + 1)];
+                start_buf[row] = a;
+                end_buf[row] = b;
+                max_diff = max_diff.max((b - a).abs());
+            }
+            if start_buf == end_buf {
+                return Err(PathError::DuplicateWaypoint { index: k });
+            }
+            let seg_len = if max_diff > 0.0 && max_diff.is_finite() {
+                let inv_max = 1.0 / max_diff;
+                let sum2: f64 = start_buf
+                    .iter()
+                    .zip(&end_buf)
+                    .map(|(&a, &b)| {
+                        let d = (b - a) * inv_max;
+                        d * d
+                    })
+                    .sum();
+                max_diff * sum2.sqrt()
+            } else {
+                0.0
+            };
+            if !seg_len.is_finite() || seg_len <= 0.0 {
+                return Err(PathError::InvalidRange {
+                    s_min: s_curr,
+                    s_max: s_curr,
+                });
+            }
+            let s_next = s_curr + seg_len;
+            if !s_next.is_finite() || s_next <= s_curr {
+                return Err(PathError::InvalidRange {
+                    s_min: s_curr,
+                    s_max: s_next,
+                });
+            }
+            legs.push(Self::from_line_segment(
+                &start_buf,
+                &end_buf,
+                s_curr,
+                s_next,
+                OutOfRangeMode::Error,
+            )?);
+            s_curr = s_next;
+        }
+        Ok(legs)
+    }
+
     /// Returns the spatial dimension (number of joints) of the path.
     #[inline(always)]
     pub fn dim(&self) -> usize {
@@ -760,7 +955,7 @@ impl Path {
     /// `q` has shape `(dim, N)`.
     ///
     /// # Errors
-    /// - [`PathError::OutOfRangeS`] : a query value is out of range (only in `Error` mode)
+    /// - [`PathError::OutOfRangeS`] : a query value is out of range (only in [`Error`](crate::path::OutOfRangeMode::Error) mode)
     pub fn evaluate_q(&self, s: &[f64]) -> Result<PathDerivatives, PathError> {
         self.evaluate_impl(s, Order::Zero)
     }
@@ -795,7 +990,7 @@ impl Path {
     /// The example below evaluates an analytic path up to jerk using automatic
     /// differentiation.
     ///
-    /// ```rust, no_run
+    /// ```rust
     /// use copp::path::{Path, sin, cos};
     /// use copp::path::autodiff::Jet3;
     ///
@@ -810,7 +1005,7 @@ impl Path {
     /// let dq   = out.dq.as_ref().unwrap();
     /// let dddq = out.dddq.as_ref().unwrap();
     /// // dim 0 is sin(s); its first derivative is cos(s)
-    /// assert!((dq[(0, 0)] - 1.0_f64.cos()).abs() < 1e-10);
+    /// assert!((dq[(0, 0)] - 0.0_f64.cos()).abs() < 1e-10);
     /// // dim 1 is cos(s); its third derivative is sin(s)
     /// assert!((dddq[(1, 0)] - 0.0_f64.sin()).abs() < 1e-10);
     /// ```
@@ -826,11 +1021,31 @@ impl Path {
         let n = s.len();
         let dim = self.dim;
 
-        // Allocate output buffers; skip higher-order buffers when not needed.
-        let mut q = vec![0.0f64; dim * n];
-        let mut dq = (order != Order::Zero).then(|| vec![0.0f64; dim * n]);
-        let mut ddq = (order != Order::Zero).then(|| vec![0.0f64; dim * n]);
-        let mut dddq = (order == Order::Three).then(|| vec![0.0f64; dim * n]);
+        // Check the total size of the output buffers before allocating the first one.
+        let num_buffers = match order {
+            Order::Zero => 1,
+            Order::Two => 3,
+            Order::Three => 4,
+        };
+        check_eval_buffers(num_buffers, dim, n)?;
+
+        // Allocate output buffers with overflow and OOM guards; skip higher-order buffers when not needed.
+        let mut q = try_alloc_zeroed_f64(dim, n)?;
+        let mut dq = if order == Order::Zero {
+            None
+        } else {
+            Some(try_alloc_zeroed_f64(dim, n)?)
+        };
+        let mut ddq = if order == Order::Zero {
+            None
+        } else {
+            Some(try_alloc_zeroed_f64(dim, n)?)
+        };
+        let mut dddq = if order == Order::Three {
+            Some(try_alloc_zeroed_f64(dim, n)?)
+        } else {
+            None
+        };
 
         match &self.repr {
             PathRepr::Parametric(eval_fn) => {
@@ -849,14 +1064,6 @@ impl Path {
                 // clamp each public parameter first; `SmoothedSpline::evaluate`
                 // then normalizes it and applies derivative chain-rule scaling.
                 for (j, &value) in s.iter().enumerate() {
-                    if !value.is_finite() {
-                        return Err(PathError::OutOfRangeS {
-                            s_min: self.s_min,
-                            s_max: self.s_max,
-                            index: j,
-                            value,
-                        });
-                    }
                     let x = self.validate_s(value, j)?;
                     let range = j * dim..(j + 1) * dim;
                     spline.evaluate(
@@ -865,8 +1072,11 @@ impl Path {
                         dq.as_mut().map(|v| &mut v[range.clone()]),
                         ddq.as_mut().map(|v| &mut v[range.clone()]),
                         dddq.as_mut().map(|v| &mut v[range]),
-                    );
+                    )?;
                 }
+            }
+            PathRepr::Line(line) => {
+                eval_line(line, self, dim, (s, &mut q, &mut dq, &mut ddq, &mut dddq))?;
             }
             PathRepr::Evaluator2nd(evaluator) => {
                 eval_evaluator_2nd(
@@ -896,6 +1106,16 @@ impl Path {
 
     #[inline(always)]
     fn validate_s(&self, s: f64, index: usize) -> Result<f64, PathError> {
+        if s.is_nan()
+            || (matches!(self.out_of_range_mode, OutOfRangeMode::Error) && !s.is_finite())
+        {
+            return Err(PathError::OutOfRangeS {
+                s_min: self.s_min,
+                s_max: self.s_max,
+                index,
+                value: s,
+            });
+        }
         match self.out_of_range_mode {
             OutOfRangeMode::Error => {
                 if s < self.s_min - EPS_RANGE || s > self.s_max + EPS_RANGE {
@@ -924,10 +1144,47 @@ type EvalInput<'a> = (
     &'a mut Option<Vec<f64>>, // dddq
 );
 
+type DerivCols<'a> = (
+    Option<&'a mut [f64]>,
+    Option<&'a mut [f64]>,
+    Option<&'a mut [f64]>,
+);
+
+#[inline]
+fn eval_parametric_sample(
+    eval_fn: &ParametricFn,
+    path: &Path,
+    dim: usize,
+    (j, s_raw): (usize, f64),
+    q_col: &mut [f64],
+    (mut dq_col, mut ddq_col, mut dddq_col): DerivCols<'_>,
+) -> Result<(), PathError> {
+    let s_curr = path.validate_s(s_raw, j)?;
+    let vals = {
+        eval_fn(Jet3::seed(s_curr))
+    };
+    if vals.len() != dim {
+        return Err(PathError::DimensionMismatch);
+    }
+    for (i, jet) in vals.iter().enumerate() {
+        q_col[i] = jet.v;
+        if let Some(ref mut b) = dq_col {
+            b[i] = jet.d1;
+        }
+        if let Some(ref mut b) = ddq_col {
+            b[i] = jet.d2;
+        }
+        if let Some(ref mut b) = dddq_col {
+            b[i] = jet.d3;
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate a parametric path into pre-allocated column-major buffers.
 ///
-/// Per-column parallelism via Rayon: validate + AD-evaluate + write in one pass.
-/// No intermediate `Vec<Vec<Jet3>>` allocation; results go directly into output buffers.
+/// Uses per-column parallelism above threshold once worker safety checks pass,
+/// with zero intermediate `Vec<Vec<Jet3>>` allocation.
 fn eval_parametric(
     eval_fn: &ParametricFn,
     path: &Path,
@@ -937,53 +1194,63 @@ fn eval_parametric(
     let (s_values, q, dq, ddq, dddq) = input_eval;
     let n = s_values.len();
 
-    // Chunk each output buffer by `dim` so column j maps to slice [j*dim .. (j+1)*dim].
-    // When a derivative level is not requested (`None`), we still need an
-    // `IndexedParallelIterator` of the same length for `zip`; a Vec<None> is the
-    // simplest way to satisfy Rayon's type constraints here.
-    let dq_chunks: Vec<Option<&mut [f64]>> = dq.as_deref_mut().map_or_else(
-        || (0..n).map(|_| None).collect(),
-        |v| v.chunks_mut(dim).map(Some).collect(),
-    );
-    let ddq_chunks: Vec<Option<&mut [f64]>> = ddq.as_deref_mut().map_or_else(
-        || (0..n).map(|_| None).collect(),
-        |v| v.chunks_mut(dim).map(Some).collect(),
-    );
-    let dddq_chunks: Vec<Option<&mut [f64]>> = dddq.as_deref_mut().map_or_else(
-        || (0..n).map(|_| None).collect(),
-        |v| v.chunks_mut(dim).map(Some).collect(),
-    );
+    crate::runtime::run_parallel_if_safe(
+        (q, dq.as_deref_mut(), ddq.as_deref_mut(), dddq.as_deref_mut()),
+        n,
+        64,
+        |(q_buf, mut dq_opt, mut ddq_opt, mut dddq_opt)| {
+            for (j, (&s_raw, q_col)) in s_values.iter().zip(q_buf.chunks_mut(dim)).enumerate() {
+                let offset = j * dim;
+                let end = offset + dim;
+                eval_parametric_sample(
+                    eval_fn,
+                    path,
+                    dim,
+                    (j, s_raw),
+                    q_col,
+                    (
+                        dq_opt.as_deref_mut().map(|v| &mut v[offset..end]),
+                        ddq_opt.as_deref_mut().map(|v| &mut v[offset..end]),
+                        dddq_opt.as_deref_mut().map(|v| &mut v[offset..end]),
+                    ),
+                )?;
+            }
+            Ok(())
+        },
+        |(q_buf, dq_opt, ddq_opt, dddq_opt)| {
+            let dq_chunks: Vec<Option<&mut [f64]>> = dq_opt.map_or_else(
+                || (0..n).map(|_| None).collect(),
+                |v| v.chunks_mut(dim).map(Some).collect(),
+            );
+            let ddq_chunks: Vec<Option<&mut [f64]>> = ddq_opt.map_or_else(
+                || (0..n).map(|_| None).collect(),
+                |v| v.chunks_mut(dim).map(Some).collect(),
+            );
+            let dddq_chunks: Vec<Option<&mut [f64]>> = dddq_opt.map_or_else(
+                || (0..n).map(|_| None).collect(),
+                |v| v.chunks_mut(dim).map(Some).collect(),
+            );
 
-    s_values
-        .par_iter()
-        .enumerate()
-        .zip(q.par_chunks_mut(dim))
-        .zip(dq_chunks.into_par_iter())
-        .zip(ddq_chunks.into_par_iter())
-        .zip(dddq_chunks.into_par_iter())
-        .map(
-            |(((((j, &s_raw), q_col), mut dq_col), mut ddq_col), mut dddq_col)| {
-                let s_curr = path.validate_s(s_raw, j)?;
-                let vals = eval_fn(Jet3::seed(s_curr));
-                if vals.len() != dim {
-                    return Err(PathError::DimensionMismatch);
-                }
-                for (i, jet) in vals.iter().enumerate() {
-                    q_col[i] = jet.v;
-                    if let Some(ref mut b) = dq_col {
-                        b[i] = jet.d1;
-                    }
-                    if let Some(ref mut b) = ddq_col {
-                        b[i] = jet.d2;
-                    }
-                    if let Some(ref mut b) = dddq_col {
-                        b[i] = jet.d3;
-                    }
-                }
-                Ok(())
-            },
-        )
-        .collect()
+            s_values
+                .par_iter()
+                .enumerate()
+                .zip(q_buf.par_chunks_mut(dim))
+                .zip(dq_chunks.into_par_iter())
+                .zip(ddq_chunks.into_par_iter())
+                .zip(dddq_chunks.into_par_iter())
+                .map(|((((pair, q_col), dq_col), ddq_col), dddq_col)| {
+                    eval_parametric_sample(
+                        eval_fn,
+                        path,
+                        dim,
+                        (pair.0, *pair.1),
+                        q_col,
+                        (dq_col, ddq_col, dddq_col),
+                    )
+                })
+                .collect()
+        },
+    )
 }
 
 /// Evaluate spline representation into pre-allocated column-major buffers.
@@ -1000,69 +1267,156 @@ fn eval_spline(
     input_eval: EvalInput,
 ) -> Result<(), PathError> {
     let (s_values, q, dq, ddq, dddq) = input_eval;
+    let work_items = s_values.len().saturating_mul(dim);
     match (dq.as_deref_mut(), ddq.as_deref_mut(), dddq.as_deref_mut()) {
         // ── Order::Zero: q only ───────────────────────────────────────────
-        (None, None, None) => s_values
-            .par_iter()
-            .enumerate()
-            .zip(q.par_chunks_mut(dim))
-            .map(|((j, &s_raw), q_col)| -> Result<(), PathError> {
-                let s_curr = path.validate_s(s_raw, j)?;
-                // eval_at::<0> only writes q_col; the derivative slices are never
-                // accessed, so zero-length arrays satisfy the borrow checker.
-                let (mut no_dq, mut no_ddq, mut no_dddq): ([f64; 0], [f64; 0], [f64; 0]) =
-                    ([], [], []);
-                spline.eval_at::<0>(s_curr, dim, q_col, &mut no_dq, &mut no_ddq, &mut no_dddq);
+        (None, None, None) => crate::runtime::run_parallel_if_safe(
+            q,
+            work_items,
+            4096,
+            |q_buf| {
+                for (j, (&s_raw, q_col)) in s_values.iter().zip(q_buf.chunks_mut(dim)).enumerate() {
+                    let s_curr = path.validate_s(s_raw, j)?;
+                    let (mut no_dq, mut no_ddq, mut no_dddq): ([f64; 0], [f64; 0], [f64; 0]) =
+                        ([], [], []);
+                    spline.eval_at::<0>(s_curr, dim, q_col, &mut no_dq, &mut no_ddq, &mut no_dddq);
+                }
                 Ok(())
-            })
-            .collect(),
+            },
+            |q_buf| {
+                s_values
+                    .par_iter()
+                    .enumerate()
+                    .zip(q_buf.par_chunks_mut(dim))
+                    .map(|((j, &s_raw), q_col)| -> Result<(), PathError> {
+                        let s_curr = path.validate_s(s_raw, j)?;
+                        let (mut no_dq, mut no_ddq, mut no_dddq): ([f64; 0], [f64; 0], [f64; 0]) =
+                            ([], [], []);
+                        spline.eval_at::<0>(
+                            s_curr,
+                            dim,
+                            q_col,
+                            &mut no_dq,
+                            &mut no_ddq,
+                            &mut no_dddq,
+                        );
+                        Ok(())
+                    })
+                    .collect()
+            },
+        ),
         // ── Order::Two: q, dq, ddq ────────────────────────────────────────
-        (Some(dq_buf), Some(ddq_buf), None) => {
-            let dq_chunks: Vec<&mut [f64]> = dq_buf.chunks_mut(dim).collect();
-            let ddq_chunks: Vec<&mut [f64]> = ddq_buf.chunks_mut(dim).collect();
-            s_values
-                .par_iter()
-                .enumerate()
-                .zip(q.par_chunks_mut(dim))
-                .zip(dq_chunks.into_par_iter())
-                .zip(ddq_chunks.into_par_iter())
-                .map(
-                    |((((j, &s_raw), q_col), dq_col), ddq_col)| -> Result<(), PathError> {
-                        let s_curr = path.validate_s(s_raw, j)?;
-                        let mut s4 = [];
-                        spline.eval_at::<2>(s_curr, dim, q_col, dq_col, ddq_col, &mut s4);
-                        Ok(())
-                    },
-                )
-                .collect()
-        }
+        (Some(dq_buf), Some(ddq_buf), None) => crate::runtime::run_parallel_if_safe(
+            (q, dq_buf, ddq_buf),
+            work_items,
+            4096,
+            |(q_buf, dq_buf, ddq_buf)| {
+                let mut s4 = [];
+                for (((j, &s_raw), q_col), (dq_col, ddq_col)) in s_values
+                    .iter()
+                    .enumerate()
+                    .zip(q_buf.chunks_mut(dim))
+                    .zip(dq_buf.chunks_mut(dim).zip(ddq_buf.chunks_mut(dim)))
+                {
+                    let s_curr = path.validate_s(s_raw, j)?;
+                    spline.eval_at::<2>(s_curr, dim, q_col, dq_col, ddq_col, &mut s4);
+                }
+                Ok(())
+            },
+            |(q_buf, dq_buf, ddq_buf)| {
+                let dq_chunks: Vec<&mut [f64]> = dq_buf.chunks_mut(dim).collect();
+                let ddq_chunks: Vec<&mut [f64]> = ddq_buf.chunks_mut(dim).collect();
+                s_values
+                    .par_iter()
+                    .enumerate()
+                    .zip(q_buf.par_chunks_mut(dim))
+                    .zip(dq_chunks.into_par_iter())
+                    .zip(ddq_chunks.into_par_iter())
+                    .map(
+                        |((((j, &s_raw), q_col), dq_col), ddq_col)| -> Result<(), PathError> {
+                            let s_curr = path.validate_s(s_raw, j)?;
+                            let mut s4 = [];
+                            spline.eval_at::<2>(s_curr, dim, q_col, dq_col, ddq_col, &mut s4);
+                            Ok(())
+                        },
+                    )
+                    .collect()
+            },
+        ),
         // ── Order::Three: q, dq, ddq, dddq ───────────────────────────────
-        (Some(dq_buf), Some(ddq_buf), Some(dddq_buf)) => {
-            let dq_chunks: Vec<&mut [f64]> = dq_buf.chunks_mut(dim).collect();
-            let ddq_chunks: Vec<&mut [f64]> = ddq_buf.chunks_mut(dim).collect();
-            let dddq_chunks: Vec<&mut [f64]> = dddq_buf.chunks_mut(dim).collect();
-            s_values
-                .par_iter()
-                .enumerate()
-                .zip(q.par_chunks_mut(dim))
-                .zip(dq_chunks.into_par_iter())
-                .zip(ddq_chunks.into_par_iter())
-                .zip(dddq_chunks.into_par_iter())
-                .map(
-                    |(((((j, &s_raw), q_col), dq_col), ddq_col), dddq_col)| -> Result<(), PathError> {
-                        let s_curr = path.validate_s(s_raw, j)?;
-                        spline.eval_at::<3>(s_curr, dim, q_col, dq_col, ddq_col, dddq_col);
-                        Ok(())
-                    },
-                )
-                .collect()
-        }
+        (Some(dq_buf), Some(ddq_buf), Some(dddq_buf)) => crate::runtime::run_parallel_if_safe(
+            (q, dq_buf, ddq_buf, dddq_buf),
+            work_items,
+            4096,
+            |(q_buf, dq_buf, ddq_buf, dddq_buf)| {
+                for ((((j, &s_raw), q_col), dq_col), (ddq_col, dddq_col)) in s_values
+                    .iter()
+                    .enumerate()
+                    .zip(q_buf.chunks_mut(dim))
+                    .zip(dq_buf.chunks_mut(dim))
+                    .zip(ddq_buf.chunks_mut(dim).zip(dddq_buf.chunks_mut(dim)))
+                {
+                    let s_curr = path.validate_s(s_raw, j)?;
+                    spline.eval_at::<3>(s_curr, dim, q_col, dq_col, ddq_col, dddq_col);
+                }
+                Ok(())
+            },
+            |(q_buf, dq_buf, ddq_buf, dddq_buf)| {
+                let dq_chunks: Vec<&mut [f64]> = dq_buf.chunks_mut(dim).collect();
+                let ddq_chunks: Vec<&mut [f64]> = ddq_buf.chunks_mut(dim).collect();
+                let dddq_chunks: Vec<&mut [f64]> = dddq_buf.chunks_mut(dim).collect();
+                s_values
+                    .par_iter()
+                    .enumerate()
+                    .zip(q_buf.par_chunks_mut(dim))
+                    .zip(dq_chunks.into_par_iter())
+                    .zip(ddq_chunks.into_par_iter())
+                    .zip(dddq_chunks.into_par_iter())
+                    .map(
+                        |(((((j, &s_raw), q_col), dq_col), ddq_col), dddq_col)| -> Result<(), PathError> {
+                            let s_curr = path.validate_s(s_raw, j)?;
+                            spline.eval_at::<3>(s_curr, dim, q_col, dq_col, ddq_col, dddq_col);
+                            Ok(())
+                        },
+                    )
+                    .collect()
+            },
+        ),
         // Unreachable: evaluate_impl only produces the three patterns above.
         _ => unreachable!("unexpected dq/ddq/dddq combination"),
     }
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+/// Evaluate an exact straight-line segment into column-major buffers.
+fn eval_line(
+    line: &LinePath,
+    path: &Path,
+    dim: usize,
+    input_eval: EvalInput,
+) -> Result<(), PathError> {
+    let (s_values, q, dq, _ddq, _dddq) = input_eval;
+    for (j, &s_raw) in s_values.iter().enumerate() {
+        let s_curr = path.validate_s(s_raw, j)?;
+        let offset = j * dim;
+        let q_col = &mut q[offset..offset + dim];
+        if s_curr <= line.s_min {
+            q_col.copy_from_slice(&line.start);
+        } else if s_curr >= line.s_max {
+            q_col.copy_from_slice(&line.end);
+        } else {
+            let dx = s_curr - line.s_min;
+            for (q_dst, (&slope, &q0)) in q_col.iter_mut().zip(line.dq.iter().zip(&line.start)) {
+                *q_dst = slope.madd(dx, q0);
+            }
+        }
+        if let Some(dq_buf) = dq.as_deref_mut() {
+            dq_buf[offset..offset + dim].copy_from_slice(&line.dq);
+        }
+    }
+    Ok(())
+}
 
 /// Evaluate a user-provided second-order explicit-derivative evaluator.
 ///
@@ -1076,11 +1430,7 @@ fn eval_evaluator_2nd(
     input_eval: EvalInput,
 ) -> Result<(), PathError> {
     let (s_values, q, dq, ddq, dddq) = input_eval;
-    let s_valid = s_values
-        .iter()
-        .enumerate()
-        .map(|(j, &s)| path.validate_s(s, j))
-        .collect::<Result<Vec<_>, _>>()?;
+    let s_valid = validate_s_batch(path, s_values)?;
 
     if evaluator.dim() != dim {
         return Err(PathError::DimensionMismatch);
@@ -1112,11 +1462,7 @@ fn eval_evaluator_3rd(
     input_eval: EvalInput,
 ) -> Result<(), PathError> {
     let (s_values, q, dq, ddq, dddq) = input_eval;
-    let s_valid = s_values
-        .iter()
-        .enumerate()
-        .map(|(j, &s)| path.validate_s(s, j))
-        .collect::<Result<Vec<_>, _>>()?;
+    let s_valid = validate_s_batch(path, s_values)?;
 
     if evaluator.dim() != dim {
         return Err(PathError::DimensionMismatch);
@@ -1135,8 +1481,50 @@ fn eval_evaluator_3rd(
     }
 }
 
-fn validate_range(s_min: f64, s_max: f64) -> Result<(), PathError> {
-    if !s_min.is_finite() || !s_max.is_finite() || s_max <= s_min {
+// Error for path evaluation buffers of `dim * n` values that cannot be allocated.
+fn eval_buffer_error(dim: usize, n: usize, reason: String) -> PathError {
+    PathError::EvaluatorError {
+        message: format!("cannot allocate path evaluation buffers (dim={dim}, n={n}): {reason}"),
+    }
+}
+
+// Check the total size of `num_buffers` buffers of `dim * n` values each.
+fn check_eval_buffers(num_buffers: usize, dim: usize, n: usize) -> Result<(), PathError> {
+    let bytes = dim
+        .checked_mul(n)
+        .and_then(|len| len.checked_mul(num_buffers * std::mem::size_of::<f64>()));
+    check_alloc_bytes(bytes).map_err(|reason| eval_buffer_error(dim, n, reason))
+}
+
+fn try_alloc_zeroed_f64(dim: usize, n: usize) -> Result<Vec<f64>, PathError> {
+    check_eval_buffers(1, dim, n)?;
+    // The check above rejects an overflow of this product.
+    let len = dim * n;
+    let mut buf = try_reserve_vec(len).map_err(|reason| eval_buffer_error(dim, n, reason))?;
+    buf.resize(len, 0.0);
+    Ok(buf)
+}
+
+fn validate_s_batch(path: &Path, s_values: &[f64]) -> Result<Vec<f64>, PathError> {
+    let mut s_valid =
+        try_reserve_vec(s_values.len()).map_err(|reason| PathError::EvaluatorError {
+            message: format!(
+                "cannot allocate the buffer for {} path parameters: {reason}",
+                s_values.len()
+            ),
+        })?;
+    for (j, &s) in s_values.iter().enumerate() {
+        s_valid.push(path.validate_s(s, j)?);
+    }
+    Ok(s_valid)
+}
+
+pub(crate) fn validate_range(s_min: f64, s_max: f64) -> Result<(), PathError> {
+    if !s_min.is_finite()
+        || !s_max.is_finite()
+        || s_max <= s_min
+        || !(s_max - s_min).is_finite()
+    {
         return Err(PathError::InvalidRange { s_min, s_max });
     }
     Ok(())
@@ -1531,7 +1919,7 @@ mod tests {
             black_box(out.q[(0, 0)]);
         }
         let tc_eval_param = start.elapsed().as_secs_f64() * 1e3 / n_repeat as f64;
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[bench][parametric][dim=6] build={tc_build_param:.3} ms eval={tc_eval_param:.3} ms (N={n_eval})"
         );
@@ -1551,7 +1939,7 @@ mod tests {
             }
             let tc_eval = start.elapsed().as_secs_f64() * 1e3 / n_repeat as f64;
 
-            crate::verbosity_log!(
+            crate::diag::copp_log!(
                 crate::diag::Verbosity::Summary,
                 "[bench][spline][dim=6][n_pts={n_pts}] build={tc_build:.3} ms eval={tc_eval:.3} ms"
             );
@@ -1681,5 +2069,99 @@ mod tests {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), v| {
                 (mn.min(v), mx.max(v))
             })
+    }
+
+    #[test]
+    fn evaluate_impl_guards_against_overflow_and_huge_allocation_without_aborting() {
+        struct HugeDimEvaluator {
+            reported_dim: usize,
+        }
+
+        impl PathEvaluator2nd for HugeDimEvaluator {
+            fn dim(&self) -> usize {
+                self.reported_dim
+            }
+
+            fn evaluate_up_to_2nd(
+                &self,
+                _s: &[f64],
+                _q: &mut [f64],
+                _dq: &mut [f64],
+                _ddq: &mut [f64],
+            ) -> Result<(), PathError> {
+                Ok(())
+            }
+        }
+
+        // 1. `dim * n` integer overflow (`checked_mul` returns `None`).
+        let overflow_path = PathModel::from_evaluator_2nd(
+            HugeDimEvaluator {
+                reported_dim: (usize::MAX / 2) + 2,
+            },
+            0.0,
+            1.0,
+        )
+        .unwrap();
+        let err_ovf = overflow_path.evaluate_q(&[0.0, 1.0]).unwrap_err();
+        assert!(matches!(err_ovf, PathError::EvaluatorError { .. }));
+
+        // 2. Capacity exceeding `isize::MAX` bytes.
+        let unallocatable_dim = (isize::MAX as usize) / std::mem::size_of::<f64>() + 16;
+        let oom_path = PathModel::from_evaluator_2nd(
+            HugeDimEvaluator {
+                reported_dim: unallocatable_dim,
+            },
+            0.0,
+            1.0,
+        )
+        .unwrap();
+        let err_oom = oom_path.evaluate_q(&[0.5]).unwrap_err();
+        assert!(matches!(err_oom, PathError::EvaluatorError { .. }));
+
+        // 3. Buffers that fit one by one but not together.
+        let limit = crate::diag::MAX_ALLOC_BYTES;
+        let dim = limit / std::mem::size_of::<f64>() / 2;
+        let total_path =
+            PathModel::from_evaluator_2nd(HugeDimEvaluator { reported_dim: dim }, 0.0, 1.0)
+                .unwrap();
+        let message = total_path
+            .evaluate_up_to_2nd(&[0.5])
+            .unwrap_err()
+            .to_string();
+        let requested = 3 * dim * std::mem::size_of::<f64>();
+        assert!(message.contains(&format!("requested {requested} bytes")));
+        assert!(message.contains(&format!("limit of {limit} bytes")));
+    }
+
+    #[test]
+    fn line_segment_and_polyline_legs_preserve_corners_and_reject_duplicates() {
+        let corner = DMatrix::from_row_slice(2, 3, &[0.0, 3.0, 3.0, 0.0, 0.0, 4.0]);
+        let legs = PathModel::from_polyline_legs(&corner).unwrap();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].s_range(), (0.0, 3.0));
+        assert_eq!(legs[1].s_range(), (3.0, 7.0));
+        let eval0 = legs[0].evaluate_up_to_3rd(&[0.0, 1.5, 3.0]).unwrap();
+        let eval1 = legs[1].evaluate_up_to_3rd(&[3.0, 5.0, 7.0]).unwrap();
+        assert_eq!(eval0.q.column(2), eval1.q.column(0));
+        assert!((eval0.dq.as_ref().unwrap().column(1).norm() - 1.0).abs() < 1e-12);
+        assert!((eval1.dq.as_ref().unwrap().column(1).norm() - 1.0).abs() < 1e-12);
+        assert!(eval0.ddq.as_ref().unwrap().iter().all(|v| *v == 0.0));
+        assert!(eval1.dddq.as_ref().unwrap().iter().all(|v| *v == 0.0));
+
+        let dup = DMatrix::from_row_slice(2, 3, &[0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        assert!(matches!(
+            PathModel::from_polyline_legs(&dup),
+            Err(PathError::DuplicateWaypoint { index: 1 })
+        ));
+        assert!(matches!(
+            PathModel::from_line_segment(
+                &[1.0, 2.0],
+                &[1.0, 2.0],
+                0.0,
+                1.0,
+                crate::path::OutOfRangeMode::Error
+            ),
+            Err(PathError::DuplicateWaypoint { index: 0 })
+        ));
     }
 }

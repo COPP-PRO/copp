@@ -65,6 +65,10 @@ classdef Options
             end
         end
 
+        function obj = set.verbosity(obj, value)
+            obj.verbosity = copp.internal.normalize_verbosity(value);
+        end
+
         function values = native_descriptor(obj)
             %NATIVE_DESCRIPTOR Return options payload in C ABI field order.
             settings_values = obj.clarabel_settings.native_descriptor();

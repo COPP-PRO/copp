@@ -5,10 +5,11 @@
 //! the duration of one Rust solver call.
 
 use crate::copp::CoppObjective;
-use numpy::{PyArray1, PyReadonlyArray1};
+use crate::ffi::python::array::array_like_to_vec_f64 as array_like_to_vec;
+use numpy::PyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyDict};
+use pyo3::types::{PyAnyMethods, PyDict, PyTuple};
 
 /// Register objective-related classes on the native [`PyModule`].
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -16,8 +17,32 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLinearObjective>()?;
     m.add_class::<PyThermalEnergyObjective>()?;
     m.add_class::<PyTotalVariationTorqueObjective>()?;
+    m.add_wrapped(pyo3::wrap_pymodule!(objective_doc))?;
     Ok(())
 }
+
+// The docstring of the Python module `copp_py.objective`, which takes it
+// from `_native._doc_objective`: written here, next to its classes, it has a
+// Chinese translation like every other docstring. A submodule exports no
+// initialization symbol of its own.
+/// Objective constructors for COPP solvers.
+///
+/// Use as ``copp.objective.Time(...)`` after ``import copp_py as copp``.
+///
+/// TOPP solvers minimize traversal time directly. COPP solvers accept one
+/// objective or a list of objective descriptors and optimize their weighted sum.
+/// The built-in descriptors are:
+///
+/// - ``Time(weight)`` for traversal-time cost.
+/// - ``ThermalEnergy(weight, normalize)`` for torque-energy style cost.
+/// - ``TotalVariationTorque(weight, normalize)`` for torque variation.
+/// - ``Linear(weight, alpha, beta)`` for direct coefficients on profile variables.
+///
+/// For second-order COPP, ``alpha`` is node-based and ``beta`` is interval-based.
+/// For third-order COPP, both arrays are node-based. Solver-side validation checks
+/// the active length contract.
+#[pymodule(submodule, name = "_doc_objective")]
+mod objective_doc {}
 
 /// Python-owned objective descriptor used internally by COPP solver wrappers.
 #[derive(Clone)]
@@ -33,7 +58,7 @@ pub(crate) enum OwnedObjective {
         weight: f64,
         /// Node-based coefficient for `a`.
         alpha: Vec<f64>,
-        /// Segment- or node-based coefficient for `b`.
+        /// Interval- or node-based coefficient for `b`.
         beta: Vec<f64>,
     },
     /// Thermal-energy objective.
@@ -70,9 +95,52 @@ impl OwnedObjective {
             }
         }
     }
+
+    /// A new Python objective object with the same data.
+    fn to_python(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(match self.clone() {
+            Self::Time { weight } => Py::new(py, PyTimeObjective { weight })?.into_any(),
+            Self::Linear {
+                weight,
+                alpha,
+                beta,
+            } => Py::new(
+                py,
+                PyLinearObjective {
+                    weight,
+                    alpha,
+                    beta,
+                },
+            )?
+            .into_any(),
+            Self::ThermalEnergy { weight, normalize } => {
+                Py::new(py, PyThermalEnergyObjective { weight, normalize })?.into_any()
+            }
+            Self::TotalVariationTorque { weight, normalize } => {
+                Py::new(py, PyTotalVariationTorqueObjective { weight, normalize })?.into_any()
+            }
+        })
+    }
 }
 
-/// Time objective.
+/// The objectives of a problem as a tuple of new Python objective objects.
+pub(crate) fn objectives_to_tuple<'py>(
+    py: Python<'py>,
+    objectives: &[OwnedObjective],
+) -> PyResult<Bound<'py, PyTuple>> {
+    let items = objectives
+        .iter()
+        .map(|objective| objective.to_python(py))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, items)
+}
+
+/// Time objective ``weight * integral(dt)``, the traversal time.
+///
+/// Parameters
+/// ----------
+/// weight : float
+///     Weight of the objective in the weighted sum.
 #[pyclass(name = "Time", module = "copp_py._native")]
 pub(crate) struct PyTimeObjective {
     /// Objective weight.
@@ -83,7 +151,7 @@ pub(crate) struct PyTimeObjective {
 impl PyTimeObjective {
     /// Construct a time objective.
     #[new]
-    #[pyo3(signature = (weight), text_signature = "(weight)")]
+    #[pyo3(signature = (weight = 1.0), text_signature = "(weight=1.0)")]
     fn new(weight: f64) -> Self {
         Self { weight }
     }
@@ -102,17 +170,25 @@ impl PyTimeObjective {
 
 /// Linear objective over profile variables.
 ///
-/// In COPP2, `alpha` is node-based with length `s_len`, while `beta` is
-/// interval-based with length `s_len - 1`. In COPP3, both arrays are node-based
-/// with length `s_len`; Rust objective validation enforces the active solver's
-/// length contract.
+/// In COPP2, ``alpha`` is node-based with length ``s_len``, while ``beta`` is
+/// interval-based with length ``s_len - 1``. In COPP3, both arrays are
+/// node-based with length ``s_len``. The solver checks the lengths.
+///
+/// Parameters
+/// ----------
+/// weight : float
+///     Weight of the objective in the weighted sum.
+/// alpha : ArrayLike
+///     Coefficients of ``a``.
+/// beta : ArrayLike
+///     Coefficients of ``b``.
 #[pyclass(name = "Linear", module = "copp_py._native")]
 pub(crate) struct PyLinearObjective {
     /// Objective weight.
     weight: f64,
     /// Node-based coefficient for `a`.
     alpha: Vec<f64>,
-    /// Segment- or node-based coefficient for `b`.
+    /// Interval- or node-based coefficient for `b`.
     beta: Vec<f64>,
 }
 
@@ -135,13 +211,13 @@ impl PyLinearObjective {
         self.weight
     }
 
-    /// Return the `a` coefficient array.
+    /// Return the coefficients of ``a``.
     #[getter]
     fn alpha<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.alpha.clone())
     }
 
-    /// Return the `b` coefficient array.
+    /// Return the coefficients of ``b``.
     #[getter]
     fn beta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.beta.clone())
@@ -158,7 +234,19 @@ impl PyLinearObjective {
     }
 }
 
-/// Thermal-energy objective.
+/// Thermal-energy objective of the joint torques.
+///
+/// The torques come from the inverse dynamics of the robot, so build the
+/// problem on a path instance whose robot has inverse dynamics, or pass
+/// ``torque_coefficients``. Each torque is multiplied by its entry of
+/// ``normalize`` before squaring.
+///
+/// Parameters
+/// ----------
+/// weight : float
+///     Weight of the objective in the weighted sum.
+/// normalize : ArrayLike
+///     Per-axis torque normalization with length ``robot.dim``.
 #[pyclass(name = "ThermalEnergy", module = "copp_py._native")]
 pub(crate) struct PyThermalEnergyObjective {
     /// Objective weight.
@@ -185,7 +273,7 @@ impl PyThermalEnergyObjective {
         self.weight
     }
 
-    /// Return the per-axis torque normalization.
+    /// Return the per-axis torque normalization, of length ``robot.dim``.
     #[getter]
     fn normalize<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.normalize.clone())
@@ -202,6 +290,18 @@ impl PyThermalEnergyObjective {
 }
 
 /// Total-variation torque objective.
+///
+/// The sum over the axes and the stations of the absolute torque change
+/// between neighboring stations, each multiplied by its entry of
+/// ``normalize``. COPP2-SOCP and COPP3-SOCP minimize it exactly. Solvers that
+/// approximate it or do not support it say so in their own documentation.
+///
+/// Parameters
+/// ----------
+/// weight : float
+///     Weight of the objective in the weighted sum.
+/// normalize : ArrayLike
+///     Per-axis torque normalization with length ``robot.dim``.
 #[pyclass(name = "TotalVariationTorque", module = "copp_py._native")]
 pub(crate) struct PyTotalVariationTorqueObjective {
     /// Objective weight.
@@ -228,7 +328,7 @@ impl PyTotalVariationTorqueObjective {
         self.weight
     }
 
-    /// Return the per-axis torque normalization.
+    /// Return the per-axis torque normalization, of length ``robot.dim``.
     #[getter]
     fn normalize<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_vec(py, self.normalize.clone())
@@ -339,27 +439,6 @@ fn required_item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'p
     dict.get_item(key)?.ok_or_else(|| {
         PyValueError::new_err(format!("objective dict is missing required field `{key}`"))
     })
-}
-
-/// Convert a Python array-like value into an owned one-dimensional `float64` vector.
-fn array_like_to_vec(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-    let py = obj.py();
-    let numpy = py.import("numpy")?;
-    let dtype = numpy.getattr("float64")?;
-    let array_obj = numpy.getattr("ascontiguousarray")?.call1((obj, dtype))?;
-    let array = array_obj
-        .extract::<PyReadonlyArray1<'_, f64>>()
-        .map_err(|_| {
-            PyValueError::new_err(format!(
-                "`{name}` must be convertible to a one-dimensional float64 NumPy array"
-            ))
-        })?;
-    let values = array.as_slice().map_err(|_| {
-        PyValueError::new_err(format!(
-            "`{name}` must be a contiguous one-dimensional float64 array"
-        ))
-    })?;
-    Ok(values.to_vec())
 }
 
 /// Normalize user-facing objective kind strings for lenient matching.

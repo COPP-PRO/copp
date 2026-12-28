@@ -96,6 +96,7 @@
 
 use super::OutOfRangeMode;
 use crate::diag::PathError;
+use crate::math::float::FloatMulAdd;
 use nalgebra::DMatrixView;
 
 // --- Public configuration and diagnostics -----------------------------------
@@ -148,7 +149,7 @@ impl From<f64> for SmoothingTolerance {
 /// # Example
 ///
 /// This example smooths translational rows `0..=2` to `1e-3` input units and
-/// rotary rows `3..=4` to `1e-2` input units. Tolerance entries follow `axes`
+/// rotary rows `3..=4` to `1e-2` input units. Tolerance entries follow [`axes`](Self::axes)
 /// order.
 ///
 /// ```rust
@@ -232,14 +233,14 @@ impl Default for SmoothingConfig {
 /// Diagnostics recorded while constructing a smoothed waypoint path.
 ///
 /// Obtain this report with [`Path::smoothing_report`](crate::path::Path::smoothing_report).
-/// `axes`, `segments`, and `interpolated_segments` describe the final
-/// representation. `refinements` records completed passes, while `fitting_rows`
-/// and `checked_intervals` accumulate work from the initial construction and
+/// [`axes`](Self::axes), [`segments`](Self::segments), and [`interpolated_segments`](Self::interpolated_segments) describe the final
+/// representation. [`refinements`](Self::refinements) records completed passes, while [`fitting_rows`](Self::fitting_rows)
+/// and [`checked_intervals`](Self::checked_intervals) accumulate work from the initial construction and
 /// subsequent local refinement. These values help explain tolerance cost and
 /// budget usage; they are not optimality or run-time guarantees.
 ///
 /// In exact arithmetic, the Bernstein convex-hull property supplies a sufficient
-/// whole-interval bound. `max_errors` records the corresponding values computed
+/// whole-interval bound. [`max_errors`](Self::max_errors) records the corresponding values computed
 /// in physical input units with ordinary floating-point arithmetic rather than
 /// outward-rounded interval arithmetic; they are numerical audit results, not
 /// formal certificates or Cartesian/FK errors.
@@ -279,9 +280,9 @@ pub struct SmoothingReport {
 
 // --- Shared numerical primitives --------------------------------------------
 
-/// Convert any construction-stage failure into the single public smoothing
-/// error variant. Callers either receive a fully audited path or this error;
-/// there is deliberately no unchecked fallback representation.
+/// Convert a configuration or construction-stage failure into the public
+/// smoothing error variant. Callers either receive a fully audited path or an
+/// error; there is deliberately no unchecked fallback representation.
 fn fail(message: impl Into<String>) -> PathError {
     PathError::Smoothing {
         message: message.into(),
@@ -301,14 +302,14 @@ fn choose(n: usize, k: usize) -> f64 {
 
 // --- Quintic B-spline representation ----------------------------------------
 
-/// Open nonuniform degree-five B-spline shared by `d` coordinate axes.
+/// Open nonuniform degree-five B-spline shared by [`d`](Self::d) coordinate axes.
 ///
-/// The knot vector `t` contains six repeated knots at both endpoints and only
+/// The knot vector [`t`](Self::t) contains six repeated knots at both endpoints and only
 /// simple interior knots. Consequently the represented path interpolates its
 /// first/last control points and is `C4` across every interior knot.
 ///
 /// Control points use control-major, axis-minor layout:
-/// `c[control * d + axis]`. All selected axes share `t`, which preserves their
+/// `c[control * d + axis]`. All selected axes share [`t`](Self::t), which preserves their
 /// common parameterization and permits one normal matrix to serve every axis.
 #[derive(Clone)]
 struct BSpline {
@@ -354,7 +355,7 @@ impl BSpline {
             let mut saved = 0.;
             for r in 0..j {
                 let v = b[r] / (right[r + 1] + left[j - r]);
-                b[r] = saved + right[r + 1] * v;
+                b[r] = right[r + 1].madd(v, saved);
                 saved = left[j - r] * v;
             }
             b[j] = saved;
@@ -382,8 +383,8 @@ impl BSpline {
                 for k in 0..=j {
                     let v = row[k] / den;
                     let prev = if k > 0 { row[k - 1] / den } else { 0. };
-                    next[k] = saved[k] + right * v - prev;
-                    upper[k] = left * v + prev;
+                    next[k] = right.madd(v, saved[k]) - prev;
+                    upper[k] = left.madd(v, prev);
                 }
                 *row = next;
                 saved = upper;
@@ -408,7 +409,7 @@ impl BSpline {
             let a = (x - self.t[i]) / (self.t[i + P] - self.t[i]);
             for j in 0..self.d {
                 q[i * self.d + j] =
-                    (1. - a) * self.c[(i - 1) * self.d + j] + a * self.c[i * self.d + j];
+                    (1. - a).madd(self.c[(i - 1) * self.d + j], a * self.c[i * self.d + j]);
             }
         }
         self.t.insert(k + 1, x);
@@ -435,7 +436,7 @@ impl BSpline {
                 let mut p = [0.; 6];
                 for (r, row) in basis.iter().enumerate() {
                     for k in 0..6 {
-                        p[k] += row[k] * self.c[(span - P + r) * self.d + axis];
+                        p[k] = row[k].madd(self.c[(span - P + r) * self.d + axis], p[k]);
                     }
                 }
                 let mut scale = 1.;
@@ -461,11 +462,11 @@ impl BSpline {
 ///
 /// For active global controls `[a, z)`, local row `i` stores the lower triangle
 /// as `h[i][k] = H[i, i-k]`, `k=0..=5`. The B-spline basis is common to all
-/// coordinates, so the matrix is shared while `rhs` contains `d` interleaved
+/// coordinates, so the matrix is shared while [`rhs`](Self::rhs) contains [`d`](Self::d) interleaved
 /// right-hand sides.
 ///
-/// `add` assembles normal-equation increments around the current control vector;
-/// `solve` applies diagonal equilibration followed by an in-place banded
+/// [`add`](Self::add) assembles normal-equation increments around the current control vector;
+/// [`solve`](Self::solve) applies diagonal equilibration followed by an in-place banded
 /// Cholesky factorization and forward/back substitution.
 struct Normal {
     /// Lower symmetric band, from the diagonal through the fifth subdiagonal.
@@ -506,19 +507,18 @@ impl Normal {
             for j in 0..=i {
                 let col = start + j;
                 if col >= self.a {
-                    self.h[row][i - j] += weight * b[i] * b[j];
+                    self.h[row][i - j] = (weight * b[i]).madd(b[j], self.h[row][i - j]);
                 }
             }
         }
         for axis in 0..self.d {
-            let value = (0..6)
-                .map(|j| b[j] * c[(start + j) * self.d + axis])
-                .sum::<f64>();
+            let value = (0..6).fold(0.0, |sum, j| b[j].madd(c[(start + j) * self.d + axis], sum));
             let residual = weight * (target[axis] - value);
             for (i, value) in b.iter().enumerate() {
                 let global = start + i;
                 if global >= self.a && global < self.a + self.h.len() {
-                    self.rhs[(global - self.a) * self.d + axis] += value * residual;
+                    let rhs = &mut self.rhs[(global - self.a) * self.d + axis];
+                    *rhs = value.madd(residual, *rhs);
                 }
             }
         }
@@ -548,7 +548,7 @@ impl Normal {
             for j in i.saturating_sub(P)..=i {
                 let mut v = self.h[i][i - j];
                 for k in i.saturating_sub(P)..j {
-                    v -= self.h[i][i - k] * self.h[j][j - k];
+                    v = (-self.h[i][i - k]).madd(self.h[j][j - k], v);
                 }
                 if i == j {
                     if !v.is_finite() || v <= 0. {
@@ -563,7 +563,10 @@ impl Normal {
         for i in 0..n {
             for axis in 0..self.d {
                 for k in 1..=P.min(i) {
-                    self.rhs[i * self.d + axis] -= self.h[i][k] * self.rhs[(i - k) * self.d + axis];
+                    self.rhs[i * self.d + axis] = (-self.h[i][k]).madd(
+                        self.rhs[(i - k) * self.d + axis],
+                        self.rhs[i * self.d + axis],
+                    );
                 }
                 self.rhs[i * self.d + axis] /= self.h[i][0];
             }
@@ -571,7 +574,8 @@ impl Normal {
         for i in (0..n).rev() {
             for axis in 0..self.d {
                 for j in i + 1..(i + P + 1).min(n) {
-                    self.rhs[i * self.d + axis] -= self.h[j][j - i] * self.rhs[j * self.d + axis];
+                    self.rhs[i * self.d + axis] = (-self.h[j][j - i])
+                        .madd(self.rhs[j * self.d + axis], self.rhs[i * self.d + axis]);
                 }
                 self.rhs[i * self.d + axis] /= self.h[i][0];
             }
@@ -594,22 +598,22 @@ impl Normal {
 /// spans this covers the squared difference between a quintic and a line,
 /// whose degree is at most ten.
 const GX: [f64; 6] = [
-    0.033765242898423975,
-    0.16939530676686776,
-    0.3806904069584015,
-    0.6193095930415985,
-    0.8306046932331322,
-    0.966234757101576,
+    0.033_765_242_898_423_975,
+    0.169_395_306_766_867_76,
+    0.380_690_406_958_401_5,
+    0.619_309_593_041_598_5,
+    0.830_604_693_233_132_2,
+    0.966_234_757_101_576,
 ];
 
 /// Weights paired with [`GX`] on `[0, 1]`.
 const GW: [f64; 6] = [
-    0.08566224618958517,
-    0.1803807865240693,
-    0.2339569672863455,
-    0.2339569672863455,
-    0.1803807865240693,
-    0.08566224618958517,
+    0.085_662_246_189_585_17,
+    0.180_380_786_524_069_3,
+    0.233_956_967_286_345_5,
+    0.233_956_967_286_345_5,
+    0.180_380_786_524_069_3,
+    0.085_662_246_189_585_17,
 ];
 
 /// Fit an active control-point window while freezing all other controls.
@@ -705,15 +709,17 @@ fn fit(
         for pair in mesh.windows(2) {
             let h = pair[1] - pair[0];
             for r in 0..6 {
-                let x = pair[0] + GX[r] * h;
+                let x = GX[r].madd(h, pair[0]);
                 let i = s
                     .partition_point(|v| *v <= x)
                     .saturating_sub(1)
                     .min(s.len() - 2);
                 let f = (x - s[i]) / (s[i + 1] - s[i]);
                 for axis in 0..b.d {
-                    target[axis] =
-                        y[i * b.d + axis] + f * (y[(i + 1) * b.d + axis] - y[i * b.d + axis]);
+                    target[axis] = f.madd(
+                        y[(i + 1) * b.d + axis] - y[i * b.d + axis],
+                        y[i * b.d + axis],
+                    );
                 }
                 let (start, basis) = b.values(x);
                 normal.add(start, &basis, &target, h * GW[r], &b.c);
@@ -731,11 +737,11 @@ fn fit(
             continue;
         }
         for (x, w) in [
-            (0.1127016653792583, 5. / 18.),
+            (0.112_701_665_379_258_3, 5. / 18.),
             (0.5, 4. / 9.),
-            (0.8872983346207417, 5. / 18.),
+            (0.887_298_334_620_741_7, 5. / 18.),
         ] {
-            let power = b.powers(span, left + x * h);
+            let power = b.powers(span, x.madd(h, left));
             let basis = std::array::from_fn(|i| 6. * power[i][3]);
             normal.add(span - P, &basis, &zeros, strength * h.powi(7) * w, &b.c);
         }
@@ -751,7 +757,7 @@ fn fit(
 
 /// Piecewise quintic power representation on normalized parameter `[0, 1]`.
 ///
-/// `breaks` has one more entry than the number of spans. Coefficients use
+/// [`breaks`](Self::breaks) has one more entry than the number of spans. Coefficients use
 /// span-major, axis-minor layout; each `[f64; 6]` stores ascending powers of
 /// `u = (x-breaks[span]) / (breaks[span+1]-breaks[span])`.
 #[derive(Clone)]
@@ -791,7 +797,7 @@ impl Polynomial {
         for r in 0..4 {
             let mut v = 0.;
             for k in (r..6).rev() {
-                v = v * u + p[k] * FACT[k] / FACT[k - r];
+                v = v.madd(u, p[k] * FACT[k] / FACT[k - r]);
             }
             out[r] = v / h.powi(r as i32);
         }
@@ -858,15 +864,15 @@ fn audit(
                 let mut power = [0.; 6];
                 for (j, value) in power.iter_mut().enumerate() {
                     for (k, coefficient) in poly.iter().enumerate().skip(j) {
-                        *value += choose(k, j) * coefficient * u.powi((k - j) as i32);
+                        *value = (choose(k, j) * coefficient).madd(u.powi((k - j) as i32), *value);
                     }
                     *value *= w.powi(j as i32);
                 }
                 let delta = y[(i + 1) * p.d + axis] - y[i * p.d + axis];
                 // Subtract the same-parameter reference line. Only the constant
                 // and linear power coefficients change.
-                power[0] -= y[i * p.d + axis] + (left - s[i]) / (s[i + 1] - s[i]) * delta;
-                power[1] -= (right - left) / (s[i + 1] - s[i]) * delta;
+                power[0] -= ((left - s[i]) / (s[i + 1] - s[i])).madd(delta, y[i * p.d + axis]);
+                power[1] = (-(right - left) / (s[i + 1] - s[i])).madd(delta, power[1]);
                 for k in 0..6 {
                     // Convert power coefficient prefix 0..=k to Bernstein beta_k.
                     let mut v = 0.;
@@ -988,8 +994,8 @@ fn regions(b: &BSpline, x: &[f64]) -> Vec<(usize, usize)> {
 /// Fully constructed representation behind `PathRepr::Smoothed`.
 ///
 /// Both polynomial sets use physical coordinate values over normalized internal
-/// parameter `[0, 1]`. `axes` and `other` map their compact polynomial-axis
-/// indices back to rows of the public `Path` output buffers. The original
+/// parameter `[0, 1]`. [`axes`](Self::axes) and [`other`](Self::other) map their compact polynomial-axis
+/// indices back to rows of the public [`Path`](crate::path::Path) output buffers. The original
 /// parameter endpoints are retained so evaluation can apply the chain rule.
 pub(super) struct SmoothedSpline {
     /// Tolerance-fitted polynomial shared by the selected axes.
@@ -999,9 +1005,9 @@ pub(super) struct SmoothedSpline {
     /// The historical field name means "not selected for smoothing"; values
     /// between waypoints are quintic interpolation, not the original polyline.
     unchanged: Option<Polynomial>,
-    /// Original matrix-row indices represented by `selected`, in configured order.
+    /// Original matrix-row indices represented by [`selected`](Self::selected), in configured order.
     axes: Vec<usize>,
-    /// Original matrix-row indices represented by `unchanged`, in row order.
+    /// Original matrix-row indices represented by [`unchanged`](Self::unchanged), in row order.
     other: Vec<usize>,
     /// Lower endpoint of the caller-visible path parameter range.
     pub(super) start: f64,
@@ -1009,6 +1015,19 @@ pub(super) struct SmoothedSpline {
     pub(super) end: f64,
     /// Final representation metadata, numerical bounds, and cumulative work.
     pub(super) report: SmoothingReport,
+}
+
+fn try_vec_filled<T: Clone>(len: usize, value: T, what: &str) -> Result<Vec<T>, PathError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| fail(format!("{what} allocation failed ({len} entries)")))?;
+    buf.resize(len, value);
+    Ok(buf)
+}
+
+fn checked_mul_len(a: usize, b: usize, what: &str) -> Result<usize, PathError> {
+    a.checked_mul(b)
+        .ok_or_else(|| fail(format!("{what} dimensions overflow ({a} x {b})")))
 }
 
 impl SmoothedSpline {
@@ -1025,8 +1044,9 @@ impl SmoothedSpline {
     /// 6. restore physical units, repeat the complete audit, and construct the
     ///    unselected-axis interpolant.
     ///
-    /// Any invalid input, numerical failure, exhausted budget, or failed final
-    /// audit returns [`PathError::Smoothing`]. No partially fitted object escapes.
+    /// An invalid waypoint matrix returns the matching waypoint error. Any invalid
+    /// configuration, numerical failure, exhausted budget, or failed final audit
+    /// returns [`PathError::Smoothing`]. No partially fitted object escapes.
     pub(super) fn build(
         points: DMatrixView<'_, f64>,
         cfg: &SmoothingConfig,
@@ -1034,10 +1054,24 @@ impl SmoothedSpline {
         // Validate the common matrix and establish the configured axis mapping.
         let d = points.nrows();
         let n = points.ncols();
-        if d == 0 || n < 2 || points.iter().any(|v| !v.is_finite()) {
-            return Err(fail(
-                "expected finite (dim, n_points) matrix, dim > 0, n_points >= 2",
-            ));
+        if d == 0 {
+            return Err(PathError::InvalidDimension { dim: d });
+        }
+        if n < 2 {
+            return Err(PathError::NotEnoughWaypoints { n });
+        }
+        for col in 0..n {
+            for row in 0..d {
+                let value = points[(row, col)];
+                if !value.is_finite() {
+                    return Err(PathError::NonFiniteWaypoint { row, col, value });
+                }
+            }
+        }
+        for col in 0..n - 1 {
+            if (0..d).all(|row| points[(row, col)] == points[(row, col + 1)]) {
+                return Err(PathError::DuplicateWaypoint { index: col });
+            }
         }
         let axes = cfg.axes.clone().unwrap_or_else(|| (0..d).collect());
         let mut seen = vec![false; d];
@@ -1074,14 +1108,28 @@ impl SmoothedSpline {
         let start = parameters[0];
         let end = parameters[n - 1];
         let length = end - start;
-        let s: Vec<_> = parameters.iter().map(|v| (v - start) / length).collect();
-        if !length.is_finite() || s.windows(2).any(|v| v[1] <= v[0]) {
+        let inv_length = 1.0 / length;
+        let inv_length2 = inv_length * inv_length;
+        let inv_length3 = inv_length2 * inv_length;
+        let mut s = Vec::new();
+        s.try_reserve_exact(n)
+            .map_err(|_| fail(format!("normalized parameter buffer allocation failed ({n} entries)")))?;
+        for &v in &parameters {
+            s.push((v - start) / length);
+        }
+        if !length.is_finite()
+            || !inv_length.is_finite()
+            || !inv_length2.is_finite()
+            || !inv_length3.is_finite()
+            || s.windows(2).any(|v| v[1] <= v[0])
+        {
             return Err(fail("parameter range cannot be represented reliably"));
         }
         // Center each selected coordinate at its first value and divide by its
         // tolerance. The admissible error is now one on every selected axis.
         let k = axes.len();
-        let mut y = vec![0.; n * k];
+        let nk = checked_mul_len(n, k, "normalized waypoint buffer")?;
+        let mut y = try_vec_filled(nk, 0., "normalized waypoint buffer")?;
         for i in 0..n {
             for a in 0..k {
                 y[i * k + a] = (points[(axes[a], i)] - points[(axes[a], 0)]) / eps[a];
@@ -1094,17 +1142,21 @@ impl SmoothedSpline {
         // The chord/reference difference is linear on each input interval, so
         // checking all vertices is sufficient for this special candidate.
         let linear = (0..n)
-            .all(|i| (0..k).all(|a| (y[i * k + a] - s[i] * y[(n - 1) * k + a]).abs() <= 0.95));
+            .all(|i| (0..k).all(|a| (-s[i]).madd(y[(n - 1) * k + a], y[i * k + a]).abs() <= 0.95));
         let knots = if linear { Vec::new() } else { seed(&s, &y, k) };
         if knots.len() + 1 > cfg.max_segments {
             return Err(fail("initial segment budget exceeded"));
         }
         // Open degree-five knot vector. Greville control abscissae reproduce the
         // endpoint chord exactly and provide a stable initial iterate for fitting.
-        let mut t = vec![0.; 6];
+        let mut t = Vec::new();
+        t.try_reserve_exact(knots.len() + 12)
+            .map_err(|_| fail("knot vector allocation failed"))?;
+        t.resize(6, 0.);
         t.extend(knots);
         t.extend([1.; 6]);
-        let mut c = vec![0.; (t.len() - 6) * k];
+        let ck = checked_mul_len(t.len() - 6, k, "control-point buffer")?;
+        let mut c = try_vec_filled(ck, 0., "control-point buffer")?;
         for i in 0..t.len() - 6 {
             let u = t[i + 1..i + 6].iter().sum::<f64>() / 5.;
             for a in 0..k {
@@ -1127,8 +1179,9 @@ impl SmoothedSpline {
             let m = b.m();
             report.fitting_rows += fit(&mut b, &s, &y, 1, m - 1, 0.001)?.2;
         }
-        let mut bounds = vec![0.; (n - 1) * k];
-        let mut witness = vec![0.; n - 1];
+        let bounds_len = checked_mul_len(n - 1, k, "audit bounds buffer")?;
+        let mut bounds = try_vec_filled(bounds_len, 0., "audit bounds buffer")?;
+        let mut witness = try_vec_filled(n - 1, 0., "audit witness buffer")?;
         audit(&b.polynomial(), &s, &y, 0, n - 1, &mut bounds, &mut witness)?;
         report.checked_intervals += n - 1;
         // Refine until the computed normalized audit bound is at most 0.99. We
@@ -1166,6 +1219,8 @@ impl SmoothedSpline {
                 b.insert(x);
             }
             report.refinements += 1;
+            let mut audit_ranges = Vec::new();
+            let reg_strength = 0.001 * 0.25f64.powi(report.refinements as i32);
             for (a, z) in regions(&b, &locations) {
                 let (first, last, rows) = fit(
                     &mut b,
@@ -1175,20 +1230,14 @@ impl SmoothedSpline {
                     z,
                     // Relax smoothness geometrically as fidelity becomes the
                     // limiting requirement in repeatedly refined regions.
-                    0.001 * 0.25f64.powi(report.refinements as i32),
+                    reg_strength,
                 )?;
                 report.fitting_rows += rows;
-                let left = first.saturating_sub(1);
-                let right = last.min(n - 1);
-                audit(
-                    &b.polynomial(),
-                    &s,
-                    &y,
-                    left,
-                    right,
-                    &mut bounds,
-                    &mut witness,
-                )?;
+                audit_ranges.push((first.saturating_sub(1), last.min(n - 1)));
+            }
+            let poly = b.polynomial();
+            for (left, right) in audit_ranges {
+                audit(&poly, &s, &y, left, right, &mut bounds, &mut witness)?;
                 report.checked_intervals += right - left;
             }
         }
@@ -1197,7 +1246,7 @@ impl SmoothedSpline {
         // a successful Path can be returned.
         for i in 0..b.m() {
             for a in 0..k {
-                b.c[i * k + a] = b.c[i * k + a] * eps[a] + points[(axes[a], 0)];
+                b.c[i * k + a] = b.c[i * k + a].madd(eps[a], points[(axes[a], 0)]);
             }
         }
         let selected = b.polynomial();
@@ -1237,7 +1286,7 @@ impl SmoothedSpline {
 
     /// Evaluate physical coordinates and optional derivatives at one parameter.
     ///
-    /// `x` has already been validated or clamped by `Path`. It is mapped from
+    /// `x` has already been validated or clamped by [`Path`](crate::path::Path). It is mapped from
     /// `[start, end]` to the internal unit interval; an order-`r` derivative is
     /// then multiplied by `(end-start)^(-r)`. Compact selected/unselected values
     /// are scattered back to their original axis positions in the caller's
@@ -1249,7 +1298,7 @@ impl SmoothedSpline {
         dq: Option<&mut [f64]>,
         ddq: Option<&mut [f64]>,
         dddq: Option<&mut [f64]>,
-    ) {
+    ) -> Result<(), PathError> {
         let u = (x - self.start) / (self.end - self.start);
         let scale = 1. / (self.end - self.start);
         let mut outputs = [Some(q), dq, ddq, dddq];
@@ -1264,13 +1313,18 @@ impl SmoothedSpline {
                     let mut f = 1.;
                     for r in 0..4 {
                         if let Some(out) = outputs[r].as_deref_mut() {
-                            out[axis] = values[r] * f;
+                            let scaled = values[r] * f;
+                            if !scaled.is_finite() {
+                                return Err(fail("derivative scaling overflow during evaluation"));
+                            }
+                            out[axis] = scaled;
                         }
                         f *= scale;
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1288,34 +1342,212 @@ fn interpolate(
 ) -> Result<Polynomial, PathError> {
     let d = axes.len();
     let n = s.len();
-    let mut t = vec![0.; 6];
+    let mut t = Vec::new();
+    t.try_reserve_exact(n + 10)
+        .map_err(|_| fail("interpolation knot vector allocation failed"))?;
+    t.resize(6, 0.);
     t.extend_from_slice(&s[1..n - 1]);
     t.extend([1.; 6]);
+    let m = t.len() - 6; // == n + 4
+    let md = checked_mul_len(m, d, "interpolation control buffer")?;
     let mut b = BSpline {
-        c: vec![0.; (t.len() - 6) * d],
+        c: try_vec_filled(md, 0., "interpolation control buffer")?,
         t,
         d,
     };
-    let mut system = Normal::new(0, b.m(), d);
+
+    // Assemble the exact m x m banded collocation system directly (avoiding A^T A
+    // normal-equation squaring of kappa) in row order:
+    //   row 0:         waypoint i = 0 (s[0] = 0.0)
+    //   rows 1..=2:    left endpoint derivatives r = 1, 2 at x = 0.0
+    //   rows 3..n+1:   interior waypoints i = 1..n-1 (including i = n - 1 when n > 2, placed below)
+    //   rows n+1..n+4: right waypoint i = n - 1 and endpoint derivatives r = 1, 2 at x = 1.0
+    // Each row has at most 6 consecutive nonzeros starting at `col0` with `row - col0 <= 5`.
+    const BAND_W: usize = 16;
+    let mut col0 = try_vec_filled(m, 0usize, "interpolation pivot buffer")?;
+    let mut band = try_vec_filled(m, [0.0_f64; BAND_W], "interpolation matrix buffer")?;
+    let mut rhs = try_vec_filled(md, 0.0_f64, "interpolation rhs buffer")?;
+
+    let mut push_row = |row_idx: usize, start_col: usize, coeffs: &[f64; 6], target_vals: &[f64]| {
+        let scale = coeffs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(fail("singular unselected-axis interpolation row"));
+        }
+        col0[row_idx] = start_col;
+        for j in 0..6 {
+            band[row_idx][j] = coeffs[j] / scale;
+        }
+        for axis in 0..d {
+            rhs[row_idx * d + axis] = target_vals[axis] / scale;
+        }
+        Ok(())
+    };
+
     let mut target = vec![0.; d];
-    for i in 0..n {
-        for a in 0..d {
-            target[a] = points[(axes[a], i)];
+    let load_target = |idx: usize, target: &mut [f64]| {
+        for (a, slot) in target.iter_mut().enumerate() {
+            *slot = points[(axes[a], idx)];
         }
-        let (start, v) = b.values(s[i]);
-        system.add(start, &v, &target, 1., &b.c);
-    }
+    };
+
+    // Waypoint 0 at row 0.
+    load_target(0, &mut target);
+    let (s0_start, v0) = b.values(s[0]);
+    push_row(0, s0_start, &v0, &target)?;
+
+    // Left endpoint derivatives (r = 1, 2) at rows 1 and 2.
     target.fill(0.);
-    for (x, h) in [(0., s[1] - s[0]), (1., s[n - 1] - s[n - 2])] {
-        let span = b.span(x);
-        let power = b.powers(span, x);
-        for r in 1..=2 {
-            let v = std::array::from_fn(|i| power[i][r] * FACT[r] * h.powi(r as i32));
-            system.add(span - P, &v, &target, 1., &b.c);
+    let h0 = s[1] - s[0];
+    let span0 = b.span(0.);
+    let p0 = b.powers(span0, 0.);
+    for r in 1..=2 {
+        let v = std::array::from_fn(|i| p0[i][r] * FACT[r] * h0.powi(r as i32));
+        push_row(r, span0 - P, &v, &target)?;
+    }
+
+    // Interior waypoints i = 1..n-1 at rows 2 + i (start_col == i).
+    for (i, &si) in s.iter().enumerate().take(n - 1).skip(1) {
+        load_target(i, &mut target);
+        let (start, v) = b.values(si);
+        push_row(2 + i, start, &v, &target)?;
+    }
+
+    // Right waypoint i = n - 1 at row n + 1, followed by right endpoint derivatives at n + 2, n + 3.
+    load_target(n - 1, &mut target);
+    let (sn_start, vn) = b.values(s[n - 1]);
+    push_row(n + 1, sn_start, &vn, &target)?;
+
+    target.fill(0.);
+    let hn = s[n - 1] - s[n - 2];
+    let spann = b.span(1.);
+    let pn = b.powers(spann, 1.);
+    for r in 1..=2 {
+        let v = std::array::from_fn(|i| pn[i][r] * FACT[r] * hn.powi(r as i32));
+        push_row(n + 1 + r, spann - P, &v, &target)?;
+    }
+
+    // Row-equilibrated banded Gaussian elimination with partial pivoting (kl <= 5).
+    for k in 0..m {
+        let search_end = m.min(k + P + 1);
+        let mut best_r = None;
+        let mut best_val = 0.0_f64;
+        for r in k..search_end {
+            let cr = col0[r];
+            if cr <= k && k < cr + BAND_W {
+                let av = band[r][k - cr].abs();
+                if av > best_val {
+                    best_val = av;
+                    best_r = Some(r);
+                }
+            }
+        }
+        let piv_r = best_r.filter(|_| best_val.is_finite() && best_val > 0.0).ok_or_else(|| {
+            fail("singular unselected-axis interpolation system")
+        })?;
+        if piv_r != k {
+            col0.swap(k, piv_r);
+            band.swap(k, piv_r);
+            for axis in 0..d {
+                rhs.swap(k * d + axis, piv_r * d + axis);
+            }
+        }
+        let ck = col0[k];
+        if ck != k {
+            return Err(fail("unselected-axis interpolation pivot column mismatch"));
+        }
+        let piv = band[k][0];
+        for r in (k + 1)..search_end {
+            let cr = col0[r];
+            if cr > k || k >= cr + BAND_W {
+                continue;
+            }
+            let off = k - cr;
+            let entry = band[r][off];
+            if entry != 0.0 {
+                let factor = entry / piv;
+                for j in 1..BAND_W {
+                    let u_val = band[k][j];
+                    if u_val != 0.0 {
+                        if off + j >= BAND_W {
+                            return Err(fail("unselected-axis interpolation band fill overflow"));
+                        }
+                        band[r][off + j] -= factor * u_val;
+                    }
+                }
+                band[r][off] = 0.0;
+                for axis in 0..d {
+                    let kr = rhs[k * d + axis];
+                    rhs[r * d + axis] -= factor * kr;
+                }
+            }
+            if cr == k {
+                band[r].copy_within(1..BAND_W, 0);
+                band[r][BAND_W - 1] = 0.0;
+                col0[r] += 1;
+            }
         }
     }
-    b.c = system.solve()?;
-    Ok(b.polynomial())
+
+    // Back substitution directly into `b.c`.
+    for k in (0..m).rev() {
+        let piv = band[k][0];
+        if !piv.is_finite() || piv == 0.0 {
+            return Err(fail("zero pivot during unselected-axis interpolation back-substitution"));
+        }
+        let limit = BAND_W.min(m - k);
+        for axis in 0..d {
+            let mut sum = rhs[k * d + axis];
+            for (j, &u_val) in band[k].iter().enumerate().take(limit).skip(1) {
+                if u_val != 0.0 {
+                    sum -= u_val * b.c[(k + j) * d + axis];
+                }
+            }
+            let sol = sum / piv;
+            if !sol.is_finite() {
+                return Err(fail("non-finite unselected-axis control point"));
+            }
+            b.c[k * d + axis] = sol;
+        }
+    }
+
+    let poly = b.polynomial();
+    // Explicit physical-unit residual audit for waypoints and clamped endpoint derivatives.
+    let mut coord_magnitude = vec![1.0_f64; d];
+    for i in 0..n {
+        let span = poly.span(s[i]);
+        for a in 0..d {
+            let expected = points[(axes[a], i)];
+            let val = poly.at(span, s[i], a)[0];
+            let scale = 1.0 + expected.abs();
+            coord_magnitude[a] = coord_magnitude[a].max(scale);
+            let tol = 1e-8 * scale;
+            if !val.is_finite() || (val - expected).abs() > tol {
+                return Err(fail(format!(
+                    "unselected axis {} waypoint {i} interpolation residual {} exceeded {tol}",
+                    axes[a],
+                    (val - expected).abs()
+                )));
+            }
+        }
+    }
+    for (u_end, h_end) in [(0.0_f64, h0), (1.0_f64, hn)] {
+        let span = poly.span(u_end);
+        for a in 0..d {
+            let vals = poly.at(span, u_end, a);
+            for (r, &val_r) in vals.iter().enumerate().take(3).skip(1) {
+                let scaled_deriv = val_r * h_end.powi(r as i32);
+                let tol = 1e-6 * coord_magnitude[a];
+                if !scaled_deriv.is_finite() || scaled_deriv.abs() > tol {
+                    return Err(fail(format!(
+                        "unselected axis {} endpoint u={u_end} derivative r={r} residual {} exceeded {tol}",
+                        axes[a],
+                        scaled_deriv.abs()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(poly)
 }
 
 #[cfg(test)]
@@ -1467,5 +1699,54 @@ mod tests {
             assert!(actual <= 0.001);
             assert!(actual <= fitted.report.max_errors[axis] + 1e-10);
         }
+    }
+
+    #[test]
+    fn unselected_axis_interpolation_handles_nonuniform_knots_and_passes_audit() {
+        // Selected axis 0 is smoothed while unselected axis 1 has strongly non-uniform spacing.
+        let params = vec![0.0, 0.001, 0.004, 0.25, 0.7, 0.996, 1.0];
+        let pts = DMatrix::from_row_slice(
+            2,
+            params.len(),
+            &[
+                0.0, 0.01, 0.02, 0.3, 0.7, 0.99, 1.0,
+                0.0, 0.5, -0.3, 1.2, 0.4, -0.1, 0.8,
+            ],
+        );
+        let cfg = SmoothingConfig {
+            axes: Some(vec![0]),
+            parameters: Some(params.clone()),
+            tolerance: SmoothingTolerance::Uniform(0.01),
+            ..Default::default()
+        };
+        let fitted = SmoothedSpline::build(pts.as_view(), &cfg).unwrap();
+        assert!(fitted.unchanged.is_some());
+        let mut q = [0.0; 2];
+        let mut dq = [0.0; 2];
+        let mut ddq = [0.0; 2];
+        for (i, &p) in params.iter().enumerate() {
+            fitted
+                .evaluate(p, &mut q, Some(&mut dq), Some(&mut ddq), None)
+                .unwrap();
+            assert!((q[1] - pts[(1, i)]).abs() < 1e-8);
+        }
+        fitted
+            .evaluate(0.0, &mut q, Some(&mut dq), Some(&mut ddq), None)
+            .unwrap();
+        assert!(dq[1].abs() < 1e-6 && ddq[1].abs() < 1e-4);
+        fitted
+            .evaluate(1.0, &mut q, Some(&mut dq), Some(&mut ddq), None)
+            .unwrap();
+        assert!(dq[1].abs() < 1e-6 && ddq[1].abs() < 1e-4);
+    }
+
+    #[test]
+    fn rejects_extreme_small_parameter_span_without_emitting_infinity() {
+        let pts = DMatrix::from_row_slice(2, 2, &[0.0, 1.0, 0.0, 2.0]);
+        let cfg = SmoothingConfig {
+            parameters: Some(vec![0.0, 1e-160]),
+            ..Default::default()
+        };
+        assert!(SmoothedSpline::build(pts.as_view(), &cfg).is_err());
     }
 }

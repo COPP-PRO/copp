@@ -3,61 +3,68 @@
 use crate::copp::copp2::opt2::copp2_socp::{
     copp2_socp_expert_with_info as rust_copp2_socp_expert, objective_value_copp2_opt,
 };
-use crate::copp::{ClarabelOptions, clarabel_to_copp3_solution};
+use crate::copp::{ClarabelOptions, try_clarabel_to_copp3_solution};
+use crate::diag::check_alloc_bytes;
 use crate::ffi::c::core::CoppVerbosity;
-use crate::ffi::c::core::status::{clear_last_error, panic_to_status};
-use crate::ffi::c::formulation::{Copp2Problem, objective_slice};
-use crate::ffi::c::{CoppProfile3rd, CoppRobot, CoppSliceF64, CoppStatus, CoppVecF64};
-use crate::solver::copp2_socp::{
-    ClarabelOptionsBuilder, Copp2ProblemBuilder, copp2_socp as rust_copp2_socp,
-};
+use crate::ffi::c::core::status::{panic_to_status, set_last_error_message};
+use crate::ffi::c::core::types::checked_out_ptr;
+use crate::ffi::c::formulation::ProblemRows;
+use crate::ffi::c::formulation::{Copp2Problem, objective_slice, problem_torque_coefficients};
+use crate::ffi::c::{CoppProfile3rd, CoppSliceF64, CoppStatus, CoppVecF64};
+use crate::solver::copp2_socp::{ClarabelOptionsBuilder, copp2_socp as rust_copp2_socp};
 use clarabel::solver::{DefaultSettings, DefaultSolution, LinearSolverInfo, SolverStatus};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Direct linear solver method forwarded to Clarabel.
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoppClarabelDirectSolveMethod {
+pub struct CoppClarabelDirectSolveMethod(pub i32);
+
+#[allow(non_upper_case_globals)]
+impl CoppClarabelDirectSolveMethod {
     /// Let Clarabel choose the direct solver.
-    Auto = 0,
+    pub const Auto: Self = Self(0);
     /// Use Clarabel's QDLDL backend.
-    Qdldl = 1,
+    pub const Qdldl: Self = Self(1);
     /// Use the optional FAER sparse backend when compiled into Clarabel.
-    Faer = 2,
+    pub const Faer: Self = Self(2);
     /// Use the optional MKL Pardiso backend when compiled into Clarabel.
-    Mkl = 3,
+    pub const Mkl: Self = Self(3);
     /// Use the optional Panua Pardiso backend when compiled into Clarabel.
-    Panua = 4,
+    pub const Panua: Self = Self(4);
 }
 
 /// Clarabel solver status returned by SOCP expert results.
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoppClarabelSolverStatus {
+pub struct CoppClarabelSolverStatus(pub i32);
+
+#[allow(non_upper_case_globals)]
+impl CoppClarabelSolverStatus {
     /// Solver has not run.
-    Unsolved = 0,
+    pub const Unsolved: Self = Self(0);
     /// Solver terminated with a solution.
-    Solved = 1,
+    pub const Solved: Self = Self(1);
     /// Problem is primal infeasible.
-    PrimalInfeasible = 2,
+    pub const PrimalInfeasible: Self = Self(2);
     /// Problem is dual infeasible.
-    DualInfeasible = 3,
+    pub const DualInfeasible: Self = Self(3);
     /// Solver terminated with a reduced-accuracy solution.
-    AlmostSolved = 4,
+    pub const AlmostSolved: Self = Self(4);
     /// Problem is primal infeasible with reduced accuracy.
-    AlmostPrimalInfeasible = 5,
+    pub const AlmostPrimalInfeasible: Self = Self(5);
     /// Problem is dual infeasible with reduced accuracy.
-    AlmostDualInfeasible = 6,
+    pub const AlmostDualInfeasible: Self = Self(6);
     /// Iteration limit reached before an accepted solution or certificate.
-    MaxIterations = 7,
+    pub const MaxIterations: Self = Self(7);
     /// Time limit reached before an accepted solution or certificate.
-    MaxTime = 8,
+    pub const MaxTime: Self = Self(8);
     /// Solver terminated with a numerical error.
-    NumericalError = 9,
+    pub const NumericalError: Self = Self(9);
     /// Solver terminated due to lack of progress.
-    InsufficientProgress = 10,
+    pub const InsufficientProgress: Self = Self(10);
     /// Solver terminated by callback.
-    CallbackTerminated = 11,
+    pub const CallbackTerminated: Self = Self(11);
 }
 
 impl From<SolverStatus> for CoppClarabelSolverStatus {
@@ -94,13 +101,23 @@ impl CoppClarabelDirectSolveMethod {
         }
     }
 
-    fn as_clarabel_name(self) -> &'static str {
+    fn as_clarabel_name(self) -> Result<&'static str, CoppStatus> {
         match self {
-            Self::Auto => "auto",
-            Self::Qdldl => "qdldl",
-            Self::Faer => "faer",
-            Self::Mkl => "mkl",
-            Self::Panua => "panua",
+            Self::Auto => Ok("auto"),
+            Self::Qdldl => Ok("qdldl"),
+            Self::Faer => Ok("faer"),
+            Self::Mkl => Ok("mkl"),
+            Self::Panua => Ok("panua"),
+            other => {
+                set_last_error_message(
+                    CoppStatus::InvalidArgument,
+                    format!(
+                        "direct_solve_method = {} is not a valid CoppClarabelDirectSolveMethod value",
+                        other.0
+                    ),
+                );
+                Err(CoppStatus::InvalidArgument)
+            }
         }
     }
 }
@@ -113,8 +130,8 @@ pub struct CoppClarabelLinearSolverInfo {
     pub method: CoppClarabelDirectSolveMethod,
     /// Number of threads used by the linear solver.
     pub threads: usize,
-    /// Whether the linear solver used a direct factorization method.
-    pub direct: bool,
+    /// Whether the linear solver used a direct factorization method (`0` or non-zero).
+    pub direct: u8,
     /// Number of nonzeros in the linear system.
     pub nnz_a: usize,
     /// Number of nonzeros in the factored system.
@@ -126,7 +143,7 @@ impl CoppClarabelLinearSolverInfo {
         Self {
             method: CoppClarabelDirectSolveMethod::Auto,
             threads: 0,
-            direct: false,
+            direct: 0,
             nnz_a: 0,
             nnz_l: 0,
         }
@@ -138,7 +155,7 @@ impl From<LinearSolverInfo> for CoppClarabelLinearSolverInfo {
         Self {
             method: CoppClarabelDirectSolveMethod::from_clarabel_name(info.name.as_str()),
             threads: info.threads,
-            direct: info.direct,
+            direct: u8::from(info.direct),
             nnz_a: info.nnzA,
             nnz_l: info.nnzL,
         }
@@ -147,16 +164,16 @@ impl From<LinearSolverInfo> for CoppClarabelLinearSolverInfo {
 
 /// Compact COPP2-SOCP expert result returned to C.
 ///
-/// `has_a` is true only when the Clarabel status is accepted by
-/// `CoppClarabelOptions`. When true, `a` owns a COPP-allocated vector and the
-/// whole result must be released with `copp2_socp_result_free`. When false,
+/// `has_a` is non-zero only when the Clarabel status is accepted by
+/// `CoppClarabelOptions`. When non-zero, `a` owns a COPP-allocated vector and the
+/// whole result must be released with `copp2_socp_result_free`. When zero,
 /// `a` is empty and diagnostics still describe the Clarabel run.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Copp2SocpResult {
-    /// Whether `a` contains an accepted `a(s) = (ds/dt)^2` profile.
-    pub has_a: bool,
-    /// Accepted `a` profile, or an empty vector when `has_a == false`.
+    /// Whether `a` contains an accepted `a(s) = (ds/dt)^2` profile (`0` or non-zero).
+    pub has_a: u8,
+    /// Accepted `a` profile, or an empty vector when `has_a == 0`.
     pub a: CoppVecF64,
     /// Raw Clarabel primal solution vector.
     pub x: CoppVecF64,
@@ -189,7 +206,7 @@ pub struct Copp2SocpResult {
 impl Copp2SocpResult {
     fn empty() -> Self {
         Self {
-            has_a: false,
+            has_a: 0,
             a: CoppVecF64::empty(),
             x: CoppVecF64::empty(),
             z: CoppVecF64::empty(),
@@ -229,7 +246,7 @@ impl Copp2SocpResult {
             objective_breakdown.unwrap_or((f64::NAN, Vec::new()));
 
         Self {
-            has_a: a_profile.is_some(),
+            has_a: u8::from(a_profile.is_some()),
             a: a_profile.map_or_else(CoppVecF64::empty, CoppVecF64::from_vec),
             x: CoppVecF64::from_vec(x),
             z: CoppVecF64::from_vec(z),
@@ -269,8 +286,8 @@ pub struct CoppClarabelSettings {
     pub max_iter: u32,
     /// Maximum solve time in seconds.
     pub time_limit: f64,
-    /// Enable Clarabel's internal solver log.
-    pub verbose: bool,
+    /// Enable Clarabel's internal solver log (`0` or non-zero).
+    pub verbose: u8,
     /// Maximum interior-point step length.
     pub max_step_fraction: f64,
     /// Absolute duality-gap tolerance.
@@ -297,8 +314,8 @@ pub struct CoppClarabelSettings {
     pub reduced_tol_infeas_rel: f64,
     /// Reduced kappa/tau tolerance for almost-solved status.
     pub reduced_tol_ktratio: f64,
-    /// Enable data equilibration before solving.
-    pub equilibrate_enable: bool,
+    /// Enable data equilibration before solving (`0` or non-zero).
+    pub equilibrate_enable: u8,
     /// Maximum number of equilibration iterations.
     pub equilibrate_max_iter: u32,
     /// Minimum equilibration scaling.
@@ -313,24 +330,24 @@ pub struct CoppClarabelSettings {
     pub min_terminate_step_length: f64,
     /// Maximum solver threads. `0` lets Clarabel choose.
     pub max_threads: u32,
-    /// Whether to use a direct KKT solver. Clarabel currently requires `true`.
-    pub direct_kkt_solver: bool,
+    /// Whether to use a direct KKT solver (`0` or non-zero). Clarabel currently requires non-zero.
+    pub direct_kkt_solver: u8,
     /// Direct linear solver method.
     pub direct_solve_method: CoppClarabelDirectSolveMethod,
-    /// Enable static KKT regularization.
-    pub static_regularization_enable: bool,
+    /// Enable static KKT regularization (`0` or non-zero).
+    pub static_regularization_enable: u8,
     /// Static KKT regularization constant.
     pub static_regularization_constant: f64,
     /// Static KKT regularization proportional term.
     pub static_regularization_proportional: f64,
-    /// Enable dynamic KKT regularization.
-    pub dynamic_regularization_enable: bool,
+    /// Enable dynamic KKT regularization (`0` or non-zero).
+    pub dynamic_regularization_enable: u8,
     /// Dynamic regularization threshold.
     pub dynamic_regularization_eps: f64,
     /// Dynamic regularization shift.
     pub dynamic_regularization_delta: f64,
-    /// Enable iterative refinement for direct solves.
-    pub iterative_refinement_enable: bool,
+    /// Enable iterative refinement for direct solves (`0` or non-zero).
+    pub iterative_refinement_enable: u8,
     /// Iterative-refinement relative tolerance.
     pub iterative_refinement_reltol: f64,
     /// Iterative-refinement absolute tolerance.
@@ -339,10 +356,10 @@ pub struct CoppClarabelSettings {
     pub iterative_refinement_max_iter: u32,
     /// Iterative-refinement stalling ratio.
     pub iterative_refinement_stop_ratio: f64,
-    /// Enable Clarabel presolve.
-    pub presolve_enable: bool,
-    /// Drop structural zeros from sparse inputs before solving.
-    pub input_sparse_dropzeros: bool,
+    /// Enable Clarabel presolve (`0` or non-zero).
+    pub presolve_enable: u8,
+    /// Drop structural zeros from sparse inputs before solving (`0` or non-zero).
+    pub input_sparse_dropzeros: u8,
 }
 
 impl CoppClarabelSettings {
@@ -350,7 +367,7 @@ impl CoppClarabelSettings {
         Self {
             max_iter: settings.max_iter,
             time_limit: settings.time_limit,
-            verbose: settings.verbose,
+            verbose: u8::from(settings.verbose),
             max_step_fraction: settings.max_step_fraction,
             tol_gap_abs: settings.tol_gap_abs,
             tol_gap_rel: settings.tol_gap_rel,
@@ -364,7 +381,7 @@ impl CoppClarabelSettings {
             reduced_tol_infeas_abs: settings.reduced_tol_infeas_abs,
             reduced_tol_infeas_rel: settings.reduced_tol_infeas_rel,
             reduced_tol_ktratio: settings.reduced_tol_ktratio,
-            equilibrate_enable: settings.equilibrate_enable,
+            equilibrate_enable: u8::from(settings.equilibrate_enable),
             equilibrate_max_iter: settings.equilibrate_max_iter,
             equilibrate_min_scaling: settings.equilibrate_min_scaling,
             equilibrate_max_scaling: settings.equilibrate_max_scaling,
@@ -372,29 +389,30 @@ impl CoppClarabelSettings {
             min_switch_step_length: settings.min_switch_step_length,
             min_terminate_step_length: settings.min_terminate_step_length,
             max_threads: settings.max_threads,
-            direct_kkt_solver: settings.direct_kkt_solver,
+            direct_kkt_solver: u8::from(settings.direct_kkt_solver),
             direct_solve_method: CoppClarabelDirectSolveMethod::from_settings(settings),
-            static_regularization_enable: settings.static_regularization_enable,
+            static_regularization_enable: u8::from(settings.static_regularization_enable),
             static_regularization_constant: settings.static_regularization_constant,
             static_regularization_proportional: settings.static_regularization_proportional,
-            dynamic_regularization_enable: settings.dynamic_regularization_enable,
+            dynamic_regularization_enable: u8::from(settings.dynamic_regularization_enable),
             dynamic_regularization_eps: settings.dynamic_regularization_eps,
             dynamic_regularization_delta: settings.dynamic_regularization_delta,
-            iterative_refinement_enable: settings.iterative_refinement_enable,
+            iterative_refinement_enable: u8::from(settings.iterative_refinement_enable),
             iterative_refinement_reltol: settings.iterative_refinement_reltol,
             iterative_refinement_abstol: settings.iterative_refinement_abstol,
             iterative_refinement_max_iter: settings.iterative_refinement_max_iter,
             iterative_refinement_stop_ratio: settings.iterative_refinement_stop_ratio,
-            presolve_enable: settings.presolve_enable,
-            input_sparse_dropzeros: settings.input_sparse_dropzeros,
+            presolve_enable: u8::from(settings.presolve_enable),
+            input_sparse_dropzeros: u8::from(settings.input_sparse_dropzeros),
         }
     }
 
-    fn build(self) -> DefaultSettings<f64> {
-        DefaultSettings::<f64> {
+    fn build(self) -> Result<DefaultSettings<f64>, CoppStatus> {
+        let direct_solve_method = self.direct_solve_method.as_clarabel_name()?.to_owned();
+        Ok(DefaultSettings::<f64> {
             max_iter: self.max_iter,
             time_limit: self.time_limit,
-            verbose: self.verbose,
+            verbose: self.verbose != 0,
             max_step_fraction: self.max_step_fraction,
             tol_gap_abs: self.tol_gap_abs,
             tol_gap_rel: self.tol_gap_rel,
@@ -408,7 +426,7 @@ impl CoppClarabelSettings {
             reduced_tol_infeas_abs: self.reduced_tol_infeas_abs,
             reduced_tol_infeas_rel: self.reduced_tol_infeas_rel,
             reduced_tol_ktratio: self.reduced_tol_ktratio,
-            equilibrate_enable: self.equilibrate_enable,
+            equilibrate_enable: self.equilibrate_enable != 0,
             equilibrate_max_iter: self.equilibrate_max_iter,
             equilibrate_min_scaling: self.equilibrate_min_scaling,
             equilibrate_max_scaling: self.equilibrate_max_scaling,
@@ -416,24 +434,24 @@ impl CoppClarabelSettings {
             min_switch_step_length: self.min_switch_step_length,
             min_terminate_step_length: self.min_terminate_step_length,
             max_threads: self.max_threads,
-            direct_kkt_solver: self.direct_kkt_solver,
+            direct_kkt_solver: self.direct_kkt_solver != 0,
             // Clarabel stores this setting as an owned String, so the short
             // conversion from our C enum name is required by its current API.
-            direct_solve_method: self.direct_solve_method.as_clarabel_name().to_owned(),
-            static_regularization_enable: self.static_regularization_enable,
+            direct_solve_method,
+            static_regularization_enable: self.static_regularization_enable != 0,
             static_regularization_constant: self.static_regularization_constant,
             static_regularization_proportional: self.static_regularization_proportional,
-            dynamic_regularization_enable: self.dynamic_regularization_enable,
+            dynamic_regularization_enable: self.dynamic_regularization_enable != 0,
             dynamic_regularization_eps: self.dynamic_regularization_eps,
             dynamic_regularization_delta: self.dynamic_regularization_delta,
-            iterative_refinement_enable: self.iterative_refinement_enable,
+            iterative_refinement_enable: self.iterative_refinement_enable != 0,
             iterative_refinement_reltol: self.iterative_refinement_reltol,
             iterative_refinement_abstol: self.iterative_refinement_abstol,
             iterative_refinement_max_iter: self.iterative_refinement_max_iter,
             iterative_refinement_stop_ratio: self.iterative_refinement_stop_ratio,
-            presolve_enable: self.presolve_enable,
-            input_sparse_dropzeros: self.input_sparse_dropzeros,
-        }
+            presolve_enable: self.presolve_enable != 0,
+            input_sparse_dropzeros: self.input_sparse_dropzeros != 0,
+        })
     }
 }
 
@@ -443,16 +461,16 @@ impl CoppClarabelSettings {
 pub struct CoppClarabelOptions {
     /// Crate-level verbosity for COPP assembly diagnostics.
     pub verbosity: CoppVerbosity,
-    /// Accept Clarabel status `AlmostSolved` as usable.
-    pub allow_almost_solved: bool,
-    /// Accept Clarabel status `MaxIterations` as usable.
-    pub allow_max_iterations: bool,
-    /// Accept Clarabel status `MaxTime` as usable.
-    pub allow_max_time: bool,
-    /// Accept Clarabel status `CallbackTerminated` as usable.
-    pub allow_callback_terminated: bool,
-    /// Accept Clarabel status `InsufficientProgress` as usable.
-    pub allow_insufficient_progress: bool,
+    /// Accept Clarabel status `AlmostSolved` as usable (`0` or non-zero).
+    pub allow_almost_solved: u8,
+    /// Accept Clarabel status `MaxIterations` as usable (`0` or non-zero).
+    pub allow_max_iterations: u8,
+    /// Accept Clarabel status `MaxTime` as usable (`0` or non-zero).
+    pub allow_max_time: u8,
+    /// Accept Clarabel status `CallbackTerminated` as usable (`0` or non-zero).
+    pub allow_callback_terminated: u8,
+    /// Accept Clarabel status `InsufficientProgress` as usable (`0` or non-zero).
+    pub allow_insufficient_progress: u8,
     /// Advanced raw Clarabel solver settings.
     pub clarabel_settings: CoppClarabelSettings,
 }
@@ -466,25 +484,27 @@ impl CoppClarabelOptions {
 
         Ok(Self {
             verbosity: options.verbosity().into(),
-            allow_almost_solved: true,
-            allow_max_iterations: false,
-            allow_max_time: false,
-            allow_callback_terminated: false,
-            allow_insufficient_progress: false,
+            allow_almost_solved: 1,
+            allow_max_iterations: 0,
+            allow_max_time: 0,
+            allow_callback_terminated: 0,
+            allow_insufficient_progress: 0,
             clarabel_settings: CoppClarabelSettings::from_settings(options.clarabel_settings()),
         })
     }
 
-    pub(crate) fn build(self) -> ClarabelOptions {
-        ClarabelOptions {
-            verbosity: self.verbosity.into(),
-            clarabel_settings: self.clarabel_settings.build(),
-            allow_almost_solved: self.allow_almost_solved,
-            allow_max_iterations: self.allow_max_iterations,
-            allow_max_time: self.allow_max_time,
-            allow_callback_terminated: self.allow_callback_terminated,
-            allow_insufficient_progress: self.allow_insufficient_progress,
-        }
+    pub(crate) fn build(self) -> Result<ClarabelOptions, CoppStatus> {
+        let verbosity: crate::diag::Verbosity = self.verbosity.try_into()?;
+        let clarabel_settings = self.clarabel_settings.build()?;
+        ClarabelOptionsBuilder::with_clarabel_setting(clarabel_settings)
+            .verbosity(verbosity)
+            .allow_almost_solved(self.allow_almost_solved != 0)
+            .allow_max_iterations(self.allow_max_iterations != 0)
+            .allow_max_time(self.allow_max_time != 0)
+            .allow_callback_terminated(self.allow_callback_terminated != 0)
+            .allow_insufficient_progress(self.allow_insufficient_progress != 0)
+            .build()
+            .map_err(|error| CoppStatus::from(&error))
     }
 }
 
@@ -500,16 +520,16 @@ pub unsafe extern "C" fn copp_clarabel_default_options(
     out_options: *mut CoppClarabelOptions,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_options.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
+    let out_options = match checked_out_ptr(out_options) {
+        Ok(ptr) => ptr,
+        Err(status) => return status.into_ffi_status(),
+    };
 
     match catch_unwind(AssertUnwindSafe(|| {
         let options = CoppClarabelOptions::default_options()?;
-        // SAFETY: `out_options` was checked for null above and is expected to
-        // be valid for one write by the C ABI contract.
+        // SAFETY: `out_options` was validated via `checked_out_ptr` above.
         unsafe {
-            out_options.write(options);
+            out_options.as_ptr().write(options);
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -549,22 +569,41 @@ pub unsafe extern "C" fn copp_clarabel_solution_to_profile_2nd(
     out_a: *mut CoppVecF64,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    let out_a = match CoppVecF64::out_ptr(out_a) {
-        Ok(out_a) => out_a,
-        Err(status) => return status,
-    };
-    // SAFETY: `out_a` was checked for null above and is expected to be valid
-    // for one write by the C ABI contract.
-    unsafe {
-        CoppVecF64::write_empty_to(out_a);
-    }
-
     match catch_unwind(AssertUnwindSafe(|| {
+        let out_a = CoppVecF64::out_ptr(out_a)?;
+        // SAFETY: `out_a` was checked for null and alignment above and is expected to
+        // be valid for one write by the C ABI contract.
+        unsafe {
+            CoppVecF64::write_empty_to(out_a);
+        }
+        check_alloc_bytes(s_len.checked_mul(std::mem::size_of::<f64>())).map_err(|reason| {
+            set_last_error_message(
+                CoppStatus::InvalidArgument,
+                format!("profile length {s_len} is too large: {reason}"),
+            );
+            CoppStatus::InvalidArgument
+        })?;
         // SAFETY: The C ABI contract requires non-empty input slices to point
         // to valid contiguous `double` arrays for the duration of this call.
         let x = unsafe { x.as_slice()? };
-        let mut a = vec![0.0; s_len];
-        for (dst, src) in a.iter_mut().zip(x.iter()) {
+        let copy_len = x.len().min(s_len);
+        if !x[..copy_len].iter().all(|v| v.is_finite()) {
+            set_last_error_message(
+                CoppStatus::InvalidArgument,
+                "primal solution vector `x` contains non-finite values",
+            );
+            return Err(CoppStatus::InvalidArgument);
+        }
+        let mut a = Vec::new();
+        a.try_reserve_exact(s_len).map_err(|_| {
+            set_last_error_message(
+                CoppStatus::AllocationFailed,
+                format!("failed to allocate profile buffer of length {s_len}"),
+            );
+            CoppStatus::AllocationFailed
+        })?;
+        a.resize(s_len, 0.0);
+        for (dst, src) in a.iter_mut().zip(x[..copy_len].iter()) {
             *dst = src.max(0.0);
         }
         // SAFETY: Same checked output location as above.
@@ -613,16 +652,12 @@ pub unsafe extern "C" fn copp_clarabel_solution_to_profile_3rd(
     out_profile: *mut CoppProfile3rd,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_profile.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-    // SAFETY: `out_profile` was checked for null above and is expected to be
-    // valid for one write by the C ABI contract.
-    unsafe {
-        out_profile.write(CoppProfile3rd::empty());
-    }
-
     match catch_unwind(AssertUnwindSafe(|| {
+        let out_profile = checked_out_ptr(out_profile)?;
+        // SAFETY: `out_profile` was validated via `checked_out_ptr` above.
+        unsafe {
+            out_profile.as_ptr().write(CoppProfile3rd::empty());
+        }
         // SAFETY: The C ABI contract requires non-empty input slices to point
         // to valid contiguous `double` arrays for the duration of this call.
         let s = unsafe { s.as_slice()? };
@@ -631,18 +666,54 @@ pub unsafe extern "C" fn copp_clarabel_solution_to_profile_3rd(
         if s.len() < 2 {
             return Err(CoppStatus::InvalidShape);
         }
-        if num_stationary_start + num_stationary_end >= s.len() {
+        if !s.iter().all(|v| v.is_finite()) {
+            set_last_error_message(
+                CoppStatus::InvalidArgument,
+                "station vector `s` entries must be finite",
+            );
+            return Err(CoppStatus::InvalidArgument);
+        }
+        if !s.windows(2).all(|w| w[0] < w[1]) {
+            set_last_error_message(
+                CoppStatus::ConstraintNonIncreasingS,
+                "station vector `s` must be strictly increasing",
+            );
+            return Err(CoppStatus::ConstraintNonIncreasingS);
+        }
+        if num_stationary_start
+            .checked_add(num_stationary_end)
+            .is_none_or(|sum| sum >= s.len())
+        {
             return Err(CoppStatus::InvalidArgument);
         }
         let min_x_len = s.len().checked_mul(2).ok_or(CoppStatus::InvalidShape)?;
+        check_alloc_bytes(min_x_len.checked_mul(std::mem::size_of::<f64>())).map_err(|reason| {
+            set_last_error_message(
+                CoppStatus::AllocationFailed,
+                format!("profile length {} is too large: {reason}", s.len()),
+            );
+            CoppStatus::AllocationFailed
+        })?;
         if x.len() < min_x_len {
             return Err(CoppStatus::InvalidShape);
         }
+        if !x[..min_x_len].iter().all(|v| v.is_finite()) {
+            set_last_error_message(
+                CoppStatus::InvalidArgument,
+                "primal solution vector `x` contains non-finite values",
+            );
+            return Err(CoppStatus::InvalidArgument);
+        }
 
-        let profile = clarabel_to_copp3_solution(x, s, (num_stationary_start, num_stationary_end));
+        let profile = try_clarabel_to_copp3_solution(
+            x,
+            s,
+            (num_stationary_start, num_stationary_end),
+        )
+        .map_err(|error| CoppStatus::from(&error))?;
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_profile.write(CoppProfile3rd::from_parts(
+            out_profile.as_ptr().write(CoppProfile3rd::from_parts(
                 profile.a,
                 profile.b,
                 profile.num_stationary,
@@ -662,9 +733,10 @@ pub unsafe extern "C" fn copp_clarabel_solution_to_profile_3rd(
 /// `a(s) = (ds/dt)^2` profile.
 ///
 /// Supported objective kinds are `Time`, `Linear`, `ThermalEnergy`, and
-/// `TotalVariationTorque`.  The torque objectives use the robot's stored
-/// inverse-dynamics callback when provided, otherwise point dynamics
-/// (`tau = ddq`) is used.
+/// `TotalVariationTorque`. The torque objectives need `problem.instance` or
+/// `problem.torque_coefficients`; with the instance alone they use the
+/// inverse dynamics of its robot, and a robot created without them gives
+/// `COPP_STATUS_SOLVER_INVALID_INPUT`.
 ///
 /// On success, `out_a` owns a COPP-allocated vector over the closed station
 /// interval and must be released with `copp_vec_f64_free`.
@@ -676,7 +748,7 @@ pub unsafe extern "C" fn copp_clarabel_solution_to_profile_3rd(
 /// ```c
 /// struct CoppClarabelOptions options;
 /// struct Copp2Problem problem = {
-///     robot, 0, n - 1, 0.0, 0.0, objectives, num_objectives,
+///     instance, constraints, 0, n - 1, 0.0, 0.0, objectives, num_objectives,
 /// };
 /// struct CoppVecF64 a = {0};
 ///
@@ -687,13 +759,14 @@ pub unsafe extern "C" fn copp_clarabel_solution_to_profile_3rd(
 /// ```
 ///
 /// # Safety
-/// `problem.robot` must be a non-null handle returned by `copp_robot_create`
-/// and must remain valid for the duration of this call. `problem.objectives`
+/// `problem.constraints` must be a live handle, and `problem.instance` and
+/// `problem.torque_coefficients` live handles or null. The handles must remain
+/// valid for the duration of this call and must not be released or modified
+/// concurrently during the solve. `problem.objectives`
 /// must be valid for `problem.num_objectives` reads when
-/// `problem.num_objectives` is non-zero. If the robot has a stored
-/// inverse-dynamics callback, it must remain valid for this call. The robot
-/// must not be freed or mutated concurrently during the solve. `out_a` must
-/// be valid for one `CoppVecF64` write.
+/// `problem.num_objectives` is non-zero. The inverse-dynamics callback of the
+/// robot, if any, must remain valid for this call. `out_a` must be valid for
+/// one `CoppVecF64` write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp2_socp(
     problem: Copp2Problem,
@@ -712,28 +785,27 @@ pub unsafe extern "C" fn copp2_socp(
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI contract requires `problem.robot` to be a live
-        // handle created by this module for the duration of this call.
-        let inner = unsafe { CoppRobot::inner(problem.robot) }.ok_or(CoppStatus::NullPointer)?;
-        let robot = &inner.robot;
+        // SAFETY: The C ABI contract requires the rows handle of `problem` to
+        // be live for the duration of this call.
+        let rows = unsafe { ProblemRows::borrow(problem.instance, problem.constraints)? };
         // SAFETY: Objective descriptors are borrowed only during this call.
-        let objectives = unsafe { objective_slice(problem.objectives, problem.num_objectives)? };
-        let objectives = objectives
-            .iter()
-            .map(|objective| {
-                // SAFETY: Objective descriptors are borrowed only during this call.
-                unsafe { objective.as_rust_objective(true) }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let options = options.build();
-        let problem = Copp2ProblemBuilder::new(
-            robot,
-            (problem.idx_s_start, problem.idx_s_final),
-            (problem.a_start, problem.a_final),
-            &objectives,
-        )
-        .build()
-        .map_err(|error| CoppStatus::from(&error))?;
+        let objective_descs = unsafe { objective_slice(problem.objectives, problem.num_objectives)? };
+        let mut objectives = Vec::new();
+        objectives
+            .try_reserve_exact(objective_descs.len())
+            .map_err(|_| CoppStatus::AllocationFailed)?;
+        for objective in objective_descs {
+            // SAFETY: Objective descriptors are borrowed only during this call.
+            objectives.push(unsafe { objective.as_rust_objective(true)? });
+        }
+        let options = options.build()?;
+        // SAFETY: The C ABI contract requires a non-null handle to be live for
+        // the duration of this call.
+        let torque = unsafe { problem_torque_coefficients(problem.torque_coefficients)? };
+        let problem = problem
+            .builder(&rows, torque.as_deref(), &objectives)
+            .build()
+            .map_err(|error| CoppStatus::from(&error))?;
         let a = rust_copp2_socp(&problem, &options).map_err(|error| CoppStatus::from(&error))?;
 
         // SAFETY: Same checked output location as above.
@@ -751,7 +823,7 @@ pub unsafe extern "C" fn copp2_socp(
 ///
 /// This expert entry follows the advanced-diagnostics convention: true
 /// runtime failures still return a non-OK `CoppStatus`, but non-accepted
-/// Clarabel statuses are reported inside `out_result` with `has_a == false`
+/// Clarabel statuses are reported inside `out_result` with `has_a == 0`
 /// and the function returns `COPP_STATUS_OK`.
 ///
 /// # Example
@@ -787,44 +859,45 @@ pub unsafe extern "C" fn copp2_socp_expert(
     out_result: *mut Copp2SocpResult,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_result.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-    // SAFETY: `out_result` was checked for null above and is expected to be
-    // valid for one write by the C ABI contract.
+    let out_result = match checked_out_ptr(out_result) {
+        Ok(ptr) => ptr,
+        Err(status) => return status.into_ffi_status(),
+    };
+    // SAFETY: `out_result` was validated via `checked_out_ptr` above.
     unsafe {
-        out_result.write(Copp2SocpResult::empty());
+        out_result.as_ptr().write(Copp2SocpResult::empty());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI contract requires `problem.robot` to be a live
-        // handle created by this module for the duration of this call.
-        let inner = unsafe { CoppRobot::inner(problem.robot) }.ok_or(CoppStatus::NullPointer)?;
-        let robot = &inner.robot;
+        // SAFETY: The C ABI contract requires the rows handle of `problem` to
+        // be live for the duration of this call.
+        let rows = unsafe { ProblemRows::borrow(problem.instance, problem.constraints)? };
         // SAFETY: Objective descriptors are borrowed only during this call.
-        let objectives = unsafe { objective_slice(problem.objectives, problem.num_objectives)? };
-        let objectives = objectives
-            .iter()
-            .map(|objective| {
-                // SAFETY: Objective descriptors are borrowed only during this call.
-                unsafe { objective.as_rust_objective(true) }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let options = options.build();
-        let problem = Copp2ProblemBuilder::new(
-            robot,
-            (problem.idx_s_start, problem.idx_s_final),
-            (problem.a_start, problem.a_final),
-            &objectives,
-        )
-        .build()
-        .map_err(|error| CoppStatus::from(&error))?;
+        let objective_descs = unsafe { objective_slice(problem.objectives, problem.num_objectives)? };
+        let mut objectives = Vec::new();
+        objectives
+            .try_reserve_exact(objective_descs.len())
+            .map_err(|_| CoppStatus::AllocationFailed)?;
+        for objective in objective_descs {
+            // SAFETY: Objective descriptors are borrowed only during this call.
+            objectives.push(unsafe { objective.as_rust_objective(true)? });
+        }
+        let options = options.build()?;
+        // SAFETY: The C ABI contract requires a non-null handle to be live for
+        // the duration of this call.
+        let torque = unsafe { problem_torque_coefficients(problem.torque_coefficients)? };
+        let problem = problem
+            .builder(&rows, torque.as_deref(), &objectives)
+            .build()
+            .map_err(|error| CoppStatus::from(&error))?;
         let expert =
             rust_copp2_socp_expert(&problem, &options).map_err(|error| CoppStatus::from(&error))?;
         let objective_breakdown = expert
             .result
             .as_ref()
-            .map(|a| objective_value_copp2_opt(robot, problem.idx_s_interval.0, &objectives, a));
+            .map(|a| objective_value_copp2_opt(&problem, problem.idx_s_interval.0, &objectives, a))
+            .transpose()
+            .map_err(|error| CoppStatus::from(&error))?;
         let result = Copp2SocpResult::from_solution(
             expert.result,
             expert.solution,
@@ -833,7 +906,7 @@ pub unsafe extern "C" fn copp2_socp_expert(
         );
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_result.write(result);
+            out_result.as_ptr().write(result);
         }
         Ok(CoppStatus::Ok)
     })) {
@@ -848,8 +921,9 @@ pub unsafe extern "C" fn copp2_socp_expert(
 /// with this function instead of freeing `result.a` manually.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp2_socp_result_free(result: Copp2SocpResult) {
-    result.free();
-    clear_last_error();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        result.free();
+    }));
 }
 
 #[cfg(test)]
@@ -1046,7 +1120,7 @@ mod tests {
 
         assert_eq!(max_iter, expected.max_iter);
         assert_eq!(time_limit, expected.time_limit);
-        assert_eq!(verbose, expected.verbose);
+        assert_eq!(verbose != 0, expected.verbose);
         assert_eq!(max_step_fraction, expected.max_step_fraction);
         assert_eq!(tol_gap_abs, expected.tol_gap_abs);
         assert_eq!(tol_gap_rel, expected.tol_gap_rel);
@@ -1060,7 +1134,7 @@ mod tests {
         assert_eq!(reduced_tol_infeas_abs, expected.reduced_tol_infeas_abs);
         assert_eq!(reduced_tol_infeas_rel, expected.reduced_tol_infeas_rel);
         assert_eq!(reduced_tol_ktratio, expected.reduced_tol_ktratio);
-        assert_eq!(equilibrate_enable, expected.equilibrate_enable);
+        assert_eq!(equilibrate_enable != 0, expected.equilibrate_enable);
         assert_eq!(equilibrate_max_iter, expected.equilibrate_max_iter);
         assert_eq!(equilibrate_min_scaling, expected.equilibrate_min_scaling);
         assert_eq!(equilibrate_max_scaling, expected.equilibrate_max_scaling);
@@ -1074,13 +1148,13 @@ mod tests {
             expected.min_terminate_step_length
         );
         assert_eq!(max_threads, expected.max_threads);
-        assert_eq!(direct_kkt_solver, expected.direct_kkt_solver);
+        assert_eq!(direct_kkt_solver != 0, expected.direct_kkt_solver);
         assert_eq!(
             direct_solve_method,
             CoppClarabelDirectSolveMethod::from_settings(expected)
         );
         assert_eq!(
-            static_regularization_enable,
+            static_regularization_enable != 0,
             expected.static_regularization_enable
         );
         assert_eq!(
@@ -1092,7 +1166,7 @@ mod tests {
             expected.static_regularization_proportional
         );
         assert_eq!(
-            dynamic_regularization_enable,
+            dynamic_regularization_enable != 0,
             expected.dynamic_regularization_enable
         );
         assert_eq!(
@@ -1104,7 +1178,7 @@ mod tests {
             expected.dynamic_regularization_delta
         );
         assert_eq!(
-            iterative_refinement_enable,
+            iterative_refinement_enable != 0,
             expected.iterative_refinement_enable
         );
         assert_eq!(
@@ -1123,8 +1197,8 @@ mod tests {
             iterative_refinement_stop_ratio,
             expected.iterative_refinement_stop_ratio
         );
-        assert_eq!(presolve_enable, expected.presolve_enable);
-        assert_eq!(input_sparse_dropzeros, expected.input_sparse_dropzeros);
+        assert_eq!(presolve_enable != 0, expected.presolve_enable);
+        assert_eq!(input_sparse_dropzeros != 0, expected.input_sparse_dropzeros);
     }
 
     fn assert_c_options_eq(actual: CoppClarabelOptions, expected: &ClarabelOptions) {
@@ -1139,15 +1213,15 @@ mod tests {
         } = actual;
 
         assert_eq!(verbosity, expected.verbosity.into());
-        assert_eq!(allow_almost_solved, expected.allow_almost_solved);
-        assert_eq!(allow_max_iterations, expected.allow_max_iterations);
-        assert_eq!(allow_max_time, expected.allow_max_time);
+        assert_eq!(allow_almost_solved != 0, expected.allow_almost_solved);
+        assert_eq!(allow_max_iterations != 0, expected.allow_max_iterations);
+        assert_eq!(allow_max_time != 0, expected.allow_max_time);
         assert_eq!(
-            allow_callback_terminated,
+            allow_callback_terminated != 0,
             expected.allow_callback_terminated
         );
         assert_eq!(
-            allow_insufficient_progress,
+            allow_insufficient_progress != 0,
             expected.allow_insufficient_progress
         );
         assert_c_settings_eq(clarabel_settings, &expected.clarabel_settings);
@@ -1166,11 +1240,15 @@ mod tests {
                 CoppClarabelDirectSolveMethod::from_clarabel_name(name),
                 method
             );
-            assert_eq!(method.as_clarabel_name(), name);
+            assert_eq!(method.as_clarabel_name(), Ok(name));
         }
         assert_eq!(
             CoppClarabelDirectSolveMethod::from_clarabel_name("unknown"),
             CoppClarabelDirectSolveMethod::Auto
+        );
+        assert_eq!(
+            CoppClarabelDirectSolveMethod(99).as_clarabel_name(),
+            Err(CoppStatus::InvalidArgument)
         );
     }
 
@@ -1180,7 +1258,7 @@ mod tests {
         let c_settings = CoppClarabelSettings::from_settings(&settings);
 
         assert_c_settings_eq(c_settings, &settings);
-        assert_settings_eq(&c_settings.build(), &settings);
+        assert_settings_eq(&c_settings.build().unwrap(), &settings);
     }
 
     #[test]
@@ -1205,14 +1283,15 @@ mod tests {
     fn clarabel_options_build_maps_all_fields() {
         let actual = CoppClarabelOptions {
             verbosity: CoppVerbosity::Debug,
-            allow_almost_solved: false,
-            allow_max_iterations: true,
-            allow_max_time: true,
-            allow_callback_terminated: false,
-            allow_insufficient_progress: true,
+            allow_almost_solved: 0,
+            allow_max_iterations: 1,
+            allow_max_time: 1,
+            allow_callback_terminated: 0,
+            allow_insufficient_progress: 1,
             clarabel_settings: CoppClarabelSettings::from_settings(&custom_settings("mkl")),
         }
-        .build();
+        .build()
+        .unwrap();
 
         let ClarabelOptions {
             verbosity,
@@ -1231,5 +1310,22 @@ mod tests {
         assert!(!allow_callback_terminated);
         assert!(allow_insufficient_progress);
         assert_settings_eq(&clarabel_settings, &custom_settings("mkl"));
+    }
+
+    #[test]
+    fn clarabel_profile_length_above_the_allocation_limit_is_an_argument_error() {
+        let limit = crate::diag::MAX_ALLOC_BYTES;
+        let x = CoppSliceF64 {
+            data: std::ptr::null(),
+            len: 0,
+        };
+        for s_len in [limit / std::mem::size_of::<f64>() + 1, usize::MAX] {
+            let mut out = MaybeUninit::<CoppVecF64>::uninit();
+            let status =
+                unsafe { copp_clarabel_solution_to_profile_2nd(s_len, x, out.as_mut_ptr()) };
+            assert_eq!(status, CoppStatus::InvalidArgument);
+            let message = crate::ffi::c::core::status::current_last_error_message_lossy().unwrap();
+            assert!(message.contains(&format!("limit of {limit} bytes")));
+        }
     }
 }

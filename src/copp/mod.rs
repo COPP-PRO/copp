@@ -1,4 +1,4 @@
-//! Internal COPP/TOPP namespace and crate-level facade.
+//! Internal implementation of the TOPP/COPP solvers (crate-private).
 //!
 //! # Method identity
 //! This module is the root namespace for:
@@ -10,12 +10,12 @@
 //! for stable public entry points.
 //!
 //! # Submodule responsibilities
-//! - `constraints` (**public**): station-indexed circular storage and constraint access layer.
-//! - `copp2` (**crate-private**): second-order formulation + DP/optimization internals.
-//! - `copp3` (**crate-private**): third-order formulation + DP/optimization internals.
-//! - `clarabel_backend` (crate-private module, selectively re-exported): Clarabel options/types.
-//! - `general` (crate-private module, selectively re-exported): shared enums/helpers used by APIs.
-//! - `objectives` (crate-private module, selectively re-exported): objective descriptors for COPP.
+//! - [`constraints`] (**public**): station-indexed circular storage and constraint access layer.
+//! - [`copp2`] (**crate-private**): second-order formulation + DP/optimization internals.
+//! - [`copp3`] (**crate-private**): third-order problem formulations and solvers.
+//! - [`clarabel_backend`] (crate-private module, selectively re-exported): Clarabel options/types.
+//! - [`general`] (crate-private module, selectively re-exported): shared enums/helpers used by APIs.
+//! - [`objectives`] (crate-private module, selectively re-exported): objective descriptors for COPP.
 //!
 //! # Export policy (facade design)
 //! This module acts as a **thin public facade**:
@@ -33,7 +33,9 @@ pub(crate) mod copp2;
 pub(crate) mod copp3;
 pub(crate) mod general;
 pub(crate) mod objectives;
+pub(crate) mod problem_input;
 
 pub(crate) use clarabel_backend::*;
 pub use general::*;
 pub use objectives::*;
+pub use problem_input::{ProblemInput, TorqueCoefficients};

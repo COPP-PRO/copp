@@ -409,8 +409,72 @@ static int run_padded_column_major_waypoint_test(void)
     return 0;
 }
 
+static int test_straight_paths(void)
+{
+    const double start[] = {0, 0};
+    const double finish[] = {2, 4};
+    const double samples[] = {1, 3, 5};
+    const CoppSliceF64 a = {start, 2}, b = {finish, 2};
+    CoppPath *line = NULL;
+    CoppMatrixF64 q = {0}, dq = {0}, ddq = {0}, dddq = {0};
+    if (expect_ok(copp_path_from_line_segment(a, b, 2, 4, COPP_PATH_OUT_OF_RANGE_MODE_CLAMP, &line),
+                  "copp_path_from_line_segment"))
+    {
+        return 1;
+    }
+    const CoppStatus status = copp_path_evaluate_up_to_3rd(
+        line, (CoppSliceF64){samples, 3}, &q, &dq, &ddq, &dddq);
+    copp_path_free(line);
+    if (expect_ok(status, "copp_path_evaluate_up_to_3rd"))
+    {
+        return 1;
+    }
+    assert(matrix_get(&q, 0, 0) == 0 && matrix_get(&q, 1, 2) == 4);
+    assert(matrix_get(&q, 0, 1) == 1 && matrix_get(&q, 1, 1) == 2);
+    assert(matrix_get(&dq, 0, 1) == 1 && matrix_get(&dq, 1, 1) == 2);
+    assert(matrix_get(&ddq, 0, 1) == 0 && matrix_get(&dddq, 1, 1) == 0);
+    copp_matrix_f64_free(q);
+    copp_matrix_f64_free(dq);
+    copp_matrix_f64_free(ddq);
+    copp_matrix_f64_free(dddq);
+
+    assert(copp_path_from_line_segment(a, a, 0, 1, COPP_PATH_OUT_OF_RANGE_MODE_ERROR, &line)
+           == COPP_STATUS_PATH_DUPLICATE_WAYPOINT);
+    assert(line == NULL);
+    assert(copp_path_from_line_segment(a, b, 1, 1, COPP_PATH_OUT_OF_RANGE_MODE_ERROR, &line)
+           == COPP_STATUS_PATH_INVALID_RANGE);
+    assert(copp_path_from_line_segment(a, b, 0, 1, COPP_PATH_OUT_OF_RANGE_MODE_ERROR, NULL)
+           == COPP_STATUS_NULL_POINTER);
+
+    // A corner and an immediate reversal. The last column is mutable for the error case.
+    double points[] = {0, 2, 2, 2, 0, 0, 3, 0};
+    const CoppMatrixViewF64 view = {points, 2, 4, COPP_MATRIX_LAYOUT_ROW_MAJOR, 4};
+    CoppPath *legs[3] = {NULL, NULL, NULL};
+    const double s[] = {0, 2, 5, 8};
+    assert(copp_path_from_polyline_legs(view, legs, 2) == COPP_STATUS_INVALID_ARGUMENT);
+    assert(copp_path_from_polyline_legs(view, NULL, 3) == COPP_STATUS_NULL_POINTER);
+    if (expect_ok(copp_path_from_polyline_legs(view, legs, 3), "copp_path_from_polyline_legs"))
+    {
+        return 1;
+    }
+    points[7] = 3;
+    assert(copp_path_from_polyline_legs(view, legs, 3) == COPP_STATUS_PATH_DUPLICATE_WAYPOINT);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        double lo = 0, hi = 0;
+        assert(copp_path_s_range(legs[i], &lo, &hi) == COPP_STATUS_OK);
+        assert(lo == s[i] && hi == s[i + 1]);
+        copp_path_free(legs[i]);
+    }
+    return 0;
+}
+
 int main(void)
 {
+    if (test_straight_paths())
+    {
+        return 1;
+    }
     enum
     {
         DIM = 3,
@@ -612,6 +676,35 @@ int main(void)
         copp_matrix_f64_free(ddq2);
         copp_path_free(path);
         return 1;
+    }
+
+    /* Verify custom path callback errors propagate status + detail without panicking. */
+    {
+        struct CoppPath *mismatch_path = NULL;
+        status = copp_path_from_evaluator_2nd(
+            3,
+            0.0,
+            1.0,
+            polynomial_evaluate_2nd,
+            NULL,
+            &mismatch_path);
+        assert(status == COPP_STATUS_OK);
+        copp_set_last_error_message(
+            COPP_STATUS_PATH_DIMENSION_MISMATCH,
+            "custom C evaluator rejected dimension");
+        const double s_probe[2] = {0.0, 0.5};
+        struct CoppMatrixF64 mq = {NULL, 0, 0, 0};
+        struct CoppMatrixF64 mdq = {NULL, 0, 0, 0};
+        struct CoppMatrixF64 mddq = {NULL, 0, 0, 0};
+        status = copp_path_evaluate_up_to_2nd(
+            mismatch_path,
+            (struct CoppSliceF64){s_probe, 2},
+            &mq,
+            &mdq,
+            &mddq);
+        assert(status == COPP_STATUS_PATH_DIMENSION_MISMATCH);
+        assert(copp_last_error_code() == COPP_STATUS_PATH_DIMENSION_MISMATCH);
+        copp_path_free(mismatch_path);
     }
 
     printf("Path C evaluation smoke test passed: dim=%zu, waypoint q.cols=%zu, dense q.cols=%zu\n",

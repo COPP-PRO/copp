@@ -12,9 +12,9 @@ classdef Options < copp.solver.topp2_ra.Options
             %OPTIONS Construct TOPP2 reach-set options with optional overrides.
             arguments
                 opts.lp_feas_tol (1,1) double {mustBeReal, mustBeFinite, mustBePositive} = 1.0e-8
-                opts.a_cmp_abs_tol (1,1) double {mustBeReal, mustBeFinite, mustBePositive} = 1.0e-8
-                opts.a_cmp_rel_tol (1,1) double {mustBeReal, mustBeFinite, mustBePositive} = 1.0e-8
-                opts.verbosity (1,1) string {mustBeMember(opts.verbosity, ["silent", "summary", "debug", "trace"])} = "silent"
+                opts.a_cmp_abs_tol (1,1) double {mustBeReal, mustBeFinite, mustBeNonnegative} = 1.0e-8
+                opts.a_cmp_rel_tol (1,1) double {mustBeReal, mustBeFinite, mustBeNonnegative} = 1.0e-8
+                opts.verbosity = "silent"
             end
 
             obj@copp.solver.topp2_ra.Options( ...

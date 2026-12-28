@@ -3,12 +3,13 @@ classdef test_reach_set2 < matlab.unittest.TestCase
 
     methods (Test)
         function backward_and_bidirectional_return_bounds(testCase)
-            % This exercises Robot.set_q_from_path_2nd by sampling q(s)=s
-            % from a callback-backed Path before adding second-order limits.
+            % This exercises Robot.track with a callback-backed Path q(s)=s:
+            % the instance evaluates the path on its stations and compiles the
+            % second-order limits of the robot.
             n = 7;
-            [robot, cleaner] = path_sampled_robot(n);
+            [instance, constraints, cleaner] = path_tracked_instance(n);
             problem = copp.solver.reach_set2.Problem( ...
-                robot, ...
+                {instance, constraints}, ...
                 idx_s_interval=[1, n], ...
                 a_boundary=[0, 0]);
             options = copp.solver.reach_set2.Options();
@@ -59,21 +60,34 @@ classdef test_reach_set2 < matlab.unittest.TestCase
             testCase.verifyEqual(reach.a_max(2), 0.0, AbsTol=0.0);
             testCase.verifyEqual(reach.a_min(2), 0.0, AbsTol=0.0);
         end
+
+        function reach_set2_options_normalize_verbosity_case_insensitively(testCase)
+            opts = copp.solver.reach_set2.Options(verbosity="SUMMARY");
+            testCase.verifyEqual(opts.verbosity, "summary");
+            opts_enum = copp.solver.reach_set2.Options(verbosity=copp.diag.Verbosity.trace);
+            testCase.verifyEqual(opts_enum.verbosity, "trace");
+            testCase.verifyError( ...
+                @() copp.solver.reach_set2.Options(verbosity="invalid"), ...
+                'copp:InvalidArgument');
+        end
     end
 end
 
-function [robot, cleaner] = path_sampled_robot(n)
-%PATH_SAMPLED_ROBOT Build a 1D robot by sampling q(s)=s from a Path.
-robot = copp.Robot(1, n);
-cleaner = onCleanup(@() robot.release());
+function [instance, constraints, cleaner] = path_tracked_instance(n)
+%PATH_TRACKED_INSTANCE Track q(s) = s from a Path on one joint with
+%-1 <= dq/dt <= 1 and -1 <= d2q/dt2 <= 1.
+robot = copp.Robot(1);
+limits = copp.LimitSet(robot);
+limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    .with_component_velocity(1, -1) ...
+    .with_component_acceleration(1, -1));
 
 s = linspace(0.0, 1.0, n).';
-robot.append_s(s);
 path = copp.Path.from_evaluator_2nd(@linear_path_2nd, dim=1, s_range=[0, 1]);
 path_cleaner = onCleanup(@() path.release());
-robot.set_q_from_path_2nd(path);
-robot.add_velocity_limits(1, -1);
-robot.add_acceleration_limits(1, -1);
+instance = robot.track(robot.config(), path, s);
+constraints = instance.generate_constraints(limits);
+cleaner = onCleanup(@() instance.release());
 clear path_cleaner
 end
 

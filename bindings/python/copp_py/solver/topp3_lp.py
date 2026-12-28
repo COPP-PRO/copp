@@ -1,8 +1,9 @@
-r"""TOPP3 linear-objective approximation backed by Clarabel."""
-
 from __future__ import annotations
 
 from .. import _native
+
+# The docstring is written in the extension module, with its Chinese translation.
+__doc__ = _native._doc_solver_topp3_lp.__doc__
 
 Problem = _native.Topp3Problem
 Options = _native.ClarabelOptions
@@ -11,13 +12,24 @@ Result = _native.Copp3ClarabelResult
 
 
 def solve(problem: Problem, options: Options | None = None) -> Profile:
-    """Solve a TOPP3 problem with the Clarabel LP backend."""
     return _native.topp3_lp(problem, options)
 
 
 def solve_expert(problem: Problem, options: Options | None = None) -> Result:
-    """Solve TOPP3-LP and return raw Clarabel diagnostics."""
     return _native.topp3_lp_expert(problem, options)
 
 
-__all__ = ["Problem", "Options", "Profile", "Result", "solve", "solve_expert"]
+# One text for both names: the function has the documentation of the native
+# function that it calls.
+solve.__doc__ = _native.topp3_lp.__doc__
+solve_expert.__doc__ = _native.topp3_lp_expert.__doc__
+
+
+__all__ = [
+    "Options",
+    "Problem",
+    "Profile",
+    "Result",
+    "solve",
+    "solve_expert",
+]

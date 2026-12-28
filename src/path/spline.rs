@@ -10,14 +10,16 @@
 //!
 //! All splines are **odd-order**:
 //! $$
-//! p = 2m + 1,\quad m \ge 1.
+//! p = 2m + 1,\quad 1 \le m \le 10 \quad (3 \le p \le 21).
 //! $$
-//!   - order 3 (m=1): C2 cubic, boundary specifies v at both ends
-//!   - order 5 (m=2): C4 quintic, boundary specifies v,a at both ends
-//!   - order 7 (m=3): C6 septic, boundary specifies v,a,j at both ends
+//!   - order 3 (m=1): C2 cubic, boundary specifies normalised `h * q'(s)` at both ends
+//!   - order 5 (m=2): C4 quintic, boundary specifies normalised `u_1, u_2` at both ends
+//!   - order 7 (m=3): C6 septic, boundary specifies normalised `u_1..u_3` at both ends
+//!   - up to order 21 (m=10): C20 polynomial, exact integer endpoint inversion + equilibrated block-Thomas
 //!
-//! The user supplies `start_state` and `end_state` matrices of shape `(dim, m)`,
-//! where column `r-1` contains the r-th derivative value at the endpoint.
+//! The user supplies [`start_state`](SplineConfig::start_state) and [`end_state`](SplineConfig::end_state) matrices of shape `(dim, m)`,
+//! where column `r-1` (`r = 1..=m`) stores the normalized local Taylor coefficient
+//! `u_r = (h^r / r!) * d^r q / ds^r` for uniform segment step `h = (s_max - s_min) / (N - 1)`.
 //! `None` means all-zero (the most common default).
 //!
 //! Internally, all orders share a single `solve_general_thomas` solver that
@@ -28,12 +30,20 @@
 //! $$
 //! continuity.
 
-use crate::diag::PathError;
+use crate::diag::{PathError, try_reserve_vec};
+use crate::math::float::FloatMulAdd;
 use crate::path::OutOfRangeMode;
 use nalgebra::{DMatrix, DMatrixView, DVector};
 use rayon::prelude::*;
 
 // --- Public configuration ----------------------------------------------------
+
+/// Maximum supported odd spline polynomial order (`p = 2m + 1`, `m = 10`).
+///
+/// Beyond degree 21, the Hermite endpoint binomial/Vandermonde system is
+/// severely ill-conditioned in IEEE-754 `f64`, and unbounded orders would allow
+/// arbitrary-size matrix allocations to abort host processes on OOM.
+pub const MAX_SPLINE_ORDER: usize = 21;
 
 /// Parameter assignment policy for waypoint splines.
 #[derive(Clone, Copy, Debug)]
@@ -70,8 +80,8 @@ pub enum Parametrization {
 ///     ],
 /// );
 ///
-/// // For order 5, m = 2, so each endpoint state is `(dim x 2)`:
-/// // column 0 is velocity and column 1 is acceleration.
+/// // For order 5, m = 2, so each endpoint state is `(dim x 2)`. With the segment
+/// // length `h`, column 0 is `h * q'(s)` and column 1 is `h^2 / 2 * q''(s)`.
 /// let start_state = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, 0.0]);
 /// let end_state = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, 0.0]);
 ///
@@ -91,7 +101,7 @@ pub enum Parametrization {
 /// # }
 /// ```
 pub struct SplineConfig {
-    /// Spline order: must be an odd number >= 3.
+    /// Spline order: must be an odd integer in `[3, MAX_SPLINE_ORDER]`.
     pub order: usize,
     /// Waypoint parameter assignment policy.
     pub parametrization: Parametrization,
@@ -101,11 +111,13 @@ pub struct SplineConfig {
     pub s_max: f64,
     /// Behavior when evaluating outside `[s_min, s_max]`.
     pub out_of_range_mode: OutOfRangeMode,
-    /// Boundary derivatives at s_min: shape `(dim, m)` where `m = (order-1)/2`.
-    /// Column r (0-indexed) = (r+1)-th derivative value.
+    /// Boundary derivatives at `s_min`: shape `(dim, m)` where `m = (order - 1) / 2`.
+    /// Column `r` (0-indexed) stores the normalized local Taylor coefficient
+    /// `u_{r+1} = (h^(r+1) / (r+1)!) * q^(r+1)(s_min)` with `h = (s_max - s_min) / (n_points - 1)`.
     /// `None` = all-zero (default).
     pub start_state: Option<DMatrix<f64>>,
-    /// Boundary derivatives at s_max: same shape as `start_state`.
+    /// Boundary derivatives at `s_max`: same shape and normalized Taylor convention
+    /// `(h^(r+1) / (r+1)!) * q^(r+1)(s_max)` as [`start_state`](Self::start_state).
     /// `None` = all-zero (default).
     pub end_state: Option<DMatrix<f64>>,
 }
@@ -172,14 +184,31 @@ impl SplinePath {
         cfg: &SplineConfig,
     ) -> Result<Self, PathError> {
         let order = cfg.order;
-        if order < 3 || order.is_multiple_of(2) {
+        if !(3..=MAX_SPLINE_ORDER).contains(&order) || order.is_multiple_of(2) {
             return Err(PathError::InvalidOrder { order });
         }
         let dim = waypoints.nrows();
         let n_points = waypoints.ncols();
+        if dim == 0 {
+            return Err(PathError::InvalidDimension { dim });
+        }
         if n_points < 2 {
             return Err(PathError::NotEnoughWaypoints { n: n_points });
         }
+        for col in 0..n_points {
+            for row in 0..dim {
+                let value = waypoints[(row, col)];
+                if !value.is_finite() {
+                    return Err(PathError::NonFiniteWaypoint { row, col, value });
+                }
+            }
+        }
+        for col in 0..n_points - 1 {
+            if (0..dim).all(|row| waypoints[(row, col)] == waypoints[(row, col + 1)]) {
+                return Err(PathError::DuplicateWaypoint { index: col });
+            }
+        }
+        super::path_core::validate_range(cfg.s_min, cfg.s_max)?;
         let n_segments = n_points - 1;
         let n_coef = order + 1;
         let m = (order - 1) / 2;
@@ -187,10 +216,27 @@ impl SplinePath {
         // Validate / extract boundary state (dim x m)
         let start = extract_boundary(cfg.start_state.as_ref(), dim, m)?;
         let end = extract_boundary(cfg.end_state.as_ref(), dim, m)?;
-        let coeffs = solve_general_thomas(waypoints, order, m, &start, &end)?;
-
         let range = cfg.s_max - cfg.s_min;
         let inv_ds = n_segments as f64 / range;
+        if !inv_ds.is_finite() || inv_ds <= 0.0 || !(inv_ds * inv_ds * inv_ds).is_finite() {
+            return Err(PathError::InvalidRange {
+                s_min: cfg.s_min,
+                s_max: cfg.s_max,
+            });
+        }
+        let coeffs = solve_general_thomas(waypoints, order, m, &start, &end)?;
+        let max_abs_coeff = coeffs.iter().fold(0.0_f64, |acc, &c| acc.max(c.abs()));
+        let deriv_scale = ((order + 1) * order * (order - 1) * (order - 2)) as f64;
+        let inv_ds3 = inv_ds * inv_ds * inv_ds;
+        if coeffs.iter().any(|c| !c.is_finite())
+            || !max_abs_coeff.is_finite()
+            || !(max_abs_coeff * deriv_scale).is_finite()
+            || !(max_abs_coeff * deriv_scale * inv_ds3.max(1.0)).is_finite()
+        {
+            return Err(PathError::EvaluatorError {
+                message: "spline construction produced non-finite coefficients".into(),
+            });
+        }
 
         Ok(Self {
             order,
@@ -230,37 +276,37 @@ impl SplinePath {
                 coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5],
             ];
             let q = a5
-                .mul_add(t, a4)
-                .mul_add(t, a3)
-                .mul_add(t, a2)
-                .mul_add(t, a1)
-                .mul_add(t, a0);
+                .madd(t, a4)
+                .madd(t, a3)
+                .madd(t, a2)
+                .madd(t, a1)
+                .madd(t, a0);
             if ORDER == 0 {
                 return (q, 0.0, 0.0, 0.0);
             }
             let dq = (5.0 * a5)
-                .mul_add(t, 4.0 * a4)
-                .mul_add(t, 3.0 * a3)
-                .mul_add(t, 2.0 * a2)
-                .mul_add(t, a1);
+                .madd(t, 4.0 * a4)
+                .madd(t, 3.0 * a3)
+                .madd(t, 2.0 * a2)
+                .madd(t, a1);
             let ddq = (20.0 * a5)
-                .mul_add(t, 12.0 * a4)
-                .mul_add(t, 6.0 * a3)
-                .mul_add(t, 2.0 * a2);
+                .madd(t, 12.0 * a4)
+                .madd(t, 6.0 * a3)
+                .madd(t, 2.0 * a2);
             if ORDER == 2 {
                 return (q, dq, ddq, 0.0);
             }
-            let dddq = (60.0 * a5).mul_add(t, 24.0 * a4).mul_add(t, 6.0 * a3);
+            let dddq = (60.0 * a5).madd(t, 24.0 * a4).madd(t, 6.0 * a3);
             return (q, dq, ddq, dddq);
         }
         if coeffs.len() == 4 {
             let [a0, a1, a2, a3] = [coeffs[0], coeffs[1], coeffs[2], coeffs[3]];
-            let q = a3.mul_add(t, a2).mul_add(t, a1).mul_add(t, a0);
+            let q = a3.madd(t, a2).madd(t, a1).madd(t, a0);
             if ORDER == 0 {
                 return (q, 0.0, 0.0, 0.0);
             }
-            let dq = (3.0 * a3).mul_add(t, 2.0 * a2).mul_add(t, a1);
-            let ddq = (6.0 * a3).mul_add(t, 2.0 * a2);
+            let dq = (3.0 * a3).madd(t, 2.0 * a2).madd(t, a1);
+            let ddq = (6.0 * a3).madd(t, 2.0 * a2);
             if ORDER == 2 {
                 return (q, dq, ddq, 0.0);
             }
@@ -274,15 +320,15 @@ impl SplinePath {
         let mut b3 = 0.0_f64;
         for k in (0..n).rev() {
             if ORDER >= 3 {
-                b3 = b3 * t + 3.0 * b2;
+                b3 = b3.madd(t, 3.0 * b2);
             }
             if ORDER >= 2 {
-                b2 = b2 * t + 2.0 * b1;
+                b2 = b2.madd(t, 2.0 * b1);
             }
             if ORDER >= 1 {
-                b1 = b1 * t + b0;
+                b1 = b1.madd(t, b0);
             }
-            b0 = b0 * t + coeffs[k];
+            b0 = b0.madd(t, coeffs[k]);
         }
         (b0, b1, b2, b3)
     }
@@ -338,17 +384,31 @@ fn extract_boundary(
     dim: usize,
     m: usize,
 ) -> Result<Vec<f64>, PathError> {
+    let total = dim.checked_mul(m).ok_or_else(|| PathError::EvaluatorError {
+        message: format!("spline boundary buffer dimensions overflow: dim={dim}, m={m}"),
+    })?;
+    let mut out = try_reserve_vec(total).map_err(|reason| PathError::EvaluatorError {
+        message: format!("cannot allocate the spline boundary buffer: {reason}"),
+    })?;
+    out.resize(total, 0.0);
     match state {
-        None => Ok(vec![0.0; dim * m]),
+        None => Ok(out),
         Some(mat) => {
             if mat.nrows() != dim || mat.ncols() != m {
                 return Err(PathError::DimensionMismatch);
             }
             // Row-major: out[d * m + r] = mat[(d, r)]
-            let mut out = vec![0.0; dim * m];
             for (d, row) in out.chunks_mut(m).enumerate() {
                 for (r, val) in row.iter_mut().enumerate() {
-                    *val = mat[(d, r)];
+                    let v = mat[(d, r)];
+                    if !v.is_finite() {
+                        return Err(PathError::EvaluatorError {
+                            message: format!(
+                                "non-finite boundary state at row {d}, column {r}: {v}"
+                            ),
+                        });
+                    }
+                    *val = v;
                 }
             }
             Ok(out)
@@ -386,10 +446,10 @@ fn extract_boundary(
 
 // --- Block matrices ----------------------------------------------------------
 
-/// Precomputed block-tridiagonal matrices for a given `m`.
+/// Precomputed block-tridiagonal matrices for a given [`m`](Self::m).
 ///
-/// All `m x m` matrices use `DMatrix<f64>` for nalgebra operations.
-/// `h_coeff` has shape `(m+1) x (1+2m)`.
+/// All `m x m` matrices use [`DMatrix<f64>`](DMatrix) for nalgebra operations.
+/// [`h_coeff`](Self::h_coeff) has shape `(m+1) x (1+2m)`.
 struct BlockMatrices {
     m: usize,
     a: DMatrix<f64>,
@@ -399,16 +459,18 @@ struct BlockMatrices {
     r: DMatrix<f64>,
     /// Shape `(m+1) x (1+2m)`; row i: `a[m+1+i]`.
     h_coeff: DMatrix<f64>,
+    /// Right-side diagonal column scaling (`1.0` for `m <= 3`).
+    col_scale: DVector<f64>,
 }
 
 impl BlockMatrices {
-    fn for_order(m: usize) -> Self {
+    fn for_order(m: usize) -> Result<Self, PathError> {
         // Use precomputed exact-rational values for m=1,2,3; fall back to
-        // the general derivation (floating point) for larger m.
+        // the exact-integer Bareiss derivation + equilibration for larger m.
         match m {
-            1 => Self::m1(),
-            2 => Self::m2(),
-            3 => Self::m3(),
+            1 => Ok(Self::m1()),
+            2 => Ok(Self::m2()),
+            3 => Ok(Self::m3()),
             _ => Self::general(m),
         }
     }
@@ -423,6 +485,7 @@ impl BlockMatrices {
             c: DMatrix::from_row_slice(1, 1, &[1.0]),
             r: DMatrix::from_row_slice(1, 2, &[3.0, 3.0]),
             h_coeff: DMatrix::from_row_slice(2, 3, &[3.0, -2.0, -1.0, -2.0, 1.0, 1.0]),
+            col_scale: DVector::from_element(1, 1.0),
         }
     }
 
@@ -447,6 +510,7 @@ impl BlockMatrices {
                     1.0,
                 ],
             ),
+            col_scale: DVector::from_element(2, 1.0),
         }
     }
 
@@ -475,100 +539,124 @@ impl BlockMatrices {
                     10.0, -4.0, 1.0,
                 ],
             ),
+            col_scale: DVector::from_element(3, 1.0),
         }
     }
 
-    /// General derivation for m >= 4 via Gauss-Jordan inversion (f64 arithmetic).
-    fn general(m: usize) -> Self {
-        let p = 2 * m + 1;
+    /// General derivation for m >= 4 via exact i128 Bareiss inversion + equilibration.
+    fn general(m: usize) -> Result<Self, PathError> {
+        let Some(p) = m.checked_mul(2).and_then(|v| v.checked_add(1)) else {
+            return Err(PathError::InvalidOrder { order: usize::MAX });
+        };
+        if m == 0 || p > MAX_SPLINE_ORDER {
+            return Err(PathError::InvalidOrder { order: p });
+        }
 
-        // Build M ((m+1) x (m+1)): endpoint conditions at t=1
-        // M[r][k-(m+1)] = C(k, r)  for r=0..m, k=m+1..2m+1
+        // Exact integer M ((m+1) x (m+1)): endpoint conditions at t=1
+        // M[r][k-(m+1)] = C(k, r)  for r=0..m, k=m+1..2m+1 (|det M| == 1).
         let n = m + 1;
-
-        let binom = |nn: usize, k: usize| -> f64 {
+        let binom_i128 = |nn: usize, k: usize| -> i128 {
             if k > nn {
-                return 0.0;
+                return 0;
             }
-            (0..k).fold(1.0f64, |acc, i| acc * (nn - i) as f64 / (i + 1) as f64)
+            let mut acc = 1_i128;
+            for i in 0..k {
+                acc = acc * ((nn - i) as i128) / ((i + 1) as i128);
+            }
+            acc
         };
 
-        // Augmented matrix [M | I] for Gauss-Jordan inversion
-        let mut aug = DMatrix::<f64>::zeros(n, 2 * n);
-        for r in 0..n {
+        let mut aug = vec![vec![0_i128; 2 * n]; n];
+        for (r, row) in aug.iter_mut().enumerate() {
             for (col_idx, k) in (m + 1..=p).enumerate() {
-                aug[(r, col_idx)] = binom(k, r);
+                row[col_idx] = binom_i128(k, r);
             }
-            aug[(r, n + r)] = 1.0;
+            row[n + r] = 1;
         }
-        for col in 0..n {
-            let pivot_row = (col..n)
-                .max_by(|&a, &b| {
-                    aug[(a, col)]
-                        .abs()
-                        .partial_cmp(&aug[(b, col)].abs())
-                        .unwrap()
-                })
-                .unwrap();
-            if pivot_row != col {
-                aug.swap_rows(col, pivot_row);
+        let mut prev_piv = 1_i128;
+        for k in 0..n {
+            let piv_row = (k..n)
+                .find(|&r| aug[r][k] != 0)
+                .ok_or(PathError::SingularSystem)?;
+            if piv_row != k {
+                aug.swap(k, piv_row);
             }
-            let piv_inv = 1.0 / aug[(col, col)];
-            for j in 0..2 * n {
-                aug[(col, j)] *= piv_inv;
-            }
-            for r in 0..n {
-                if r == col {
+            let piv = aug[k][k];
+            for i in 0..n {
+                if i == k {
                     continue;
                 }
-                let factor = aug[(r, col)];
-                if factor == 0.0 {
-                    continue;
+                let (row_i, row_k) = if i < k {
+                    let (left, right) = aug.split_at_mut(k);
+                    (&mut left[i], &right[0])
+                } else {
+                    let (left, right) = aug.split_at_mut(i);
+                    (&mut right[0], &left[k])
+                };
+                let aik = row_i[k];
+                for (j, (cell, &piv_val)) in row_i.iter_mut().zip(row_k.iter()).enumerate() {
+                    if j == k {
+                        continue;
+                    }
+                    let num = piv * *cell - aik * piv_val;
+                    *cell = num / prev_piv;
                 }
-                for j in 0..2 * n {
-                    let sub = factor * aug[(col, j)];
-                    aug[(r, j)] -= sub;
-                }
+                row_i[k] = 0;
+            }
+            prev_piv = piv;
+        }
+        if prev_piv.abs() != 1 {
+            return Err(PathError::SingularSystem);
+        }
+        let mut minv = vec![vec![0_i128; n]; n];
+        for r in 0..n {
+            for c in 0..n {
+                minv[r][c] = aug[r][n + c] / prev_piv;
             }
         }
-        let minv = aug.columns(n, n).into_owned();
 
-        // RHS basis vectors: shape n x (1+2m)
         let basis = 1 + 2 * m;
-        let mut rhs_mat = DMatrix::<f64>::zeros(n, basis);
-        rhs_mat[(0, 0)] = 1.0;
-        for b in 1..=m {
-            rhs_mat[(0, b)] = -1.0;
+        let mut rhs_mat = vec![vec![0_i128; basis]; n];
+        rhs_mat[0][0] = 1;
+        for entry in rhs_mat[0].iter_mut().skip(1).take(m) {
+            *entry = -1;
         }
-        for r in 1..n {
-            rhs_mat[(r, m + r)] = 1.0;
-            for k in r..n {
-                rhs_mat[(r, k)] -= binom(k, r);
+        for (r, row) in rhs_mat.iter_mut().enumerate().skip(1) {
+            row[m + r] = 1;
+            for (k, entry) in row.iter_mut().enumerate().take(n).skip(r) {
+                *entry -= binom_i128(k, r);
             }
         }
 
-        // h_coeff = M^{-1} * rhs_mat
-        let h_coeff = &minv * &rhs_mat;
+        let mut h_int = vec![vec![0_i128; basis]; n];
+        let mut h_coeff = DMatrix::<f64>::zeros(n, basis);
+        for i in 0..n {
+            for j in 0..basis {
+                let val: i128 = (0..n).map(|k| minv[i][k] * rhs_mat[k][j]).sum();
+                h_int[i][j] = val;
+                h_coeff[(i, j)] = val as f64;
+            }
+        }
 
-        // Build A, B, C, R from continuity equations
+        // Build exact integer A, B, C, R from continuity equations.
         let bs = 2 + 3 * m;
-        let get_coeff_vec = |k: usize, is_left: bool| -> DVector<f64> {
-            let mut v = DVector::<f64>::zeros(bs);
+        let get_coeff_vec = |k: usize, is_left: bool| -> Vec<i128> {
+            let mut v = vec![0_i128; bs];
             if k == 0 {
                 return v;
             }
             if k <= m {
                 let offset = if is_left { 2 } else { 2 + m };
-                v[offset + k - 1] = 1.0;
+                v[offset + k - 1] = 1;
                 return v;
             }
             let ic = k - (m + 1);
-            for (b, &cv) in h_coeff.row(ic).iter().enumerate() {
-                if cv == 0.0 {
+            for (b, &cv) in h_int[ic].iter().enumerate() {
+                if cv == 0 {
                     continue;
                 }
                 if b == 0 {
-                    v[if is_left { 0 } else { 1 }] += cv;
+                    v[usize::from(!is_left)] += cv;
                 } else if b <= m {
                     let offset = if is_left { 2 } else { 2 + m };
                     v[offset + b - 1] += cv;
@@ -586,28 +674,63 @@ impl BlockMatrices {
         let mut r_mat = DMatrix::<f64>::zeros(m, 2);
 
         for (eq_idx, r) in (m + 1..=2 * m).enumerate() {
-            let lhs = (r..=p).fold(DVector::<f64>::zeros(bs), |acc, k| {
-                acc + get_coeff_vec(k, true) * binom(k, r)
-            });
-            let rhs_v = get_coeff_vec(r, false);
-            let eq = lhs - rhs_v;
-            for j in 0..m {
-                a_mat[(eq_idx, j)] = eq[2 + j];
-                b_mat[(eq_idx, j)] = eq[2 + m + j];
-                c_mat[(eq_idx, j)] = eq[2 + 2 * m + j];
+            let mut lhs = vec![0_i128; bs];
+            for k in r..=p {
+                let cv = get_coeff_vec(k, true);
+                let bc = binom_i128(k, r);
+                for j in 0..bs {
+                    lhs[j] += cv[j] * bc;
+                }
             }
-            r_mat[(eq_idx, 0)] = -eq[0];
-            r_mat[(eq_idx, 1)] = -eq[1];
+            let rhs_v = get_coeff_vec(r, false);
+            for j in 0..m {
+                a_mat[(eq_idx, j)] = (lhs[2 + j] - rhs_v[2 + j]) as f64;
+                b_mat[(eq_idx, j)] = (lhs[2 + m + j] - rhs_v[2 + m + j]) as f64;
+                c_mat[(eq_idx, j)] = (lhs[2 + 2 * m + j] - rhs_v[2 + 2 * m + j]) as f64;
+            }
+            r_mat[(eq_idx, 0)] = -(lhs[0] - rhs_v[0]) as f64;
+            r_mat[(eq_idx, 1)] = -(lhs[1] - rhs_v[1]) as f64;
         }
 
-        BlockMatrices {
+        // Equilibrate rows then columns for high-order block-Thomas stability.
+        for eq_idx in 0..m {
+            let row_scale = b_mat.row(eq_idx).amax();
+            if !row_scale.is_finite() || row_scale == 0.0 {
+                return Err(PathError::SingularSystem);
+            }
+            let inv = 1.0 / row_scale;
+            for j in 0..m {
+                a_mat[(eq_idx, j)] *= inv;
+                b_mat[(eq_idx, j)] *= inv;
+                c_mat[(eq_idx, j)] *= inv;
+            }
+            r_mat[(eq_idx, 0)] *= inv;
+            r_mat[(eq_idx, 1)] *= inv;
+        }
+        let mut col_scale = DVector::<f64>::zeros(m);
+        for j in 0..m {
+            let col_norm = b_mat.column(j).amax();
+            if !col_norm.is_finite() || col_norm == 0.0 {
+                return Err(PathError::SingularSystem);
+            }
+            let dc = 1.0 / col_norm;
+            col_scale[j] = dc;
+            for eq_idx in 0..m {
+                a_mat[(eq_idx, j)] *= dc;
+                b_mat[(eq_idx, j)] *= dc;
+                c_mat[(eq_idx, j)] *= dc;
+            }
+        }
+
+        Ok(BlockMatrices {
             m,
             a: a_mat,
             b: b_mat,
             c: c_mat,
             r: r_mat,
             h_coeff,
-        }
+            col_scale,
+        })
     }
 
     /// Compute RHS: `out = R * [dy_prev, dy_next]^T`
@@ -616,13 +739,13 @@ impl BlockMatrices {
         let r0 = self.r.column(0);
         let r1 = self.r.column(1);
         for (o, (&c0, &c1)) in out.iter_mut().zip(r0.iter().zip(r1.iter())) {
-            *o = c0 * dy_prev + c1 * dy_next;
+            *o = c0.madd(dy_prev, c1 * dy_next);
         }
     }
 
     /// Reconstruct upper Horner coefficients `a[m+1]..a[2m+1]` into `out`.
     ///
-    /// `h_coeff` row layout: `[dy_coeff, u0_1..m, u1_1..m]` (1 + 2m columns).
+    /// [`h_coeff`](Self::h_coeff) row layout: `[dy_coeff, u0_1..m, u1_1..m]` (1 + 2m columns).
     #[inline(always)]
     fn upper_coeffs(&self, dy: f64, u0: &[f64], u1: &[f64], out: &mut [f64]) {
         let m = self.m;
@@ -633,15 +756,13 @@ impl BlockMatrices {
                 .skip(1)
                 .take(m)
                 .zip(u0.iter())
-                .map(|(&c, &v)| c * v)
-                .sum();
+                .fold(0.0, |sum, (&c, &v)| c.madd(v, sum));
             let dot_u1: f64 = row
                 .iter()
                 .skip(1 + m)
                 .zip(u1.iter())
-                .map(|(&c, &v)| c * v)
-                .sum();
-            *o = row[0] * dy + dot_u0 + dot_u1;
+                .fold(0.0, |sum, (&c, &v)| c.madd(v, sum));
+            *o = row[0].madd(dy, dot_u0) + dot_u1;
         }
     }
 }
@@ -664,25 +785,47 @@ fn solve_general_thomas(
     let ns = n - 1; // number of segments
     let n_coef = order + 1; // = 2m+2
 
-    let bm = BlockMatrices::for_order(m);
+    let bm = BlockMatrices::for_order(m)?;
 
-    let chunk_len = ns * n_coef;
-    let mut coeffs = vec![0.0f64; dim * chunk_len];
+    let chunk_len = ns
+        .checked_mul(n_coef)
+        .ok_or_else(|| PathError::EvaluatorError {
+            message: format!(
+                "spline coefficient buffer dimensions overflow: segments={ns}, n_coef={n_coef}"
+            ),
+        })?;
+    let total_len = dim
+        .checked_mul(chunk_len)
+        .ok_or_else(|| PathError::EvaluatorError {
+            message: format!(
+                "spline coefficient buffer dimensions overflow: dim={dim}, chunk_len={chunk_len}"
+            ),
+        })?;
+    let mut coeffs = try_reserve_vec(total_len).map_err(|reason| PathError::EvaluatorError {
+        message: format!("cannot allocate the spline coefficient buffer: {reason}"),
+    })?;
+    coeffs.resize(total_len, 0.0f64);
     let waypoints = &waypoints;
 
-    coeffs.par_chunks_mut(chunk_len).enumerate().try_for_each(
-        |(d, chunk)| -> Result<(), PathError> {
-            // Boundary derivative slices for this dimension: no allocation needed.
-            let u_start = &start_bd[d * m..(d + 1) * m];
-            let u_end = &end_bd[d * m..(d + 1) * m];
-            thomas_row(
-                waypoints,
-                (d, n, ns, m, n_coef),
-                &bm,
-                (u_start, u_end),
-                chunk,
-            )
-        },
+    let solve_dim = |(d, chunk): (usize, &mut [f64])| -> Result<(), PathError> {
+        // Boundary derivative slices for this dimension: no allocation needed.
+        let u_start = &start_bd[d * m..(d + 1) * m];
+        let u_end = &end_bd[d * m..(d + 1) * m];
+        thomas_row(
+            waypoints,
+            (d, n, ns, m, n_coef),
+            &bm,
+            (u_start, u_end),
+            chunk,
+        )
+    };
+    let threshold = if dim <= 1 { usize::MAX } else { 2048 };
+    crate::runtime::run_parallel_if_safe(
+        &mut coeffs,
+        dim.saturating_mul(n),
+        threshold,
+        |buf| buf.chunks_mut(chunk_len).enumerate().try_for_each(solve_dim),
+        |buf| buf.par_chunks_mut(chunk_len).enumerate().try_for_each(solve_dim),
     )?;
 
     Ok(coeffs)
@@ -716,6 +859,11 @@ fn thomas_row(
         .zip(row_d.iter().skip(1))
         .map(|(&a, &b)| b - a)
         .collect();
+    if dy.iter().any(|v| !v.is_finite()) {
+        return Err(PathError::EvaluatorError {
+            message: "spline waypoint differences overflowed finite range".into(),
+        });
+    }
 
     // Scratch buffers
     let mut rhs = vec![0.0f64; m];
@@ -737,9 +885,13 @@ fn thomas_row(
     let mut b_inv_c_list: Vec<DMatrix<f64>> = Vec::with_capacity(ni);
     let mut b_inv_r_list: Vec<DVector<f64>> = Vec::with_capacity(ni);
 
-    // Precompute boundary correction vectors (allocated once, reused across iterations)
-    let u_start_vec = DVector::from_column_slice(u_start);
-    let u_end_vec = DVector::from_column_slice(u_end);
+    // Precompute boundary correction vectors (scaled for m >= 4 equilibration; 0-ulp untouched for m <= 3)
+    let mut u_start_vec = DVector::from_column_slice(u_start);
+    let mut u_end_vec = DVector::from_column_slice(u_end);
+    if m > 3 {
+        u_start_vec.component_div_assign(&bm.col_scale);
+        u_end_vec.component_div_assign(&bm.col_scale);
+    }
 
     for i in 0..ni {
         let node = i + 1;
@@ -777,6 +929,11 @@ fn thomas_row(
     u_list[ni - 1] = b_inv_r_list[ni - 1].clone();
     for i in (0..ni - 1).rev() {
         u_list[i] = &b_inv_r_list[i] - &b_inv_c_list[i] * &u_list[i + 1];
+    }
+    if m > 3 {
+        for u in &mut u_list {
+            u.component_mul_assign(&bm.col_scale);
+        }
     }
 
     // --- Reconstruct Horner coefficients ------------------------------------
@@ -819,4 +976,144 @@ fn write_segment_coeffs(
     chunk[base] = y_left;
     chunk[base + 1..base + 1 + m].copy_from_slice(u_left);
     chunk[base + m + 1..base + m + 1 + (m + 1)].copy_from_slice(upper);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::Path;
+
+    #[test]
+    fn invalid_and_unbounded_spline_orders_return_err_without_aborting() {
+        let waypoints = DMatrix::from_row_slice(2, 3, &[0.0, 0.5, 1.0, 0.0, 0.25, 1.0]);
+        for bad_order in [0, 1, 2, 4, 6, 22, 23, 100_001, 1_000_000_001, usize::MAX] {
+            let cfg = SplineConfig {
+                order: bad_order,
+                ..SplineConfig::default()
+            };
+            let err = Path::from_waypoints_interpolating(&waypoints, cfg)
+                .err()
+                .unwrap_or_else(|| panic!("expected Err for order={bad_order}"));
+            assert!(
+                matches!(err, PathError::InvalidOrder { order } if order == bad_order),
+                "unexpected error for order={bad_order}: {err}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("odd integer") && msg.contains("21"),
+                "message missing odd/range contract for order={bad_order}: {msg}"
+            );
+
+            let cfg_low = SplineConfig {
+                order: bad_order,
+                ..SplineConfig::default()
+            };
+            let err_low = SplinePath::from_waypoints(&waypoints, &cfg_low)
+                .err()
+                .unwrap_or_else(|| panic!("expected Err for low-level order={bad_order}"));
+            assert!(matches!(
+                err_low,
+                PathError::InvalidOrder { order } if order == bad_order
+            ));
+        }
+
+        for good_order in [3, 5, 7, 9, 11, 13, 15, 17, 19, MAX_SPLINE_ORDER] {
+            let cfg = SplineConfig {
+                order: good_order,
+                ..SplineConfig::default()
+            };
+            let path = Path::from_waypoints_interpolating(&waypoints, cfg)
+                .unwrap_or_else(|e| panic!("valid odd order {good_order} failed: {e}"));
+            let eval = path.evaluate_up_to_3rd(&[0.0, 0.5, 1.0]).unwrap();
+            assert!(eval.q.iter().all(|v| v.is_finite()));
+            let tol = if good_order <= 15 { 1e-10 } else { 1e-7 };
+            assert!((eval.q[(0, 0)] - 0.0).abs() < tol, "order={good_order}");
+            assert!((eval.q[(0, 1)] - 0.5).abs() < tol, "order={good_order}");
+            assert!((eval.q[(0, 2)] - 1.0).abs() < tol, "order={good_order}");
+            assert!((eval.q[(1, 0)] - 0.0).abs() < tol, "order={good_order}");
+            assert!((eval.q[(1, 1)] - 0.25).abs() < tol, "order={good_order}");
+            assert!((eval.q[(1, 2)] - 1.0).abs() < tol, "order={good_order}");
+            let dq = eval.dq.as_ref().unwrap();
+            let tol_dq = tol * (good_order as f64) * 3.0;
+            // Zero boundary states mean normalized derivative u_1 == 0 -> q'(0)=q'(1)=0.
+            assert!(
+                dq[(0, 0)].abs() < tol_dq && dq[(0, 2)].abs() < tol_dq,
+                "order={good_order} dq=({}, {})",
+                dq[(0, 0)],
+                dq[(0, 2)]
+            );
+        }
+
+        // Multi-segment test for orders 15 and 21 with non-zero endpoint derivative.
+        let multi = DMatrix::from_fn(2, 10, |r, c| {
+            let x = c as f64 / 9.0;
+            if r == 0 { x } else { (std::f64::consts::PI * x).sin() }
+        });
+        for high_order in [15, MAX_SPLINE_ORDER] {
+            let m = (high_order - 1) / 2;
+            let mut start_state = DMatrix::zeros(2, m);
+            let h = 1.0 / 9.0;
+            start_state[(0, 0)] = h;
+            let cfg = SplineConfig {
+                order: high_order,
+                start_state: Some(start_state),
+                ..SplineConfig::default()
+            };
+            let path = Path::from_waypoints_interpolating(&multi, cfg).unwrap();
+            let s_grid: Vec<f64> = (0..10).map(|c| c as f64 / 9.0).collect();
+            let eval = path.evaluate_up_to_2nd(&s_grid).unwrap();
+            let tol = if high_order <= 15 { 1e-9 } else { 1e-6 };
+            let tol_dq = tol * (high_order as f64) * 3.0;
+            for c in 0..10 {
+                for r in 0..2 {
+                    assert!(
+                        (eval.q[(r, c)] - multi[(r, c)]).abs() < tol,
+                        "order={high_order} ({r},{c}) err={}",
+                        (eval.q[(r, c)] - multi[(r, c)]).abs()
+                    );
+                }
+            }
+            assert!((eval.dq.as_ref().unwrap()[(0, 0)] - 1.0).abs() < tol_dq);
+        }
+
+        // Reject overflowing inv_ds^3 or dy.
+        assert!(matches!(
+            SplinePath::from_waypoints(
+                &waypoints,
+                &SplineConfig { s_min: 0.0, s_max: 1e-120, ..SplineConfig::default() },
+            ),
+            Err(PathError::InvalidRange { .. })
+        ));
+        let bad_dy = DMatrix::from_row_slice(1, 3, &[-1e308, 0.0, 1e308]);
+        assert!(matches!(
+            SplinePath::from_waypoints(&bad_dy, &SplineConfig::default()),
+            Err(PathError::EvaluatorError { .. })
+        ));
+        let tiny_range_huge_wp = DMatrix::from_row_slice(1, 2, &[0.0, 1.0e200]);
+        assert!(matches!(
+            SplinePath::from_waypoints(
+                &tiny_range_huge_wp,
+                &SplineConfig {
+                    order: 5,
+                    s_min: 0.0,
+                    s_max: 1.0e-50,
+                    ..SplineConfig::default()
+                },
+            ),
+            Err(PathError::EvaluatorError { .. })
+        ));
+        let unit_range_deriv_overflow = DMatrix::from_row_slice(1, 2, &[0.0, 1.0e307]);
+        assert!(matches!(
+            SplinePath::from_waypoints(
+                &unit_range_deriv_overflow,
+                &SplineConfig {
+                    order: 5,
+                    s_min: 0.0,
+                    s_max: 1.0,
+                    ..SplineConfig::default()
+                },
+            ),
+            Err(PathError::EvaluatorError { .. })
+        ));
+    }
 }

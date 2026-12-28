@@ -2,7 +2,7 @@ function [t_final, t_s] = s_to_t_topp2(s, a, opts)
 %S_TO_T_TOPP2 Convert a TOPP2 a(s) profile into cumulative arrival times.
 %
 % [T_FINAL, T_S] = copp.interpolation.s_to_t_topp2(S, A) converts a
-% second-order path-speed profile into arrival times. S and A must be real
+% second-order parameter-speed profile into arrival times. S and A must be real
 % finite vectors of the same length N; either 1-by-N or N-by-1 input is
 % accepted. A(k) stores (ds/dt)^2 at S(k).
 %

@@ -47,8 +47,9 @@ disp(table((1:numel(b_interval)).', b_interval, ...
 
 %% TOPP3 profile to time
 % In TOPP3, both \(a\) and \(b\) are node-based and are stored in
-% |copp.Profile3rd|. The stationary counters tell the interpolation code
-% how many endpoint nodes are treated as stationary by solver output.
+% |copp.Profile3rd|. Its stationary counts specify how many grid intervals
+% at each end use the stationary boundary interpolation formulas. A start
+% count of 1 covers the interval from the first grid point to the second.
 
 profile = copp.Profile3rd(ones(size(s)), zeros(size(s)), num_stationary=[0, 0]);
 [t_final3, t_s3] = copp.interpolation.s_to_t_topp3(s, profile);
@@ -85,14 +86,14 @@ disp(table(linspace(0, t_final3, 5).', s_samples3, ...
 % * \(s\), \(a\), \(b\), and \(t_s\) must be aligned and finite.
 % * TOPP2 \(b\) is interval-based and has length \(\mathrm{numel}(s)-1\).
 % * TOPP3 \(b\) is node-based and has length \(\mathrm{numel}(s)\).
-% * Third-order profiles whose \(a\) may touch zero can be repaired with
-%   |Profile3rd.force_positive_a(s)|
-%   before |s_to_t_topp3|. Re-check the repaired profile against the robot
-%   limits with |Robot.exceed_topp3|.
+% * If rounding makes interpolated \(a(s)\) reach or cross zero inside a motion
+%   interval, use |Profile3rd.force_positive_a(s)| before |s_to_t_topp3|.
+%   Zero parameter speed at a start or end station is valid. Check the adjusted copy
+%   against the original limits with |Constraints.exceed_topp3|.
 % * Out-of-range target times in inverse interpolation are represented by the
 %   native interpolation policy; prefer sample grids inside \([t_s(1), t_s(\mathrm{end})]\).
 
-%% See also
+%% See Also
 % |copp.interpolation.s_to_t_topp2|,
 % |copp.interpolation.t_to_s_topp2|,
 % |copp.interpolation.t_to_s_topp2_uniform|,

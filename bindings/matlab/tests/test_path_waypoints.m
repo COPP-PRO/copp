@@ -2,6 +2,38 @@ classdef test_path_waypoints < matlab.unittest.TestCase
     %TEST_PATH_WAYPOINTS Public waypoint Path construction examples.
 
     methods (Test)
+        function exact_lines_preserve_corners_and_reversals(testCase)
+            path = copp.Path.from_line_segment([0; 0], [2, 4], ...
+                s_range=[2, 4], out_of_range_mode="clamp");
+            [q, dq, ddq, dddq] = path.evaluate_up_to_3rd([1, 3, 5]);
+            testCase.verifyEqual(q, [0, 1, 2; 0, 2, 4]);
+            testCase.verifyEqual(dq(:, 2), [1; 2]);
+            testCase.verifyEqual(ddq, zeros(2, 3));
+            testCase.verifyEqual(dddq, zeros(2, 3));
+
+            points = [0, 2, 2, 2; 0, 0, 3, 0];
+            legs = copp.Path.from_polyline_legs(points);
+            testCase.verifySize(legs, [3, 1]);
+            s = [0, 2, 5, 8];
+            for k = 1:3
+                testCase.verifyEqual(legs{k}.s_range, s(k:k+1));
+                testCase.verifyEqual(legs{k}.evaluate_q(s(k:k+1)), points(:, k:k+1), AbsTol=1e-14);
+            end
+            legs{2}.release();
+            testCase.verifyEqual(legs{3}.evaluate_q(6), [2; 2], AbsTol=1e-14);
+        end
+
+        function invalid_lines_are_rejected(testCase)
+            testCase.verifyError(@() copp.Path.from_line_segment([0, 0], [0, 0]), ...
+                'copp:PathError');
+            testCase.verifyError(@() copp.Path.from_line_segment(0, 1, s_range=[1, 1]), ...
+                'copp:PathError');
+            testCase.verifyError(@() copp.Path.from_polyline_legs([0, 1, 1]), ...
+                'copp:PathError');
+            testCase.verifyError(@() copp.Path.from_polyline_legs([1; 2]), ...
+                'copp:InvalidArgument');
+        end
+
         function waypoint_path_metadata_and_evaluation(testCase)
             % Waypoints are dim-by-N. Each column stores one q sample.
             waypoints = [ ...
@@ -12,7 +44,8 @@ classdef test_path_waypoints < matlab.unittest.TestCase
                 waypoints, ...
                 s_range=[0, 2], ...
                 order=3, ...
-                out_of_range_mode="clamp");
+                out_of_range_mode="clamp", ...
+                parametrization="uniform");
             cleaner = onCleanup(@() path.release());
 
             [q, dq, ddq] = path.evaluate_up_to_2nd([0, 1, 2]);

@@ -1,12 +1,12 @@
 %% s_to_t_topp2
-% Convert a TOPP2 path-speed profile into cumulative arrival times.
+% Convert a TOPP2 parameter-speed profile into cumulative arrival times.
 %
 % |copp.interpolation.s_to_t_topp2| converts a station grid and a TOPP2
 % node profile to a cumulative time grid. Each profile value is
 %
 % $$ a(k) = \left(\frac{ds}{dt}\right)^2 $$
 %
-% so \(\sqrt{a}\) is the path speed at station \(s(k)\). Use this helper after a
+% so \(\sqrt{a}\) is the parameter speed at station \(s(k)\). Use this helper after a
 % TOPP2 solver when you need arrival times for plotting, interpolation, or
 % time-indexed trajectory playback.
 
@@ -56,7 +56,7 @@ fprintf("Shifted final time: %.6f seconds\n", t_final_shifted);
 disp(table(s, t_s_shifted, 'VariableNames', {'s', 't_s_shifted'}))
 
 %%
-% Plot the squared path-speed profile and the resulting time law.
+% Plot the squared-parameter-speed profile and the resulting time law.
 
 figure('Color', 'white');
 tiledlayout(2, 1, 'TileSpacing', 'compact');
@@ -117,7 +117,7 @@ title('Path position over time')
 
 %% More About
 % TOPP2 solvers optimize or propagate a profile in the path domain. This
-% function performs the standard conversion from path-domain squared speed to
+% function performs the standard conversion from path-domain squared parameter speed to
 % a time-domain cumulative grid. To sample \(s(t)\) after this conversion, use
 % |copp.interpolation.t_to_s_topp2_uniform| or
 % |copp.interpolation.t_to_s_topp2_samples|. The convenience wrapper

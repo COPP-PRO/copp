@@ -4,7 +4,8 @@ classdef test_copp2_socp < matlab.unittest.TestCase
     % These tests intentionally use only public MATLAB APIs. They show the
     % first convex-objective workflow:
     %   1. create objective descriptors with copp.objective.*;
-    %   2. build a Robot with station-indexed q/dq/ddq and limits;
+    %   2. track a path on a robot model with limits, which gives a path
+    %      instance;
     %   3. construct a solver.copp2_socp.Problem;
     %   4. call solver.copp2_socp.solve to get the optimized a(s) profile.
 
@@ -12,15 +13,15 @@ classdef test_copp2_socp < matlab.unittest.TestCase
         function objective_factories_and_problem_validation(testCase)
             % Objective factories return MATLAB-owned descriptor structs.
             n = 5;
-            [robot, cleaner] = simple_robot(n);
+            [instance, constraints, cleaner] = simple_instance(n);
 
             time = copp.objective.time(1.0);
             linear = copp.objective.linear(0.25, ones(n, 1), zeros(n - 1, 1));
-            thermal = copp.objective.thermal_energy(0.1, ones(robot.dim, 1));
-            tv_torque = copp.objective.total_variation_torque(0.05, ones(robot.dim, 1));
+            thermal = copp.objective.thermal_energy(0.1, ones(instance.dim, 1));
+            tv_torque = copp.objective.total_variation_torque(0.05, ones(instance.dim, 1));
 
             problem = copp.solver.copp2_socp.Problem( ...
-                robot, ...
+                {instance, constraints}, ...
                 {time, linear, thermal, tv_torque}, ...
                 idx_s_interval=[1, n], ...
                 a_boundary=[0, 0]);
@@ -28,16 +29,27 @@ classdef test_copp2_socp < matlab.unittest.TestCase
             testCase.verifyEqual(time.kind, "time");
             testCase.verifyEqual(linear.alpha, ones(n, 1));
             testCase.verifyEqual(linear.beta, zeros(n - 1, 1));
-            testCase.verifyEqual(thermal.normalize, ones(robot.dim, 1));
+            testCase.verifyEqual(thermal.normalize, ones(instance.dim, 1));
             testCase.verifyEqual(problem.objective_count, 4);
             testCase.verifyEqual(problem.s_len, n);
 
             testCase.verifyError( ...
                 @() copp.solver.copp2_socp.Problem( ...
-                    robot, ...
+                    {instance, constraints}, ...
                     copp.objective.linear(1.0, ones(n - 1, 1), zeros(n - 1, 1)), ...
                     idx_s_interval=[1, n]), ...
                 'copp:InvalidArgument');
+
+            % Torque objectives need a path instance, whose robot gives the
+            % joint torques. Constraint rows written by hand have no robot.
+            rows = copp.Constraints();
+            rows.append_s(linspace(0.0, 1.0, n));
+            rows.add_raw_constraint_1st(ones(1, n));
+            testCase.verifyError( ...
+                @() copp.solver.copp2_socp.Problem(rows, thermal, idx_s_interval=[1, n]), ...
+                'copp:InvalidArgument');
+            time_only = copp.solver.copp2_socp.Problem(rows, time, idx_s_interval=[1, n]);
+            testCase.verifySameHandle(time_only.input, rows);
 
             clear cleaner
         end
@@ -45,14 +57,14 @@ classdef test_copp2_socp < matlab.unittest.TestCase
         function copp2_socp_solves_minimal_profile(testCase)
             % A small rest-to-rest 1D problem solves with time + thermal terms.
             n = 7;
-            [robot, cleaner, s] = simple_robot(n);
+            [instance, constraints, cleaner, s] = simple_instance(n);
 
             objectives = {
                 copp.objective.time(1.0)
-                copp.objective.thermal_energy(0.05, ones(robot.dim, 1))
+                copp.objective.thermal_energy(0.05, ones(instance.dim, 1))
             };
             problem = copp.solver.copp2_socp.Problem( ...
-                robot, ...
+                {instance, constraints}, ...
                 objectives, ...
                 idx_s_interval=[1, n], ...
                 a_boundary=[0, 0]);
@@ -78,14 +90,14 @@ classdef test_copp2_socp < matlab.unittest.TestCase
             % Expert mode returns both the accepted a-profile and raw Clarabel
             % diagnostic vectors used to inspect solver behavior.
             n = 7;
-            [robot, cleaner] = simple_robot(n);
+            [instance, constraints, cleaner] = simple_instance(n);
 
             objectives = {
                 copp.objective.time(1.0)
-                copp.objective.thermal_energy(0.05, ones(robot.dim, 1))
+                copp.objective.thermal_energy(0.05, ones(instance.dim, 1))
             };
             problem = copp.solver.copp2_socp.Problem( ...
-                robot, ...
+                {instance, constraints}, ...
                 objectives, ...
                 idx_s_interval=[1, n], ...
                 a_boundary=[0, 0]);
@@ -110,14 +122,18 @@ classdef test_copp2_socp < matlab.unittest.TestCase
     end
 end
 
-function [robot, cleaner, s] = simple_robot(n)
-%SIMPLE_ROBOT Build a 1D q(s)=s robot with symmetric limits.
-robot = copp.Robot(1, n);
-cleaner = onCleanup(@() robot.release());
+function [instance, constraints, cleaner, s] = simple_instance(n)
+%SIMPLE_INSTANCE Track q(s) = s on one joint with -1 <= dq/dt <= 1 and
+%-1 <= d2q/dt2 <= 1. The joint is a unit point mass, tau = d2q/dt2.
+robot = copp.Robot(1, InverseDynamics=copp.PointMass(1));
+limits = copp.LimitSet(robot);
+limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    .with_component_velocity(1, -1) ...
+    .with_component_acceleration(1, -1));
 
 s = linspace(0.0, 1.0, n).';
-robot.append_s(s);
-robot.set_q_2nd(s.', ones(1, n), zeros(1, n));
-robot.add_velocity_limits(1, -1);
-robot.add_acceleration_limits(1, -1);
+instance = robot.track(robot.config(), ...
+    struct('q', s.', 'dq', ones(1, n), 'ddq', zeros(1, n)), s);
+constraints = instance.generate_constraints(limits);
+cleaner = onCleanup(@() instance.release());
 end

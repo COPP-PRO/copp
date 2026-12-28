@@ -26,9 +26,9 @@ $$
 a(s) = \dot{s}^2, \qquad b(s) = \ddot{s}, \qquad c(s) = \frac{\dddot{s}}{\dot{s}}.
 $$
 
-The algorithmic background, open-source algorithm availability, benchmark tables, citation information, and collaboration contact details live in the [COPP repository README](https://github.com/TOPP-THU/copp#readme). This page focuses on building, linking, installing, and using the C++ interface.
+The algorithmic background, open-source algorithm availability, benchmark tables, citation information, and collaboration contact details live in the [COPP repository README](https://github.com/COPP-PRO/copp#readme). This page focuses on building, linking, installing, and using the C++ interface.
 
-> **Open-source / PRO note:** this README documents the open-source C++ binding and its CMake target `copp::copp`. COPP PRO provides additional licensed solvers, support options, and commercial collaboration paths; see the repository-level PRO section or contact [hello@copp.pro](mailto:hello@copp.pro) if those capabilities are relevant to your application. Future prebuilt SDK packages should be checked from [GitHub Releases](https://github.com/TOPP-THU/copp/releases).
+> **Open-source / PRO note:** this README documents the open-source C++ binding and its CMake target `copp::copp`. COPP PRO provides additional licensed solvers, support options, and commercial collaboration paths; see the repository-level PRO section or contact [hello@copp.pro](mailto:hello@copp.pro) if those capabilities are relevant to your application. Prebuilt SDK packages are attached to [GitHub Releases](https://github.com/COPP-PRO/copp/releases).
 
 ## API Availability
 
@@ -36,11 +36,12 @@ The algorithmic background, open-source algorithm availability, benchmark tables
 |---|---|
 | Core utilities | `copp::version`, `copp::Error`, `copp::Expected`, `copp::Span`, `copp::Matrix`, `copp::MatrixView`, `copp::MatrixRef`, boundary and interval types |
 | Path | waypoint interpolation, tolerance-bounded waypoint fitting, scalar-parametric `Jet3` paths, batch 2nd/3rd-order evaluator paths, derivative evaluation |
-| Robot | station grids, path sampling, velocity/acceleration/jerk/torque limits, raw constraints, inverse-dynamics callbacks |
+| Robot | robot models, path instances on station grids, velocity/acceleration/jerk/torque limit sets, raw constraints, inverse-dynamics callbacks |
 | TOPP2 | `copp::solver::topp2_ra`, `copp::solver::reach_set2`, TOPP2 interpolation helpers |
 | COPP2 | `copp::solver::copp2_socp`, objective descriptors, expert results |
 | TOPP3 | `copp::solver::topp3_lp`, `copp::solver::topp3_socp`, TOPP3 interpolation helpers |
 | COPP3 | `copp::solver::copp3_socp`, objective descriptors, expert results |
+| SCP | `copp::solver::scp::Solver`, sequential convex programming for TOPP3 and COPP3 |
 | Clarabel | raw `copp::clarabel::Settings`, `copp::clarabel::Options`, solver status, residuals, linear-solver information |
 | Eigen | optional adapters in `copp/eigen.hpp` for borrowing Eigen vectors/matrices and mapping returned `copp::Matrix` values |
 
@@ -62,12 +63,22 @@ The source-tree CMake flow is Cargo-first: it imports an existing Rust/C++ nativ
 
 ### Build From Source
 
+For Release builds, include `-DNDEBUG` in `CXXFLAGS` before running Cargo.
+The `cxx` dependency compiles its own C++ runtime separately from the COPP
+bridge. This flag disables assertions in that runtime and keeps assertion
+source paths out of the library. In a PowerShell session for Release builds, run
+
+```powershell
+$env:CXXFLAGS = "$env:CXXFLAGS -DNDEBUG".Trim()
+```
+
 Build only the C++ facade feature. The Cargo command builds the Rust native artifact that CMake imports:
 
 ```powershell
 cargo build --release --lib --features cpp
 cmake -S bindings/cpp -B bindings/cpp/build `
   -DCOPP_CPP_WITH_EIGEN=OFF `
+  -DCOPP_LINK_STATIC=ON `
   -DCOPP_INSTALL_C_ABI_TARGET=OFF
 cmake --build bindings/cpp/build --config Release
 ```
@@ -76,11 +87,14 @@ Build the C++ facade and export a separate C ABI target from the same CMake pack
 
 ```powershell
 cargo build --release --lib --features cpp,c
-cmake -S bindings/cpp -B bindings/cpp/build -DCOPP_CPP_WITH_EIGEN=OFF
+cmake -S bindings/cpp -B bindings/cpp/build `
+  -DCOPP_CPP_WITH_EIGEN=OFF `
+  -DCOPP_LINK_STATIC=ON `
+  -DCOPP_INSTALL_C_ABI_TARGET=ON
 cmake --build bindings/cpp/build --config Release
 ```
 
-`COPP_LINK_STATIC=ON` is the default. Set `-DCOPP_LINK_STATIC=OFF` to use the shared C++ facade library (`copp_cpp.dll`, `libcopp_cpp.so`, or `libcopp_cpp.dylib`). The installed CMake target propagates the required C++ import macro for shared builds. On Windows source-tree dynamic builds, the CMake example/test targets copy the runtime DLL next to the executable.
+`COPP_LINK_STATIC=ON` is the default. Set `-DCOPP_LINK_STATIC=OFF` to use the shared C++ facade library (`copp_cpp.dll`, `libcopp_cpp.so`, or `libcopp_cpp.dylib`). The installed CMake target propagates the required C++ import macro for shared builds. On Windows source-tree dynamic builds, the CMake example/test targets copy the runtime DLL next to the executable. On Windows, the shared `copp_cpp.dll` needs the Visual C++ 2015–2022 Redistributable and a Release consumer with the dynamic CRT (`/MD`); Debug (`/MDd`) and static-CRT (`/MT`) builds are rejected, so use the C SDK for those.
 
 If Eigen is installed and discoverable by CMake, omit `-DCOPP_CPP_WITH_EIGEN=OFF` to enable `copp/eigen.hpp`.
 
@@ -108,7 +122,9 @@ cmake -S app -B app/build -DCMAKE_PREFIX_PATH=<install-prefix>
 cmake --build app/build --config Release
 ```
 
-When `COPP_INSTALL_C_ABI_TARGET=ON`, the same static package also exports `copp::c_abi` for downstream code that explicitly wants the C ABI target. C++ applications should normally link `copp::copp`. In static packages, `copp::c_abi` receives the same platform link libraries and C++ link-language metadata as the C++ facade because the imported Cargo artifact may contain C++ bridge objects. Shared C++ packages use a CMake-built facade library and should keep `COPP_INSTALL_C_ABI_TARGET=OFF`; use the C ABI package/workflow for shared C consumers.
+When `COPP_INSTALL_C_ABI_TARGET=ON`, the same static package also exports `copp::c_abi` for downstream code that explicitly wants the C ABI target. C++ applications should normally link `copp::copp`. In static packages, `copp::c_abi` receives the same platform link libraries and C++ link-language metadata as the C++ facade because the imported Cargo artifact may contain C++ bridge objects.
+
+When you switch an existing build directory to `-DCOPP_LINK_STATIC=OFF`, CMake disables the separate C ABI target for the shared build. Switching back to static restores the previous setting. Use the C SDK for a shared C library.
 
 For static packages, the exported target records common platform native libraries. If a platform or toolchain needs extra native libraries, configure COPP with:
 
@@ -116,7 +132,7 @@ For static packages, the exported target records common platform native librarie
 cmake -S bindings/cpp -B bindings/cpp/build -DCOPP_LINK_STATIC=ON -DCOPP_STATIC_LINK_LIBRARIES="lib1;lib2"
 ```
 
-For future prebuilt packages, check [GitHub Releases](https://github.com/TOPP-THU/copp/releases). Source builds remain useful when you are working from a development branch or changing Rust/C++ binding code.
+Prebuilt packages are attached to [GitHub Releases](https://github.com/COPP-PRO/copp/releases). The macOS packages are built for macOS 11.0 or newer on Apple silicon and macOS 10.13 or newer on Intel; they are tested on macOS 15 only. Source builds remain useful when you are working from a development branch or changing Rust/C++ binding code.
 
 ### Build Examples And Tests
 
@@ -163,15 +179,14 @@ Most C++ examples follow the same shape:
 
 1. Build a path from waypoints, a scalar-parametric `Jet3` callback, or a batch evaluator callback.
 2. Build a strictly increasing station grid `s`.
-3. Create a `copp::Robot` or an owning raw `copp::Constraints` buffer.
-4. Append stations and sample path derivatives into the robot when using robot-level limits or objectives.
-5. Add velocity, acceleration, jerk, torque, or raw mathematical constraints.
-6. Build a borrowed solver problem descriptor such as `topp2_ra::Problem`, `copp2_socp::Problem`, `topp3::Problem`, or `copp3_socp::Problem`.
-7. Call the solver namespace function.
-8. Convert the returned path-domain profile into timing data with `copp::interpolation`.
-9. Evaluate the original path at sampled `s(t)` values to generate downstream trajectory references.
+3. Create a `copp::Robot` and sample the path on the stations with `Robot::track`, which returns a `copp::PathInstance`.
+4. Add velocity, acceleration, jerk, or torque limits to a `copp::LimitSet` and turn them into `copp::Constraints` with `PathInstance::generate_constraints`. Raw mathematical constraints can be added to `copp::Constraints` directly.
+5. Build a borrowed solver problem descriptor such as `topp2_ra::Problem`, `copp2_socp::Problem`, `topp3::Problem`, or `copp3_socp::Problem`.
+6. Call the solver namespace function.
+7. Convert the returned path-domain profile into timing data with `copp::interpolation`.
+8. Evaluate the original path at sampled `s(t)` values to generate downstream trajectory references.
 
-For second-order problems, solvers usually return an `a` profile sampled on the station grid, where $a(s)=\dot{s}^2$. For third-order problems, solvers return `copp::Profile3rd`, containing `a`, `b`, and stationary-boundary metadata.
+Second-order solvers usually return an `a` profile sampled on the station grid, where $a(s)=\dot{s}^2$. A direct third-order solve returns a `copp::Profile3rd` with `a`, `b`, and stationary-boundary metadata. The solve methods of `copp::solver::scp::Solver` return a `copp::solver::scp::ScpResult`. Use `result.profile` for interpolation.
 
 ## Minimal Program
 
@@ -237,16 +252,19 @@ int main()
     const std::vector<double> upper(dim, 1.0);
     const std::vector<double> lower(dim, -1.0);
 
-    copp::Robot robot(dim, n);
-    robot.append_s(s)
-        .set_q_from_path_2nd(path, 0, n)
-        .add_velocity_limits(upper, lower, 0, n)
-        .add_acceleration_limits(upper, lower, 0, n);
+    copp::Robot robot(dim);
+    copp::PathInstance instance = robot.track(robot.config(), path, s);
+
+    copp::LimitSet limits(robot);
+    limits.add_kinematic(robot.config(), copp::KinematicLimits{}
+                                             .with_component_velocity(upper, lower)
+                                             .with_component_acceleration(upper, lower));
+    copp::Constraints constraints = instance.generate_constraints(limits);
 
     namespace topp2 = copp::solver::topp2_ra;
 
     topp2::Problem problem{
-        robot.constraints(),
+        {instance, constraints},
         copp::IndexInterval{0, n - 1},
         copp::Boundary2{0.0, 0.0},
     };
@@ -264,7 +282,7 @@ int main()
 }
 ```
 
-The checked-in source is available at [`examples/topp2_ra.cpp`](examples/topp2_ra.cpp).
+The checked-in source is available at [`examples/solvers/topp2_ra.cpp`](examples/solvers/topp2_ra.cpp).
 
 ## Path Construction
 
@@ -284,7 +302,7 @@ double q0_mid = out.q(0, 1);
 
 `Path::from_waypoints_interpolating` passes through every waypoint. `Path::from_waypoints` remains available as an equivalent alias.
 
-Use `copp::SplineConfig` when you need a non-default spline range, clamping policy, order, or endpoint derivative states. Boundary derivative matrices use shape `(dim, m)` where `m = (order - 1) / 2`; column `r` stores the `(r + 1)`-th derivative at that endpoint. Leaving `start_state` or `end_state` empty means zero boundary derivatives.
+Use `copp::SplineConfig` when you need a non-default spline range, clamping policy, order, or endpoint derivative states. Boundary derivative matrices use shape `(dim, m)` where `m = (order - 1) / 2`; column `r` stores the `(r + 1)`-th derivative at that endpoint, scaled by `h^(r+1) / (r+1)!` with the waypoint step `h = (s_max - s_min) / (n_points - 1)`. Leaving `start_state` or `end_state` empty means zero boundary derivatives.
 
 ```cpp
 copp::SplineConfig config;
@@ -364,20 +382,26 @@ auto path = copp::Path::from_evaluator_3rd(
 
 ## Robot And Constraints
 
-`copp::Robot` is the high-level entry for physical limits. It stores stations, path samples, and optional inverse dynamics. If no inverse-dynamics callback is installed, torque limits and torque objectives use the point-mass fallback `tau = ddq`.
+`copp::Robot` stores the dimension and optional inverse dynamics. `Robot::track` samples a path on the stations as a `copp::PathInstance`, a `copp::LimitSet` holds the physical limits, and `PathInstance::generate_constraints` turns them into the `copp::Constraints` that solver problems use.
+
+Attach inverse dynamics for torque limits or to compute torque coefficients automatically. `copp::PointMass(dim)` gives the point-mass model `tau = ddq`. For thermal-energy and total-variation torque objectives, direct COPP2-SOCP and COPP3-SOCP solves also accept precomputed coefficients through `copp::ProblemInput::with_torque_coefficients`. Keep the coefficients alive through the solve. Torque objectives in `copp::solver::scp::Solver` require a path instance with inverse dynamics.
 
 ```cpp
-copp::Robot robot(dim, s.size());
-robot.append_s(s)
-    .set_q_from_path_2nd(path, 0, s.size())
-    .add_velocity_limits(upper, lower, 0, s.size())
-    .add_acceleration_limits(upper, lower, 0, s.size());
+copp::Robot robot = copp::Robot(dim).with_dynamics(copp::PointMass(dim));
+copp::PathInstance instance = robot.track(robot.config(), path, s);
+
+copp::LimitSet limits(robot);
+limits.add_kinematic(robot.config(), copp::KinematicLimits{}
+                                         .with_component_velocity(upper, lower)
+                                         .with_component_acceleration(upper, lower));
+copp::Constraints constraints = instance.generate_constraints(limits);
 ```
 
-Install inverse dynamics when torque constraints or torque-dependent objectives should use your robot model.
+Pass inverse dynamics to the constructor when torque constraints or torque-dependent objectives should use your robot model.
 
 ```cpp
-robot.set_inverse_dynamics(
+copp::Robot robot(
+    dim,
     [](copp::Span<const double> q,
        copp::Span<const double> dq,
        copp::Span<const double> ddq,
@@ -385,19 +409,21 @@ robot.set_inverse_dynamics(
     {
         for (std::size_t i = 0; i < tau.size(); ++i)
         {
-            tau[i] = ddq[i] + 0.05 * dq[i] + std::sin(q[i]);
+            // Coulomb friction: 0.06 forward, 0.04 backward, zero at rest.
+            const double friction = dq[i] > 1e-16 ? 0.06 : (dq[i] < -1e-16 ? -0.04 : 0.0);
+            tau[i] = ddq[i] + friction + std::sin(q[i]);
         }
     });
 ```
 
-`copp::Constraints` is an owning raw mathematical constraint buffer for workflows that do not need robot-side physical-limit conversion. `Robot::constraints()` and `Constraints::ref()` return borrowed `ConstraintsRef` values used by TOPP-style problem descriptors.
+The callback computes $\boldsymbol{\tau} = \boldsymbol{M}(\boldsymbol{q}) \ddot{\boldsymbol{q}} + \boldsymbol{C}(\boldsymbol{q}, \dot{\boldsymbol{q}}) \dot{\boldsymbol{q}} + \boldsymbol{g}(\boldsymbol{q}) + \boldsymbol{f}(\boldsymbol{q}, \operatorname{sgn}(\dot{\boldsymbol{q}}))$. The friction $\boldsymbol{f}$ may only be Coulomb friction, whose size may differ between the two directions of motion as above, or no friction; viscous friction, such as $\boldsymbol{D} \dot{\boldsymbol{q}}$, is not supported. `copp::InverseDynamics` states the full rules.
+
+`copp::Constraints` also accepts raw mathematical constraints, on their own or on top of the rows from limits. Solver problems borrow the path instance and the constraints as `{instance, constraints}`.
 
 ```cpp
-copp::Constraints constraints(1, s.size());
+copp::Constraints constraints(s.size());
 constraints.append_s(s)
     .add_constraint_1st(std::vector<double>{1.0, 1.0, 1.0}, 0);
-
-auto ref = constraints.ref();
 ```
 
 Raw constraints follow the Rust/Python mathematical convention:
@@ -410,14 +436,14 @@ Raw constraints follow the Rust/Python mathematical convention:
 
 | Namespace | Order | Objective | Backend | Typical use |
 |---|---:|---|---|---|
-| `copp::solver::topp2_ra` | 2 | time | reachability analysis | fast second-order time-optimal planning |
-| `copp::solver::reach_set2` | 2 | none | reachable set | second-order feasibility diagnostics |
+| `copp::solver::topp2_ra` | 2 | time | TOPP2-RA | second-order minimum-time profile |
+| `copp::solver::reach_set2` | 2 | none | bounds query | squared parameter speed bounds |
 | `copp::solver::copp2_socp` | 2 | convex | Clarabel SOCP | conic optimization and expert diagnostics |
 | `copp::solver::topp3_lp` | 3 | time | Clarabel LP | linearized third-order baseline |
 | `copp::solver::topp3_socp` | 3 | time | Clarabel SOCP | iterative third-order convex refinement |
 | `copp::solver::copp3_socp` | 3 | convex | Clarabel SOCP | third-order convex-objective conic optimization |
 
-`topp2_ra` solves second-order time-optimal problems and returns an accepted `std::vector<double>` profile `a`. Use `reach_set2` when reachable intervals themselves are the main output rather than the recovered profile.
+`topp2_ra` returns a minimum-time profile `a` as a `std::vector<double>`. `reach_set2` returns lower and upper bounds on squared parameter speed at each station.
 
 `copp2_socp` solves second-order convex-objective problems through Clarabel. Use `solve` for the accepted profile and `solve_expert` when application code needs solver status, residuals, raw vectors, objective value, or per-objective terms.
 
@@ -437,7 +463,7 @@ copp::Boundary3 boundary{0.25, 0.25, 0.0, 0.0};
 std::vector<double> a0(s.size(), 0.25);
 
 topp3::Problem first{
-    constraints.ref(),
+    {instance, constraints},
     a0,
     0,
     boundary,
@@ -449,7 +475,7 @@ options.allow_almost_solved = true;
 auto profile1 = topp3_socp::solve(first, options);
 
 topp3::Problem second{
-    constraints.ref(),
+    {instance, constraints},
     profile1.a,
     0,
     boundary,
@@ -459,11 +485,23 @@ auto profile2 = topp3_socp::solve(second, options);
 auto time = copp::interpolation::s_to_t_topp3(s, profile2, 0.0);
 ```
 
-When the previous round is a third-order profile, you can also pass its `b` as the optional trailing `b_linearization` argument. Each jerk row is then anchored where it is nearly active at `(profile.a, profile.b)` instead of directly at `profile.a`. Prefer this when `a` spans a wide range, and especially when `a` can approach zero (around `1e-10`): direct linearization anchors the upper and lower row of one axis at the same small `a_linearization[k]`, which cancels `b` and `c` and leaves `a[k] <= 3 * a_linearization[k]`. Never pass the `b` of a TOPP2 profile. On profiles well away from zero the default direct linearization is cheaper and nearly identical.
+We recommend `copp::solver::scp::Solver` for automatic refinement. It generates a missing reference profile with TOPP2-RA and performs one third-order solve by default. This example allows up to five third-order solves.
+
+```cpp
+copp::solver::scp::Solver solver({instance, constraints}, copp::IndexInterval{0, s.size() - 1}, boundary);
+copp::solver::scp::ScpOptions refine;
+refine.max_iterations = 5;
+auto result = solver.topp3_socp(options, refine);
+auto timing = copp::interpolation::s_to_t_topp3(s, result.profile, 0.0);
+```
+
+When the previous round is a third-order profile, you can also pass its `b` as the optional `b_linearization` argument. Each jerk row then gets its own linearization point chosen to make it nearly active at `(profile.a, profile.b)`. Never pass the `b` of a TOPP2 profile.
+
+Prefer adaptive linearization when `a` varies widely, especially near zero. Direct linearization uses the same point `max(a_linearization[k], a_linearization_floor)` for both jerk limits on an axis. When these limits are finite and distinct, adding the two rows cancels `b` and `c` and gives the additional bound `a[k] <= 3 * max(a_linearization[k], a_linearization_floor)`. On profiles well away from zero the default direct linearization is cheaper and nearly identical.
 
 ```cpp
 topp3::Problem adaptive{
-    constraints.ref(),
+    {instance, constraints},
     profile1.a,
     0,
     boundary,
@@ -479,7 +517,7 @@ A third-order profile whose `a` touches zero can have an interpolated `a(s)` tha
 
 ```cpp
 bool repaired = profile1.force_positive_a(s);              // in place; false if some interval failed
-auto exceed = robot.constraints().exceed_topp3(profile1);  // each entry <= 0 when feasible
+auto exceed = constraints.exceed_topp3(profile1);          // each entry <= a small positive tolerance
 auto time1 = copp::interpolation::s_to_t_topp3(s, profile1);
 ```
 
@@ -548,7 +586,7 @@ auto waypoints = copp::Matrix::from_columns({
 
 `Path::from_waypoints_interpolating({{...}, {...}})` and `Path::from_waypoints_fitting({{...}, {...}})` use waypoint-list notation: each inner list is one waypoint vector. If you pass a `MatrixView` instead, the matrix shape is `(dim x n_points)`, where each column is one waypoint.
 
-`copp::MatrixView` is a borrowed input view. It accepts column-major, row-major, and strided column-major layouts. Column-major input is the zero-copy fast path. Row-major input may be copied once before entering the Rust core, depending on the operation.
+`copp::MatrixView` borrows the input buffer and supports column-major, row-major, and strided column-major layouts. `Path::from_waypoints_interpolating` passes column-major waypoints to the Rust core without copying them. It first converts row-major waypoints to column-major storage. `Path::from_waypoints_fitting` and `Path::from_polyline_legs` copy the input even when it is already column-major.
 
 ```cpp
 auto cm = copp::MatrixView::column_major(data, rows, cols);
@@ -564,6 +602,8 @@ If `COPP_CPP_WITH_EIGEN=ON`, include `copp/eigen.hpp` to borrow Eigen storage or
 #include <copp/eigen.hpp>
 
 Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor> waypoints(2, 3);
+waypoints << 0.0, 0.5, 1.0,
+             0.0, 0.25, 1.0;
 auto path = copp::Path::from_waypoints_interpolating(copp::eigen::matrix_view(waypoints));
 
 auto out = path.evaluate_q(std::vector<double>{0.0, 1.0});
@@ -615,7 +655,7 @@ Public headers are hand-written and live under `bindings/cpp/include/copp/`. Gen
 | `copp/copp.hpp` | umbrella header |
 | `copp/core.hpp` | `Span`, `Matrix`, `MatrixView`, `MatrixRef`, `Expected`, `Error`, boundaries, intervals |
 | `copp/path.hpp` | waypoint paths, Jet3 parametric paths, batch evaluator paths |
-| `copp/robot.hpp` | `Robot`, `Constraints`, `ConstraintsRef`, inverse dynamics callbacks |
+| `copp/robot.hpp` | `Robot`, `PathInstance`, `LimitSet`, `KinematicLimits`, `TorqueLimits`, `Constraints`, `PointMass`, inverse dynamics callbacks |
 | `copp/interpolation.hpp` | TOPP2/TOPP3 `s_to_t`, `t_to_s`, `Profile3rd`, `Profile3rdRef` |
 | `copp/objective.hpp` | `Objective` and `copp::objective::*` factories |
 | `copp/clarabel.hpp` | raw Clarabel settings, options, statuses, solver diagnostics |
@@ -645,39 +685,44 @@ Generate C++ Doxygen docs:
 powershell -ExecutionPolicy Bypass -File bindings/cpp/scripts/generate_docs.ps1
 ```
 
-Important generated pages:
+Open `bindings/cpp/docs/html/index.html` for the task index. The main reference pages include
 
-- `bindings/cpp/docs/html/index.html`;
-- `bindings/cpp/docs/html/cpp_core_types.html`;
-- `bindings/cpp/docs/html/cpp_path.html`;
-- `bindings/cpp/docs/html/cpp_robot_constraints.html`;
-- `bindings/cpp/docs/html/cpp_interpolation.html`;
-- `bindings/cpp/docs/html/cpp_objectives_clarabel.html`;
-- `bindings/cpp/docs/html/cpp_solvers.html`.
+- `cpp_problem.html`
+- `cpp_core_types.html`
+- `cpp_path.html`
+- `cpp_robot_constraints.html`
+- `cpp_objectives_clarabel.html`
+- `cpp_solvers.html`
+- `cpp_second_order.html`
+- `cpp_third_order.html`
+- `cpp_solvers_scp.html`
+- `cpp_clarabel.html`
+- `cpp_interpolation.html`
+- `cpp_applications.html`
 
-The generated reference includes every public header, namespace summaries, tutorial pages, and example source pages.
+Each topic links to the relevant API reference and examples.
 
 ## Examples
 
 Path construction:
 
-- [`examples/path_from_waypoints.cpp`](examples/path_from_waypoints.cpp);
-- [`examples/path_from_parametric.cpp`](examples/path_from_parametric.cpp);
-- [`examples/path_from_evaluator_2nd.cpp`](examples/path_from_evaluator_2nd.cpp);
-- [`examples/path_from_evaluator_3rd.cpp`](examples/path_from_evaluator_3rd.cpp).
+- [`examples/modeling/path_from_waypoints.cpp`](examples/modeling/path_from_waypoints.cpp);
+- [`examples/modeling/path_from_parametric.cpp`](examples/modeling/path_from_parametric.cpp);
+- [`examples/modeling/path_from_evaluator_2nd.cpp`](examples/modeling/path_from_evaluator_2nd.cpp);
+- [`examples/modeling/path_from_evaluator_3rd.cpp`](examples/modeling/path_from_evaluator_3rd.cpp).
 
 Robot and dynamics:
 
-- [`examples/robot_inverse_dynamics.cpp`](examples/robot_inverse_dynamics.cpp).
+- [`examples/modeling/robot_inverse_dynamics.cpp`](examples/modeling/robot_inverse_dynamics.cpp).
 
 Solvers:
 
-- [`examples/topp2_ra.cpp`](examples/topp2_ra.cpp);
-- [`examples/reach_set2.cpp`](examples/reach_set2.cpp);
-- [`examples/copp2_socp.cpp`](examples/copp2_socp.cpp);
-- [`examples/topp3_lp.cpp`](examples/topp3_lp.cpp);
-- [`examples/topp3_socp.cpp`](examples/topp3_socp.cpp);
-- [`examples/copp3_socp.cpp`](examples/copp3_socp.cpp).
+- [`examples/solvers/topp2_ra.cpp`](examples/solvers/topp2_ra.cpp);
+- [`examples/solvers/reach_set2.cpp`](examples/solvers/reach_set2.cpp);
+- [`examples/solvers/copp2_socp.cpp`](examples/solvers/copp2_socp.cpp);
+- [`examples/solvers/topp3_lp.cpp`](examples/solvers/topp3_lp.cpp);
+- [`examples/solvers/topp3_socp.cpp`](examples/solvers/topp3_socp.cpp);
+- [`examples/solvers/copp3_socp.cpp`](examples/solvers/copp3_socp.cpp).
 
 ## Troubleshooting
 
@@ -737,4 +782,4 @@ Install Doxygen and Graphviz, then regenerate the docs from the repository root:
 powershell -ExecutionPolicy Bypass -File bindings/cpp/scripts/generate_docs.ps1
 ```
 
-The C++ Doxygen config uses MathJax for formulas, so generated HTML may need browser access to the MathJax CDN unless a local MathJax path is configured.
+The generated pages include their own copy of MathJax, so formulas need no network access.

@@ -1,4 +1,5 @@
-//! Path abstraction for trajectory planning.
+//! Geometric path layer for trajectory planning: build paths from formulas,
+//! waypoints or evaluators.
 //!
 //! The main entry point is [`Path`]. Pick the constructor by the path data you own:
 //!
@@ -7,8 +8,9 @@
 //! | Analytic formula `q(s)` | [`Path::from_parametric`](crate::path::Path::from_parametric) | Computes derivatives up to third order by [`Jet3`] automatic differentiation. |
 //! | Waypoints the path must pass through | [`Path::from_waypoints_interpolating`](crate::path::Path::from_waypoints_interpolating) | Interpolates every column of a `(dim x n_points)` waypoint matrix. |
 //! | A reference polyline that may be approximated | [`Path::from_waypoints_fitting`](crate::path::Path::from_waypoints_fitting) | `C4` quintic fitting; per-axis tolerance defaults to `0.001`. |
-//! | Explicit `q/dq/ddq` evaluator | [`Path::from_evaluator_2nd`](crate::path::Path::from_evaluator_2nd) | Use for TOPP2/COPP2 or other workflows that do not need jerk. See [`PathEvaluator2nd`]. |
-//! | Explicit `q/dq/ddq/dddq` evaluator | [`Path::from_evaluator_3rd`](crate::path::Path::from_evaluator_3rd) | Use for TOPP3/COPP3 workflows. See [`PathEvaluator3rd`]. |
+//! | A polyline whose corners must be kept exactly | [`Path::from_polyline_legs`](crate::path::Path::from_polyline_legs), [`Path::from_line_segment`](crate::path::Path::from_line_segment) | One straight path per leg. Solve each leg from rest to rest. |
+//! | User-defined explicit `q/dq/ddq` evaluator | [`Path::from_evaluator_2nd`](crate::path::Path::from_evaluator_2nd) | Use for TOPP2/COPP2 or other workflows that do not need jerk. See [`PathEvaluator2nd`]. |
+//! | User-defined explicit `q/dq/ddq/dddq` evaluator | [`Path::from_evaluator_3rd`](crate::path::Path::from_evaluator_3rd) | Use for TOPP3/COPP3 workflows. See [`PathEvaluator3rd`]. |
 //!
 //! The waypoint constructor families also provide borrowed-view companions:
 //! [`Path::from_waypoints_interpolating_view`] and
@@ -18,21 +20,20 @@
 //!
 //! # Interpolating versus fitting waypoint paths
 //!
-//! [`Path::from_waypoints_interpolating`](crate::path::Path::from_waypoints_interpolating)
-//! constrains the path to pass through **every** input waypoint at its assigned
-//! parameter, up to floating-point roundoff. Choose it when each waypoint is a
-//! position or event that must be retained.
-//!
-//! [`Path::from_waypoints_fitting`](crate::path::Path::from_waypoints_fitting)
-//! instead treats adjacent columns as a reference polyline under one common
-//! parameter. The fitted curve is **not** required to pass through interior
-//! waypoints: selected axes may deviate from them within their configured
-//! tolerances. Their absolute error at the same parameter is numerically audited
-//! over every complete reference interval, while endpoint positions are retained
-//! up to floating-point roundoff. Configure axis selection, parameters,
-//! tolerances, and construction budgets with [`SmoothingConfig`] and
-//! [`SmoothingTolerance`]; inspect final bounds and refinement work through
-//! [`SmoothingReport`].
+//! - [`Path::from_waypoints_interpolating`](crate::path::Path::from_waypoints_interpolating)
+//!   constrains the path to pass through **every** input waypoint at its assigned
+//!   parameter, up to floating-point roundoff. Choose it when each waypoint is a
+//!   position or event that must be retained.
+//! - [`Path::from_waypoints_fitting`](crate::path::Path::from_waypoints_fitting)
+//!   instead treats adjacent columns as a reference polyline under one common
+//!   parameter. The fitted curve is **not** required to pass through interior
+//!   waypoints: selected axes may deviate from them within their configured
+//!   tolerances. Their absolute error at the same parameter is numerically audited
+//!   over every complete reference interval, while endpoint positions are retained
+//!   up to floating-point roundoff. Configure axis selection, parameters,
+//!   tolerances, and construction budgets with [`SmoothingConfig`] and
+//!   [`SmoothingTolerance`]; inspect final bounds and refinement work through
+//!   [`SmoothingReport`].
 //!
 //! Fitting is geometric preprocessing, not time parameterization. Values from
 //! the evaluation methods below are derivatives with respect to `s`; physical
@@ -63,7 +64,7 @@ pub use path_core::{
     ParametricFn, Path, PathDerivatives, PathEvaluator, PathEvaluator2nd, PathEvaluator3rd,
 };
 pub use smoothing::{SmoothingConfig, SmoothingReport, SmoothingTolerance};
-pub use spline::{Parametrization, SplineConfig};
+pub use spline::{MAX_SPLINE_ORDER, Parametrization, SplineConfig};
 
 #[cfg(test)]
 use crate::diag::PathError;
@@ -126,39 +127,21 @@ pub(crate) fn lissajous_path_fixed_for_test(
     Ok((s, path))
 }
 
-/// Add symmetric axial limits (`+limit` / `-limit`) to all currently stored stations.
-///
-/// The helper applies velocity, acceleration and jerk constraints in one call.
+/// Symmetric component limits (`+limit` / `-limit`) on velocity and
+/// acceleration, and on jerk when `jerk_limit` is given.
 #[cfg(test)]
-pub(crate) fn add_symmetric_axial_limits_for_test<M: crate::robot::robot_core::RobotBasic>(
-    robot: &mut crate::robot::robot_core::Robot<M>,
+pub(crate) fn symmetric_limits_for_test(
     vel_limit: f64,
     acc_limit: f64,
     jerk_limit: Option<f64>,
-) -> Result<(), crate::diag::ConstraintError> {
-    let dim = robot.dim();
-    let n = robot.constraints.len();
-    if n == 0 {
-        return Ok(());
+) -> crate::robot::KinematicLimits {
+    let limits = crate::robot::KinematicLimits::new()
+        .with_component_velocity(vel_limit, -vel_limit)
+        .with_component_acceleration(acc_limit, -acc_limit);
+    match jerk_limit {
+        Some(jerk_limit) => limits.with_component_jerk(jerk_limit, -jerk_limit),
+        None => limits,
     }
-
-    let vel_max = vec![vel_limit; dim];
-    let vel_min = vec![-vel_limit; dim];
-
-    let acc_max = vec![acc_limit; dim];
-    let acc_min = vec![-acc_limit; dim];
-
-    let robot = robot
-        .with_axial_velocity((vel_max.as_slice(), n), (vel_min.as_slice(), n), 0)?
-        .with_axial_acceleration((acc_max.as_slice(), n), (acc_min.as_slice(), n), 0)?;
-
-    if let Some(jerk_limit) = jerk_limit {
-        let jerk_max = vec![jerk_limit; dim];
-        let jerk_min = vec![-jerk_limit; dim];
-        robot.with_axial_jerk((jerk_max.as_slice(), n), (jerk_min.as_slice(), n), 0)?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -172,9 +155,9 @@ mod tests {
     };
     use crate::copp::copp3::stable::topp3_lp::topp3_lp;
     use crate::copp::{ClarabelOptionsBuilder, InterpolationMode};
-    use crate::diag::ConstraintError;
     use crate::diag::Verbosity;
-    use crate::robot::robot_core::Robot;
+    use crate::robot::test_models::config_rows;
+    use crate::robot::{KinematicLimits, PathInstance, Robot};
     use nalgebra::DMatrix;
     use plotters::prelude::*;
     use rand::RngExt;
@@ -188,7 +171,7 @@ mod tests {
 
     #[test]
     fn test_topp3_with_spline_path() -> Result<(), Box<dyn Error>> {
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "\n=== TOPP3 with Spline Path (6-DOF) ==="
         );
@@ -207,22 +190,24 @@ mod tests {
         let derivs = path.evaluate_up_to_3rd(s.as_slice())?;
         let eval_ms = start.elapsed().as_secs_f64() * 1e3;
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[Waypoint Sample] {sample_ms:.3} ms, [Spline Build] {build_ms:.3} ms, [Spline Eval] {eval_ms:.3} ms"
         );
 
-        let mut robot = setup_robot_with_constraints(&s, &derivs)?;
+        let robot = Robot::new(DIM)?;
+        let instance = robot.track(robot.config(), derivs, s.as_slice())?;
+        let limits = symmetric_limits_for_test(1.0, 1.0, Some(5.0));
         let s_slice: Vec<f64> = (0..N).map(|j| s[(0, j)]).collect();
-        let (profile, timings) = solve_topp_pipeline(&mut robot, &s_slice)?;
+        let (profile, timings) = solve_topp_pipeline(&instance, limits, &s_slice)?;
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[TOPP2-RA] {:.3} ms, t_motion = {:.3} s",
             timings.topp2_ms,
             timings.t_motion_2
         );
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[TOPP3-LP] {:.3} ms, t_motion = {:.3} s",
             timings.topp3_ms,
@@ -231,7 +216,7 @@ mod tests {
 
         let (t, q_t, dq_t, ddq_t, dddq_t, interp_ms) =
             interpolate_to_time_domain(&path, &s_slice, &profile, 1e-3)?;
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[Interpolation] {:.3} ms, {} samples",
             interp_ms,
@@ -287,35 +272,6 @@ mod tests {
         waypoints
     }
 
-    fn setup_robot_with_constraints(
-        s: &DMatrix<f64>,
-        derivs: &PathDerivatives,
-    ) -> Result<Robot<usize>, ConstraintError> {
-        let n = s.ncols();
-        let mut robot = Robot::with_capacity(DIM, n);
-
-        let vel_max = vec![1.0; DIM];
-        let vel_min = vec![-1.0; DIM];
-        let acc_max = vec![1.0; DIM];
-        let acc_min = vec![-1.0; DIM];
-        let jerk_max = vec![5.0; DIM];
-        let jerk_min = vec![-5.0; DIM];
-        robot
-            .with_s(&s.as_view())?
-            .with_q(
-                &derivs.q.as_view(),
-                &derivs.dq.as_ref().unwrap().as_view(),
-                &derivs.ddq.as_ref().unwrap().as_view(),
-                derivs.dddq.as_ref().map(|m| m.as_view()).as_ref(),
-                0,
-            )?
-            .with_axial_velocity((vel_max.as_slice(), n), (vel_min.as_slice(), n), 0)?
-            .with_axial_acceleration((acc_max.as_slice(), n), (acc_min.as_slice(), n), 0)?
-            .with_axial_jerk((jerk_max.as_slice(), n), (jerk_min.as_slice(), n), 0)?;
-
-        Ok(robot)
-    }
-
     struct ToppTimings {
         topp2_ms: f64,
         topp3_ms: f64,
@@ -324,12 +280,15 @@ mod tests {
     }
 
     fn solve_topp_pipeline(
-        robot: &mut Robot<usize>,
+        path: &PathInstance<'_>,
+        limits: KinematicLimits,
         s_slice: &[f64],
     ) -> Result<(Topp3Profile, ToppTimings), Box<dyn Error>> {
         let n = s_slice.len();
 
-        let topp2_problem = Topp2ProblemBuilder::new(robot, (0, n - 1), (0.0, 0.0)).build()?;
+        let rows = config_rows(path, limits)?;
+        let topp2_problem =
+            Topp2ProblemBuilder::new((path, &rows), (0, n - 1), (0.0, 0.0)).build()?;
 
         let options = ReachSet2OptionsBuilder::new()
             .a_cmp_abs_tol(1e-9)
@@ -343,11 +302,11 @@ mod tests {
         let topp2_ms = start.elapsed().as_secs_f64() * 1e3;
         let (t_motion_2, _) = s_to_t_topp2(s_slice, &a_ra, 0.0)?;
 
-        robot.constraints.amax_substitute(&a_ra, 0)?;
-
-        let topp3_problem = Topp3ProblemBuilder::new(robot, 0, &a_ra, (0.0, 0.0), (0.0, 0.0))
-            .with_num_stationary_max(2)
-            .build_with_linearization()?;
+        let topp3_problem =
+            Topp3ProblemBuilder::new((path, &rows), 0, &a_ra, (0.0, 0.0), (0.0, 0.0))
+                .with_num_stationary_max(2)
+                .with_amax_substitute(&a_ra)
+                .build_with_linearization()?;
         let options_lp = ClarabelOptionsBuilder::new()
             .allow_almost_solved(true)
             .build()?;
@@ -498,7 +457,7 @@ mod tests {
 
         root.titled(title, ("sans-serif", 32))?;
         root.present()?;
-        crate::verbosity_log!(crate::diag::Verbosity::Summary, "Saved plot: {filename}");
+        crate::diag::copp_log!(crate::diag::Verbosity::Summary, "Saved plot: {filename}");
         Ok(())
     }
 
@@ -534,7 +493,7 @@ mod tests {
 
     #[test]
     fn test_topp3_with_parametric_path() -> Result<(), Box<dyn Error>> {
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "\n=== TOPP3 with Parametric Path (6-DOF) ==="
         );
@@ -548,22 +507,24 @@ mod tests {
         let derivs = path.evaluate_up_to_3rd(s.as_slice())?;
         let eval_ms = start.elapsed().as_secs_f64() * 1e3;
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[Path Build] {build_ms:.3} ms, [Path Eval] {eval_ms:.3} ms"
         );
 
-        let mut robot = setup_robot_with_constraints(&s, &derivs)?;
+        let robot = Robot::new(DIM)?;
+        let instance = robot.track(robot.config(), derivs, s.as_slice())?;
+        let limits = symmetric_limits_for_test(1.0, 1.0, Some(5.0));
         let s_slice: Vec<f64> = (0..N).map(|j| s[(0, j)]).collect();
-        let (profile, timings) = solve_topp_pipeline(&mut robot, &s_slice)?;
+        let (profile, timings) = solve_topp_pipeline(&instance, limits, &s_slice)?;
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[TOPP2-RA] {:.3} ms, t_motion = {:.3} s",
             timings.topp2_ms,
             timings.t_motion_2
         );
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[TOPP3-LP] {:.3} ms, t_motion = {:.3} s",
             timings.topp3_ms,
@@ -572,7 +533,7 @@ mod tests {
 
         let (t, q_t, dq_t, ddq_t, dddq_t, interp_ms) =
             interpolate_to_time_domain(&path, &s_slice, &profile, 1e-3)?;
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             crate::diag::Verbosity::Summary,
             "[Interpolation] {:.3} ms, {} samples",
             interp_ms,

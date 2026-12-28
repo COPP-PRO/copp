@@ -12,20 +12,25 @@ TOPP2, but the problem descriptor also owns an objective list:
        copp.objective.ThermalEnergy(0.1, np.ones(dim)),
    ]
 
-With no inverse-dynamics callback installed, ``Robot`` uses point-mass dynamics
-for torque-related objective terms and constraints:
+The thermal energy depends on the joint torques, so the robot needs inverse
+dynamics. The example attaches a point mass per joint,
+``copp.Robot(dim, inverse_dynamics=copp.PointMass(dim))``, which gives
 
 .. math::
 
    \tau = \ddot{q}.
 
 For real robots, pass a callable or object with ``inverse_dynamics(q, dq, ddq)``
-when constructing ``Robot``.
+when constructing ``Robot``. Torque-related objectives read the joint torques of
+the path instance, so build their problems on the pair
+``(instance, constraints)``. A problem that reads a ``Constraints`` object
+alone needs the torque coefficients of its stations as
+``torque_coefficients``; see :doc:`../how_to/paths_and_constraints`.
 
 Runnable Example
 ----------------
 
-.. literalinclude:: ../../../examples/copp2_socp.py
+.. literalinclude:: ../../../examples/solvers/copp2_socp.py
    :language: python
    :linenos:
 

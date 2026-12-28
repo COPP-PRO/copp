@@ -4,21 +4,24 @@
 //
 // This translation unit collects the shared bridge plumbing for TOPP3-LP,
 // TOPP3-SOCP, and COPP3-SOCP. Problem
-// constructors copy `a_linearization`, immediately ask Rust to linearize
-// third-order constraints, and keep only lightweight descriptors for later
-// solver calls.
+// constructors copy `a_linearization`, immediately ask Rust to validate and
+// linearize the problem, and keep only lightweight descriptors. Each solver call
+// builds and linearizes the Rust problem again from the descriptor.
 
 #include "copp/solver/copp3_socp.hpp"
+#include "copp/solver/scp.hpp"
 #include "copp/solver/topp3_lp.hpp"
 #include "copp/solver/topp3_socp.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "internal_handles.hpp"
 #include "rust/cxx.h"
 #include "copp/src/ffi/cpp/mod.rs.h"
 
@@ -38,7 +41,9 @@ namespace
 
     [[noreturn]] void throw_bridge_error(const rust::Error &error)
     {
-        throw copp::Error(copp::Status::invalid_input, to_std_string(error));
+        std::string message = to_std_string(error);
+        const copp::Status status = copp::detail::status_from_bridge_message(message);
+        throw copp::Error(status, std::move(message));
     }
 
     template <typename Fn>
@@ -66,8 +71,9 @@ namespace
             return 2;
         case copp::Verbosity::Trace:
             return 3;
+        default:
+            throw copp::Error(copp::Status::invalid_input, "unsupported Verbosity");
         }
-        throw copp::Error(copp::Status::invalid_input, "unsupported Verbosity");
     }
 
     uint8_t to_bridge(copp::clarabel::DirectSolveMethod method)
@@ -84,8 +90,9 @@ namespace
             return 3;
         case copp::clarabel::DirectSolveMethod::Panua:
             return 4;
+        default:
+            throw copp::Error(copp::Status::invalid_input, "unsupported Clarabel direct solve method");
         }
-        throw copp::Error(copp::Status::invalid_input, "unsupported Clarabel direct solve method");
     }
 
     copp::clarabel::SolverStatus status_from_bridge(uint8_t status)
@@ -116,8 +123,9 @@ namespace
             return copp::clarabel::SolverStatus::InsufficientProgress;
         case 11:
             return copp::clarabel::SolverStatus::CallbackTerminated;
+        default:
+            throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel solver status");
         }
-        throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel solver status");
     }
 
     copp::clarabel::DirectSolveMethod method_from_bridge(uint8_t method)
@@ -134,8 +142,9 @@ namespace
             return copp::clarabel::DirectSolveMethod::Mkl;
         case 4:
             return copp::clarabel::DirectSolveMethod::Panua;
+        default:
+            throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel direct solve method");
         }
-        throw copp::Error(copp::Status::bridge_error, "unsupported Clarabel direct solve method");
     }
 
     copp::bridge::ClarabelSettingsBridge to_bridge(const copp::clarabel::Settings &settings)
@@ -196,19 +205,24 @@ namespace
         };
     }
 
-    rust::Slice<const double> to_rust_slice(const std::vector<double> &values) noexcept
+    rust::Slice<const double> to_rust_slice(const std::vector<double> &values)
     {
-        return rust::Slice<const double>(values.data(), values.size());
+        copp::detail::check_rust_slice_bounds(values.data(), values.size());
+        static const double empty = 0.0;
+        return rust::Slice<const double>(values.empty() ? &empty : values.data(), values.size());
     }
 
-    rust::Slice<const double> to_rust_slice(copp::Span<const double> values) noexcept
+    rust::Slice<const double> to_rust_slice(copp::Span<const double> values)
     {
-        return rust::Slice<const double>(values.data(), values.size());
+        copp::detail::check_rust_slice_bounds(values.data(), values.size());
+        static const double empty = 0.0;
+        return rust::Slice<const double>(values.empty() ? &empty : values.data(), values.size());
     }
 
     rust::Slice<const copp::bridge::ObjectiveDescriptor> to_rust_slice(
-        const std::vector<copp::bridge::ObjectiveDescriptor> &values) noexcept
+        const std::vector<copp::bridge::ObjectiveDescriptor> &values)
     {
+        copp::detail::check_rust_slice_bounds(values.data(), values.size());
         return rust::Slice<const copp::bridge::ObjectiveDescriptor>(values.data(), values.size());
     }
 
@@ -216,6 +230,7 @@ namespace
         ObjectiveBridgeData &out,
         copp::Span<const double> payload)
     {
+        copp::detail::check_span_non_null(payload.data(), payload.size());
         const std::size_t offset = out.data.size();
         if (!payload.empty())
         {
@@ -253,6 +268,8 @@ namespace
                 kind = 3;
                 first = append_payload(out, objective.normalize());
                 break;
+            default:
+                throw copp::Error(copp::Status::invalid_input, "unsupported ObjectiveKind");
             }
 
             out.descriptors.push_back(copp::bridge::ObjectiveDescriptor{
@@ -268,30 +285,18 @@ namespace
         return out;
     }
 
-    copp::bridge::RobotHandle *checked_handle(copp::ConstraintsRef constraints)
+    // Share the rows of a problem, with the path instance and the torque
+    // coefficients that go with them, so that they outlive the solver call.
+    copp::detail::SharedProblemInput checked_input(const copp::ProblemInput &input)
     {
-        auto *handle = static_cast<copp::bridge::RobotHandle *>(
-            copp::detail::constraints_handle_mut(constraints));
-        if (handle == nullptr)
-        {
-            throw copp::Error(copp::Status::invalid_input, "TOPP3 problem received an empty ConstraintsRef");
-        }
-        return handle;
-    }
-
-    copp::bridge::RobotHandle *checked_handle(copp::Robot &robot)
-    {
-        auto *handle = static_cast<copp::bridge::RobotHandle *>(
-            copp::detail::robot_handle_mut(robot));
-        if (handle == nullptr)
-        {
-            throw copp::Error(copp::Status::invalid_input, "COPP3 problem received an empty Robot");
-        }
-        return handle;
+        return copp::detail::share_problem_input(
+            input,
+            "third-order problem refers to a moved-from or destroyed path instance, constraints, or torque coefficients object");
     }
 
     std::vector<double> copy_span(copp::Span<const double> values)
     {
+        copp::detail::check_span_non_null(values.data(), values.size());
         if (values.empty())
         {
             return {};
@@ -382,30 +387,90 @@ namespace
         };
     }
 
+    copp::bridge::ScpOptionsBridge to_bridge(const copp::solver::topp3::ScpOptions &options)
+    {
+        return copp::bridge::ScpOptionsBridge{
+            options.max_iterations,
+            options.objective_rel_tol.has_value(),
+            options.objective_rel_tol.value_or(0.0),
+            options.consecutive_hits,
+            options.amax_substitute,
+        };
+    }
+
+    // The scalar settings of an SCP solver.
+    copp::bridge::ScpSolverSettingsBridge to_bridge_scp(const copp::solver::scp::Solver &solver)
+    {
+        const copp::IndexInterval idx_s_interval = solver.idx_s_interval();
+        const copp::Boundary3 boundary = solver.boundary();
+        const copp::solver::topp3::StationaryBounds num_stationary_max =
+            solver.num_stationary_max();
+        const std::optional<double> path_regularity_tol = solver.path_regularity_tol();
+        return copp::bridge::ScpSolverSettingsBridge{
+            idx_s_interval.idx_s_start,
+            idx_s_interval.idx_s_final,
+            boundary.a_start,
+            boundary.a_final,
+            boundary.b_start,
+            boundary.b_final,
+            num_stationary_max.start,
+            num_stationary_max.end,
+            solver.a_linearization_floor(),
+            path_regularity_tol.has_value(),
+            path_regularity_tol.value_or(0.0),
+        };
+    }
+
+    copp::solver::topp3::ScpResult copy_scp_result(const copp::bridge::ScpRunResult &result)
+    {
+        copp::solver::topp3::ScpStopReason stop_reason;
+        switch (result.stop_reason())
+        {
+        case 0:
+            stop_reason = copp::solver::topp3::ScpStopReason::IterationLimit;
+            break;
+        case 1:
+            stop_reason = copp::solver::topp3::ScpStopReason::ObjectiveTolerance;
+            break;
+        default:
+            throw copp::Error(copp::Status::bridge_error, "SCP run returned an unknown stop reason");
+        }
+        return copp::solver::topp3::ScpResult{
+            copy_profile(result.profile()),
+            result.iterations(),
+            stop_reason,
+        };
+    }
+
 } // namespace
 
 namespace copp::solver::topp3
 {
 
     Problem::Problem(
-        ConstraintsRef constraints,
+        ProblemInput input,
         Span<const double> a_linearization,
         std::size_t idx_s_start,
         Boundary3 boundary,
         StationaryBounds num_stationary_max,
         double a_linearization_floor,
-        Span<const double> b_linearization)
-        : constraints_(constraints),
+        Span<const double> b_linearization,
+        Span<const double> amax_substitute,
+        std::optional<double> path_regularity_tol)
+        : input_(input),
           a_linearization_(copy_span(a_linearization)),
           b_linearization_(copy_span(b_linearization)),
+          amax_substitute_(copy_span(amax_substitute)),
           idx_s_start_(idx_s_start),
           boundary_(boundary),
           num_stationary_max_(num_stationary_max),
-          a_linearization_floor_(a_linearization_floor)
+          a_linearization_floor_(a_linearization_floor),
+          path_regularity_tol_(path_regularity_tol)
     {
-        auto *handle = checked_handle(constraints_);
+        const auto shared = checked_input(input_);
+        const auto bridged = shared.bridge();
         const auto info = call_bridge([&]
-                                      { return handle->topp3_problem_prepare(
+                                      { return bridged.topp3_problem_prepare(
                                             idx_s_start_,
                                             to_rust_slice(a_linearization_),
                                             to_rust_slice(b_linearization_),
@@ -415,26 +480,33 @@ namespace copp::solver::topp3
                                             boundary_.b_final,
                                             num_stationary_max_.start,
                                             num_stationary_max_.end,
-                                            a_linearization_floor_); });
+                                            a_linearization_floor_,
+                                            to_rust_slice(amax_substitute_),
+                                            path_regularity_tol_.has_value(),
+                                            path_regularity_tol_.value_or(0.0)); });
         apply_info(info, idx_s_final_, num_stationary_);
     }
 
     Problem::Problem(
-        ConstraintsRef constraints,
+        ProblemInput input,
         Span<const double> a_linearization,
         std::size_t idx_s_start,
         Boundary3 boundary,
         std::size_t symmetric_num_stationary_max,
         double a_linearization_floor,
-        Span<const double> b_linearization)
+        Span<const double> b_linearization,
+        Span<const double> amax_substitute,
+        std::optional<double> path_regularity_tol)
         : Problem(
-              constraints,
+              input,
               a_linearization,
               idx_s_start,
               boundary,
               StationaryBounds::both(symmetric_num_stationary_max),
               a_linearization_floor,
-              b_linearization) {}
+              b_linearization,
+              amax_substitute,
+              path_regularity_tol) {}
 
 } // namespace copp::solver::topp3
 
@@ -443,9 +515,10 @@ namespace copp::solver::topp3_lp
 
     Profile3rd solve(const Problem &problem, const clarabel::Options &options)
     {
-        auto *handle = checked_handle(problem.constraints());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         auto profile = call_bridge([&]
-                                   { return handle->topp3_lp_solve(
+                                   { return bridged.topp3_lp_solve(
                                          problem.idx_s_start(),
                                          to_rust_slice(problem.a_linearization()),
                                          to_rust_slice(problem.b_linearization()),
@@ -456,15 +529,19 @@ namespace copp::solver::topp3_lp
                                          problem.num_stationary_max().start,
                                          problem.num_stationary_max().end,
                                          problem.a_linearization_floor(),
+                                         to_rust_slice(problem.amax_substitute()),
+                                         problem.path_regularity_tol().has_value(),
+                                         problem.path_regularity_tol().value_or(0.0),
                                          to_bridge(options)); });
         return copy_profile(profile);
     }
 
     Result solve_expert(const Problem &problem, const clarabel::Options &options)
     {
-        auto *handle = checked_handle(problem.constraints());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         auto result = call_bridge([&]
-                                  { return handle->topp3_lp_solve_expert(
+                                  { return bridged.topp3_lp_solve_expert(
                                         problem.idx_s_start(),
                                         to_rust_slice(problem.a_linearization()),
                                         to_rust_slice(problem.b_linearization()),
@@ -475,6 +552,9 @@ namespace copp::solver::topp3_lp
                                         problem.num_stationary_max().start,
                                         problem.num_stationary_max().end,
                                         problem.a_linearization_floor(),
+                                        to_rust_slice(problem.amax_substitute()),
+                                        problem.path_regularity_tol().has_value(),
+                                        problem.path_regularity_tol().value_or(0.0),
                                         to_bridge(options)); });
         return copy_result(result);
     }
@@ -486,9 +566,10 @@ namespace copp::solver::topp3_socp
 
     Profile3rd solve(const Problem &problem, const clarabel::Options &options)
     {
-        auto *handle = checked_handle(problem.constraints());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         auto profile = call_bridge([&]
-                                   { return handle->topp3_socp_solve(
+                                   { return bridged.topp3_socp_solve(
                                          problem.idx_s_start(),
                                          to_rust_slice(problem.a_linearization()),
                                          to_rust_slice(problem.b_linearization()),
@@ -499,15 +580,19 @@ namespace copp::solver::topp3_socp
                                          problem.num_stationary_max().start,
                                          problem.num_stationary_max().end,
                                          problem.a_linearization_floor(),
+                                         to_rust_slice(problem.amax_substitute()),
+                                         problem.path_regularity_tol().has_value(),
+                                         problem.path_regularity_tol().value_or(0.0),
                                          to_bridge(options)); });
         return copy_profile(profile);
     }
 
     Result solve_expert(const Problem &problem, const clarabel::Options &options)
     {
-        auto *handle = checked_handle(problem.constraints());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         auto result = call_bridge([&]
-                                  { return handle->topp3_socp_solve_expert(
+                                  { return bridged.topp3_socp_solve_expert(
                                         problem.idx_s_start(),
                                         to_rust_slice(problem.a_linearization()),
                                         to_rust_slice(problem.b_linearization()),
@@ -518,6 +603,9 @@ namespace copp::solver::topp3_socp
                                         problem.num_stationary_max().start,
                                         problem.num_stationary_max().end,
                                         problem.a_linearization_floor(),
+                                        to_rust_slice(problem.amax_substitute()),
+                                        problem.path_regularity_tol().has_value(),
+                                        problem.path_regularity_tol().value_or(0.0),
                                         to_bridge(options)); });
         return copy_result(result);
     }
@@ -528,27 +616,32 @@ namespace copp::solver::copp3_socp
 {
 
     Problem::Problem(
-        Robot &robot,
+        ProblemInput input,
         std::vector<Objective> objectives,
         Span<const double> a_linearization,
         std::size_t idx_s_start,
         Boundary3 boundary,
         StationaryBounds num_stationary_max,
         double a_linearization_floor,
-        Span<const double> b_linearization)
-        : robot_(&robot),
+        Span<const double> b_linearization,
+        Span<const double> amax_substitute,
+        std::optional<double> path_regularity_tol)
+        : input_(input),
           objectives_(std::move(objectives)),
           a_linearization_(copy_span(a_linearization)),
           b_linearization_(copy_span(b_linearization)),
+          amax_substitute_(copy_span(amax_substitute)),
           idx_s_start_(idx_s_start),
           boundary_(boundary),
           num_stationary_max_(num_stationary_max),
-          a_linearization_floor_(a_linearization_floor)
+          a_linearization_floor_(a_linearization_floor),
+          path_regularity_tol_(path_regularity_tol)
     {
-        auto *handle = checked_handle(*robot_);
+        const auto shared = checked_input(input_);
+        const auto bridged = shared.bridge();
         const auto objective_bridge = to_bridge(objectives_);
         const auto info = call_bridge([&]
-                                      { return handle->copp3_problem_prepare(
+                                      { return bridged.copp3_problem_prepare(
                                             idx_s_start_,
                                             to_rust_slice(a_linearization_),
                                             to_rust_slice(b_linearization_),
@@ -559,55 +652,81 @@ namespace copp::solver::copp3_socp
                                             num_stationary_max_.start,
                                             num_stationary_max_.end,
                                             a_linearization_floor_,
+                                            to_rust_slice(amax_substitute_),
+                                            path_regularity_tol_.has_value(),
+                                            path_regularity_tol_.value_or(0.0),
                                             to_rust_slice(objective_bridge.descriptors),
                                             to_rust_slice(objective_bridge.data)); });
         apply_info(info, idx_s_final_, num_stationary_);
     }
 
     Problem::Problem(
-        Robot &robot,
+        ProblemInput input,
         std::initializer_list<Objective> objectives,
         Span<const double> a_linearization,
         std::size_t idx_s_start,
         Boundary3 boundary,
         StationaryBounds num_stationary_max,
         double a_linearization_floor,
-        Span<const double> b_linearization)
+        Span<const double> b_linearization,
+        Span<const double> amax_substitute,
+        std::optional<double> path_regularity_tol)
         : Problem(
-              robot,
+              input,
               std::vector<Objective>(objectives),
               a_linearization,
               idx_s_start,
               boundary,
               num_stationary_max,
               a_linearization_floor,
-              b_linearization) {}
+              b_linearization,
+              amax_substitute,
+              path_regularity_tol) {}
 
     Problem::Problem(
-        Robot &robot,
+        ProblemInput input,
         std::vector<Objective> objectives,
         Span<const double> a_linearization,
         std::size_t idx_s_start,
         Boundary3 boundary,
         std::size_t symmetric_num_stationary_max,
         double a_linearization_floor,
-        Span<const double> b_linearization)
+        Span<const double> b_linearization,
+        Span<const double> amax_substitute,
+        std::optional<double> path_regularity_tol)
         : Problem(
-              robot,
+              input,
               std::move(objectives),
               a_linearization,
               idx_s_start,
               boundary,
               StationaryBounds::both(symmetric_num_stationary_max),
               a_linearization_floor,
-              b_linearization) {}
+              b_linearization,
+              amax_substitute,
+              path_regularity_tol) {}
+
+    topp3::Problem Problem::as_topp3_problem() const
+    {
+        return topp3::Problem(
+            input_,
+            a_linearization_,
+            idx_s_start_,
+            boundary_,
+            num_stationary_max_,
+            a_linearization_floor_,
+            b_linearization_,
+            amax_substitute_,
+            path_regularity_tol_);
+    }
 
     Profile3rd solve(const Problem &problem, const clarabel::Options &options)
     {
-        auto *handle = checked_handle(problem.robot());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         const auto objective_bridge = to_bridge(problem.objectives());
         auto profile = call_bridge([&]
-                                   { return handle->copp3_socp_solve(
+                                   { return bridged.copp3_socp_solve(
                                          problem.idx_s_start(),
                                          to_rust_slice(problem.a_linearization()),
                                          to_rust_slice(problem.b_linearization()),
@@ -618,6 +737,9 @@ namespace copp::solver::copp3_socp
                                          problem.num_stationary_max().start,
                                          problem.num_stationary_max().end,
                                          problem.a_linearization_floor(),
+                                         to_rust_slice(problem.amax_substitute()),
+                                         problem.path_regularity_tol().has_value(),
+                                         problem.path_regularity_tol().value_or(0.0),
                                          to_rust_slice(objective_bridge.descriptors),
                                          to_rust_slice(objective_bridge.data),
                                          to_bridge(options)); });
@@ -626,10 +748,11 @@ namespace copp::solver::copp3_socp
 
     Result solve_expert(const Problem &problem, const clarabel::Options &options)
     {
-        auto *handle = checked_handle(problem.robot());
+        const auto shared = checked_input(problem.input());
+        const auto bridged = shared.bridge();
         const auto objective_bridge = to_bridge(problem.objectives());
         auto result = call_bridge([&]
-                                  { return handle->copp3_socp_solve_expert(
+                                  { return bridged.copp3_socp_solve_expert(
                                         problem.idx_s_start(),
                                         to_rust_slice(problem.a_linearization()),
                                         to_rust_slice(problem.b_linearization()),
@@ -640,6 +763,9 @@ namespace copp::solver::copp3_socp
                                         problem.num_stationary_max().start,
                                         problem.num_stationary_max().end,
                                         problem.a_linearization_floor(),
+                                        to_rust_slice(problem.amax_substitute()),
+                                        problem.path_regularity_tol().has_value(),
+                                        problem.path_regularity_tol().value_or(0.0),
                                         to_rust_slice(objective_bridge.descriptors),
                                         to_rust_slice(objective_bridge.data),
                                         to_bridge(options)); });
@@ -647,3 +773,131 @@ namespace copp::solver::copp3_socp
     }
 
 } // namespace copp::solver::copp3_socp
+
+namespace copp::solver::scp
+{
+
+    namespace
+    {
+        // The algorithm of one solve, as its bridge function numbers it.
+        constexpr std::uint8_t kTopp3Lp = 0;
+        constexpr std::uint8_t kTopp3Socp = 1;
+        constexpr std::uint8_t kCopp3Socp = 2;
+
+        // Take over what one solve gives back. The reference changes whenever
+        // the bridge returns one, also after a failed solve: the reference
+        // that TOPP2-RA created before the failure stays, as in the Rust
+        // solver. A failed solve then throws its error; a successful one
+        // replaces the result and returns it.
+        ScpResult keep_outcome(
+            const copp::bridge::ScpSolverRun &outcome,
+            std::vector<double> &a_ref,
+            std::optional<ScpResult> &result)
+        {
+            if (outcome.has_a_ref())
+            {
+                a_ref = copy_slice(outcome.a_ref());
+            }
+            if (!outcome.solved())
+            {
+                std::string message(outcome.error());
+                const Status status = copp::detail::status_from_bridge_message(message);
+                throw Error(status, std::move(message));
+            }
+            result = copy_scp_result(outcome.result());
+            return *result;
+        }
+    } // namespace
+
+    Solver::Solver(
+        ProblemInput input,
+        IndexInterval idx_s_interval,
+        Boundary3 boundary,
+        StationaryBounds num_stationary_max,
+        std::vector<Objective> objectives,
+        Span<const double> a_ref,
+        double a_linearization_floor,
+        std::optional<double> path_regularity_tol)
+        : input_(input),
+          idx_s_interval_(idx_s_interval),
+          boundary_(boundary),
+          num_stationary_max_(num_stationary_max),
+          objectives_(std::move(objectives)),
+          a_ref_(copy_span(a_ref)),
+          a_linearization_floor_(a_linearization_floor),
+          path_regularity_tol_(path_regularity_tol)
+    {
+        const auto shared = checked_input(input_);
+        const auto bridged = shared.bridge();
+        const auto objective_bridge = to_bridge(objectives_);
+        call_bridge([&]
+                    { bridged.scp_solver_check(
+                          to_bridge_scp(*this),
+                          to_rust_slice(a_ref_),
+                          to_rust_slice(objective_bridge.descriptors),
+                          to_rust_slice(objective_bridge.data)); });
+    }
+
+    ScpResult Solver::topp3_lp(
+        const clarabel::Options &options,
+        const ScpOptions &options_scp,
+        bool update_reference)
+    {
+        return run_clarabel(kTopp3Lp, nullptr, options, options_scp, update_reference);
+    }
+
+    ScpResult Solver::topp3_socp(
+        const clarabel::Options &options,
+        const ScpOptions &options_scp,
+        bool update_reference)
+    {
+        return run_clarabel(kTopp3Socp, nullptr, options, options_scp, update_reference);
+    }
+
+    ScpResult Solver::copp3_socp(
+        const clarabel::Options &options,
+        const ScpOptions &options_scp,
+        bool update_reference)
+    {
+        return run_clarabel(kCopp3Socp, nullptr, options, options_scp, update_reference);
+    }
+
+    ScpResult Solver::copp3_socp(
+        const std::vector<Objective> &objectives,
+        const clarabel::Options &options,
+        const ScpOptions &options_scp,
+        bool update_reference)
+    {
+        return run_clarabel(kCopp3Socp, &objectives, options, options_scp, update_reference);
+    }
+
+
+    // Run one solve with TOPP3-LP, TOPP3-SOCP or COPP3-SOCP.
+    ScpResult Solver::run_clarabel(
+        std::uint8_t kind,
+        const std::vector<Objective> *objectives,
+        const clarabel::Options &options,
+        const ScpOptions &options_scp,
+        bool update_reference)
+    {
+        const auto shared = checked_input(input_);
+        const auto bridged = shared.bridge();
+        const auto objective_bridge = to_bridge(objectives_);
+        const auto call_objective_bridge = objectives != nullptr ? to_bridge(*objectives) : ObjectiveBridgeData{};
+        const copp::bridge::ScpSolverStepBridge step{kind, update_reference, objectives != nullptr};
+        const auto outcome = call_bridge([&]
+                                         { return bridged.scp_solver_run_clarabel(
+                                               to_bridge_scp(*this),
+                                               to_rust_slice(a_ref_),
+                                               to_rust_slice(objective_bridge.descriptors),
+                                               to_rust_slice(objective_bridge.data),
+                                               step,
+                                               to_rust_slice(call_objective_bridge.descriptors),
+                                               to_rust_slice(call_objective_bridge.data),
+                                               to_bridge(options),
+                                               to_bridge(options_scp)); });
+        return keep_outcome(*outcome, a_ref_, result_);
+    }
+
+
+} // namespace copp::solver::scp

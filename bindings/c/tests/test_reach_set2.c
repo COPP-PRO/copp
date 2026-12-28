@@ -95,6 +95,11 @@ int main(void)
 
     struct CoppPath *path = NULL;
     struct CoppRobot *robot = NULL;
+    struct CoppLimitSet *limits = NULL;
+    struct CoppPathInstance *instance = NULL;
+    struct CoppConstraints *constraints = NULL;
+    struct CoppSpace joints;
+    struct CoppKinematicLimits kinematic = {0};
     struct CoppReachSet2Result backward = {{NULL, 0, 0}, {NULL, 0, 0}};
     struct CoppReachSet2Result bidirectional = {{NULL, 0, 0}, {NULL, 0, 0}};
     struct CoppPathOptions path_options;
@@ -114,42 +119,49 @@ int main(void)
         goto cleanup;
     }
 
-    status = copp_robot_create(DIM, NUM_POINTS, &robot);
+    status = copp_robot_create(DIM, NULL, NULL, &robot);
     if (expect_ok(status, "copp_robot_create"))
+    {
+        goto cleanup;
+    }
+    status = copp_robot_config(robot, &joints);
+    if (expect_ok(status, "copp_robot_config"))
+    {
+        goto cleanup;
+    }
+
+    /*
+     * vel_min_i <= dq_i/dt <= vel_max_i and acc_min_i <= d^2q_i/dt^2 <= acc_max_i
+     * for each joint i.
+     */
+    status = copp_limit_set_create(robot, &limits);
+    if (expect_ok(status, "copp_limit_set_create"))
+    {
+        goto cleanup;
+    }
+    kinematic.component_velocity = copp_signed_bound(copp_bound_per_component(vel_max, DIM),
+                                                     copp_bound_per_component(vel_min, DIM));
+    kinematic.component_acceleration = copp_signed_bound(copp_bound_per_component(acc_max, DIM),
+                                                         copp_bound_per_component(acc_min, DIM));
+    status = copp_limit_set_add_kinematic(limits, joints, &kinematic);
+    if (expect_ok(status, "copp_limit_set_add_kinematic"))
     {
         goto cleanup;
     }
 
     struct CoppSliceF64 s_slice = {s, NUM_POINTS};
-    status = copp_robot_append_s(robot, s_slice);
-    if (expect_ok(status, "copp_robot_append_s"))
+    status = copp_robot_track_path(robot, joints, path, s_slice, &instance);
+    if (expect_ok(status, "copp_robot_track_path"))
+    {
+        goto cleanup;
+    }
+    status = copp_path_instance_generate_constraints(instance, limits, &constraints);
+    if (expect_ok(status, "copp_path_instance_generate_constraints"))
     {
         goto cleanup;
     }
 
-    status = copp_robot_sample_path_2nd(robot, path, 0, NUM_POINTS);
-    if (expect_ok(status, "copp_robot_sample_path_2nd"))
-    {
-        goto cleanup;
-    }
-
-    struct CoppSliceF64 vel_max_slice = {vel_max, DIM};
-    struct CoppSliceF64 vel_min_slice = {vel_min, DIM};
-    status = copp_add_axial_velocity_limits(robot, 0, NUM_POINTS, vel_max_slice, vel_min_slice);
-    if (expect_ok(status, "copp_add_axial_velocity_limits"))
-    {
-        goto cleanup;
-    }
-
-    struct CoppSliceF64 acc_max_slice = {acc_max, DIM};
-    struct CoppSliceF64 acc_min_slice = {acc_min, DIM};
-    status = copp_add_axial_acceleration_limits(robot, 0, NUM_POINTS, acc_max_slice, acc_min_slice);
-    if (expect_ok(status, "copp_add_axial_acceleration_limits"))
-    {
-        goto cleanup;
-    }
-
-    struct Topp2Problem problem = {robot, 0, NUM_POINTS - 1, 0.0, 0.0};
+    struct Topp2Problem problem = {instance, constraints, 0, NUM_POINTS - 1, 0.0, 0.0};
     status = topp2_ra_default_options(&ra_options);
     if (expect_ok(status, "topp2_ra_default_options"))
     {
@@ -184,6 +196,9 @@ int main(void)
 cleanup:
     copp_reach_set2_result_free(bidirectional);
     copp_reach_set2_result_free(backward);
+    copp_constraints_free(constraints);
+    copp_path_instance_free(instance);
+    copp_limit_set_free(limits);
     copp_robot_free(robot);
     copp_path_free(path);
     return failed;

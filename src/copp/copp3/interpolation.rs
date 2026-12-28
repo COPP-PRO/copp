@@ -52,6 +52,7 @@
 //! ```
 
 use crate::copp::InterpolationMode;
+use crate::copp::copp2::interpolation::uniform_time_grid;
 use crate::copp::copp3::exact_interval::{
     IntervalANonnegativeClassification, certify_interval_endpoint_ln,
     classify_interval_a_nonnegative, exact_interval_negative_m_abs_ln,
@@ -64,6 +65,7 @@ use crate::diag::{
     check_input_not_empty, check_input_not_nan_infinite, check_input_slice_non_negative,
     check_input_slice_not_nan_infinite, check_input_strictly_increasing,
 };
+use crate::math::float::FloatMulAdd;
 use crate::math::numerical::{EPS_ZERO, solve_2x2};
 use itertools::izip;
 use nalgebra::ComplexField;
@@ -195,7 +197,7 @@ pub fn s_to_t_topp3(
 ///
 /// # Modes
 /// - [`UniformTimeGrid`](crate::InterpolationMode::UniformTimeGrid)`(t0, dt, include_final)`: generate uniform time samples;
-/// - `NonUniformTimeGrid(t_sample)`: use caller-provided increasing samples.
+/// - [`NonUniformTimeGrid(t_sample)`](crate::InterpolationMode::NonUniformTimeGrid): use caller-provided increasing samples.
 ///
 /// # Input contract
 /// - requires `s.len() >= 2`, profile slice lengths equal to `s.len()`, and `t_s.len() == s.len()`;
@@ -234,46 +236,27 @@ pub fn t_to_s_topp3(
     check_input_strictly_increasing("t_to_s_topp3", "t_s", t_s)?;
     match mode {
         InterpolationMode::UniformTimeGrid(t0, dt, include_final) => {
-            check_input_not_nan_infinite("t_to_s_topp3", "t0", t0)?;
-            check_input_not_nan_infinite("t_to_s_topp3", "dt", dt)?;
-            if dt <= 0.0 {
-                return Err(CoppError::InvalidInput(
-                    "t_to_s_topp3".into(),
-                    format!("`dt` = {dt} must be positive"),
-                ));
-            }
-            // num_t * dt + t0 <= t_final
-            let num_t = ((t_s.last().unwrap() - t0) / dt).floor() as usize;
-            let mut s_t = t_to_s_topp3_core(
-                s,
-                profile,
-                t_s,
-                (0..num_t).map(|i| t0 + i as f64 * dt),
-                num_t,
-            );
-            if include_final {
-                let flag = if s_t.is_empty() {
-                    t0 <= *t_s.last().unwrap()
-                } else {
-                    *s_t.last().unwrap() < *s.last().unwrap()
-                };
-                if flag {
-                    s_t.push(*s.last().unwrap());
-                }
-            }
-            Ok(s_t)
+            let times = uniform_time_grid(
+                t_s[0],
+                *t_s.last().unwrap(),
+                t0,
+                dt,
+                include_final,
+                t_s.len().saturating_sub(1),
+                "t_to_s_topp3",
+            )?;
+            t_to_s_topp3_core(s, profile, t_s, times)
         }
         InterpolationMode::NonUniformTimeGrid(t_sample) => {
             check_input_not_empty("t_to_s_topp3", "`t_sample`", t_sample.len())?;
             check_input_slice_not_nan_infinite("t_to_s_topp3", "t_sample", t_sample)?;
             check_input_strictly_increasing("t_to_s_topp3", "t_sample", t_sample)?;
-            Ok(t_to_s_topp3_core(
+            t_to_s_topp3_core(
                 s,
                 profile,
                 t_s,
-                t_sample.iter().cloned(),
-                t_sample.len(),
-            ))
+                t_sample.iter().copied(),
+            )
         }
     }
 }
@@ -287,35 +270,51 @@ fn t_to_s_topp3_core(
     s: &[f64],
     profile: Topp3ProfileRef<'_>,
     t_s: &[f64],
-    mut t_sample: impl Iterator<Item = f64>,
-    len_t_sample: usize,
-) -> Vec<f64> {
+    mut t_sample: impl ExactSizeIterator<Item = f64>,
+) -> Result<Vec<f64>, CoppError> {
     let (a, b, num_stationary) = profile;
     // Map t to s
     let &t_start = t_s.first().unwrap();
     let &t_final = t_s.last().unwrap();
-    let mut s_t = Vec::<f64>::with_capacity(len_t_sample + 1); // s_t[i] = s(t[i])
+    let mut s_t = Vec::<f64>::new();
+    s_t.try_reserve_exact(t_sample.len())
+        .map_err(|_| {
+            CoppError::InvalidInput(
+                "t_to_s_topp3".into(),
+                "failed to allocate output sample buffer".into(),
+            )
+        })?; // s_t[i] = s(t[i])
     let Some(mut t_curr) = t_sample.next() else {
-        return vec![];
+        return Ok(s_t);
     };
     while t_curr < t_start {
         s_t.push(f64::NAN);
         let Some(t) = t_sample.next() else {
-            return s_t;
+            return Ok(s_t);
         };
         t_curr = t;
     }
 
     if num_stationary.0 > 0 {
-        let s0 = s.first().unwrap();
+        let &s0 = s.first().unwrap();
+        let s_st = s[num_stationary.0];
         let a_stationary = a[num_stationary.0];
         let t_stationary = t_s[num_stationary.0];
         let d3u_over_6 =
-            a_stationary.sqrt() * a_stationary / (27.0 * (s[num_stationary.0] - s0).powi(2));
+            a_stationary.sqrt() * a_stationary / (27.0 * (s_st - s0).powi(2));
         while t_curr <= t_stationary {
-            s_t.push(s0 + d3u_over_6 * (t_curr - t_start).powi(3));
+            let pos = if t_curr <= t_start {
+                s0
+            } else if t_curr >= t_stationary {
+                s_st
+            } else {
+                d3u_over_6
+                    .madd((t_curr - t_start).powi(3), s0)
+                    .clamp(s0, s_st)
+            };
+            s_t.push(pos);
             let Some(t) = t_sample.next() else {
-                return s_t;
+                return Ok(s_t);
             };
             t_curr = t;
         }
@@ -336,46 +335,60 @@ fn t_to_s_topp3_core(
         while t_curr <= t_pair[1] {
             // Keep the sampled station exact when the query is an existing
             // time knot; the analytic inverse is needed only in the interior.
-            let position = if t_curr == t_pair[1] {
+            let position = if t_curr >= t_pair[1] {
                 s_pair[1]
-            } else if t_curr == t_pair[0] {
+            } else if t_curr <= t_pair[0] {
                 s_pair[0]
             } else if reverse {
-                s_pair[1]
+                (s_pair[1]
                     - inverse_constant_jerk_interval(
                         h,
                         a_pair[1],
                         -b_pair[1],
                         -b_pair[0],
                         t_pair[1] - t_curr,
-                    )
+                    ))
+                .clamp(s_pair[0], s_pair[1])
             } else {
-                s_pair[0]
+                (s_pair[0]
                     + inverse_constant_jerk_interval(
                         h,
                         a_pair[0],
                         b_pair[0],
                         b_pair[1],
                         t_curr - t_pair[0],
-                    )
+                    ))
+                .clamp(s_pair[0], s_pair[1])
             };
             s_t.push(position);
             let Some(t) = t_sample.next() else {
-                return s_t;
+                return Ok(s_t);
             };
             t_curr = t;
         }
     }
 
     if num_stationary.1 > 0 {
-        let s_final = s.last().unwrap();
-        let a_stationary = a[s.len() - num_stationary.1 - 1];
-        let d3u_over_6 = a_stationary.sqrt() * a_stationary
-            / (27.0 * (s_final - s[s.len() - num_stationary.1 - 1]).powi(2));
+        let idx_st = s.len() - num_stationary.1 - 1;
+        let s_st = s[idx_st];
+        let t_st = t_s[idx_st];
+        let &s_final = s.last().unwrap();
+        let a_stationary = a[idx_st];
+        let d3u_over_6 =
+            a_stationary.sqrt() * a_stationary / (27.0 * (s_final - s_st).powi(2));
         while t_curr <= t_final {
-            s_t.push(s_final + d3u_over_6 * (t_curr - t_final).powi(3));
+            let pos = if t_curr <= t_st {
+                s_st
+            } else if t_curr >= t_final {
+                s_final
+            } else {
+                d3u_over_6
+                    .madd((t_curr - t_final).powi(3), s_final)
+                    .clamp(s_st, s_final)
+            };
+            s_t.push(pos);
             let Some(t) = t_sample.next() else {
-                return s_t;
+                return Ok(s_t);
             };
             t_curr = t;
         }
@@ -385,7 +398,7 @@ fn t_to_s_topp3_core(
     while t_sample.next().is_some() {
         s_t.push(f64::NAN);
     }
-    s_t
+    Ok(s_t)
 }
 
 /// Profile-level anchor convention matches the final SOC scan. An exact
@@ -423,7 +436,7 @@ pub(crate) fn profile_interval_time(
 #[inline(always)]
 fn interval_time_psi(z: f64) -> f64 {
     if z.abs() < TAYLOR_INTERVAL_TIME_Z {
-        z.mul_add(z.mul_add(z.mul_add(1.0 / 7.0, 1.0 / 5.0), 1.0 / 3.0), 1.0)
+        z.madd(z.madd(z.madd(1.0 / 7.0, 1.0 / 5.0), 1.0 / 3.0), 1.0)
     } else {
         let root = z.abs().sqrt();
         if z > 0.0 {
@@ -461,7 +474,7 @@ fn interval_time_scaled_z(h: f64, b: f64, u: f64, sqrt_sum: f64) -> (f64, f64) {
     } else {
         logaddexp(u.abs().ln(), b.abs().ln())
     };
-    let ln_magnitude = h.ln() + ln_abs_difference - 2.0 * sqrt_sum.ln();
+    let ln_magnitude = (-2.0_f64).madd(sqrt_sum.ln(), h.ln() + ln_abs_difference);
     let magnitude = ln_magnitude.exp();
     (if u > b { magnitude } else { -magnitude }, ln_magnitude)
 }
@@ -482,7 +495,7 @@ fn interval_time_psi_near_one(ln_delta: f64) -> f64 {
     debug_assert!(ln_delta < 0.0);
     let z = (-ln_delta.exp_m1()).clamp(0.0, 1.0);
     let root = z.sqrt();
-    (root.ln_1p() - 0.5 * ln_delta) / root
+    ((-0.5_f64).madd(ln_delta, root.ln_1p())) / root
 }
 
 /// Traverse one ordinary interval under the natural, unmaterialized model
@@ -498,11 +511,10 @@ fn integral_constant_jerk_interval(h: f64, a: f64, b: f64, u: f64) -> f64 {
     let Some(classified) = classify_interval_a_nonnegative(h, a, b, u) else {
         return f64::NAN;
     };
-    let m = h.mul_add(b, a);
-    let a_next = h.mul_add(u, m);
-    let exact_endpoint_ln = match certify_interval_endpoint_ln(h, a, b, u, m, a_next) {
-        Ok(value) => value,
-        Err(()) => return f64::NAN,
+    let m = h.fused_madd(b, a);
+    let a_next = h.fused_madd(u, m);
+    let Ok(exact_endpoint_ln) = certify_interval_endpoint_ln(h, a, b, u, m, a_next) else {
+        return f64::NAN;
     };
     let sqrt_a = a.sqrt();
     let sqrt_next = match exact_endpoint_ln {
@@ -553,9 +565,10 @@ fn integral_constant_jerk_interval(h: f64, a: f64, b: f64, u: f64) -> f64 {
                     return f64::NAN;
                 };
                 let ln_pq = sqrt_a.ln() + sqrt_next.ln();
-                std::f64::consts::LN_2 + h.ln() + ln_d
-                    - logaddexp(ln_pq, ln_abs_m)
-                    - 2.0 * sqrt_sum.ln()
+                (-2.0_f64).madd(
+                    sqrt_sum.ln(),
+                    std::f64::consts::LN_2 + h.ln() + ln_d - logaddexp(ln_pq, ln_abs_m),
+                )
             }
             IntervalANonnegativeClassification::Endpoint => {
                 let Some(ln_m) = exact_interval_nonnegative_m_ln(h, a, b) else {
@@ -566,7 +579,10 @@ fn integral_constant_jerk_interval(h: f64, a: f64, b: f64, u: f64) -> f64 {
                 } else {
                     sqrt_a.ln() + sqrt_next.ln()
                 };
-                std::f64::consts::LN_2 + logaddexp(ln_m, ln_pq) - 2.0 * sqrt_sum.ln()
+                (-2.0_f64).madd(
+                    sqrt_sum.ln(),
+                    std::f64::consts::LN_2 + logaddexp(ln_m, ln_pq),
+                )
             }
             IntervalANonnegativeClassification::InteriorZero => return f64::INFINITY,
         };
@@ -580,7 +596,7 @@ fn integral_constant_jerk_interval(h: f64, a: f64, b: f64, u: f64) -> f64 {
     }
 
     if unsafe_scale && z.is_sign_negative() && ln_abs_z > 0.5 * f64::MAX.ln() {
-        let ln_psi = std::f64::consts::FRAC_PI_2.ln() - 0.5 * ln_abs_z;
+        let ln_psi = (-0.5_f64).madd(ln_abs_z, std::f64::consts::FRAC_PI_2.ln());
         return (std::f64::consts::LN_2 + h.ln() - sqrt_sum.ln() + ln_psi).exp();
     }
 
@@ -606,39 +622,43 @@ fn inverse_constant_jerk_interval(h: f64, a: f64, b: f64, u: f64, dt: f64) -> f6
     let half_b_dt = 0.5 * b * dt;
 
     if eps.abs() < TAYLOR_INVERSE_CONSTANT_JERK {
-        let first = eps.mul_add(
-            eps.mul_add(eps.mul_add(1.0 / 5040.0, 1.0 / 120.0), 1.0 / 6.0),
+        let first = eps.madd(
+            eps.madd(eps.madd(1.0 / 5040.0, 1.0 / 120.0), 1.0 / 6.0),
             1.0,
         );
-        let second = eps.mul_add(
-            eps.mul_add(eps.mul_add(1.0 / 20160.0, 1.0 / 360.0), 1.0 / 12.0),
+        let second = eps.madd(
+            eps.madd(eps.madd(1.0 / 20160.0, 1.0 / 360.0), 1.0 / 12.0),
             1.0,
         );
-        dt * sqrt_a.mul_add(first, half_b_dt * second)
+        dt * sqrt_a.madd(first, half_b_dt * second)
     } else if eps > 0.0 {
         let k = eps.sqrt();
         let sinh_half_over_k = (0.5 * k).sinh() / k;
-        dt * sqrt_a.mul_add(
+        dt * sqrt_a.madd(
             k.sinh() / k,
             2.0 * b * dt * sinh_half_over_k * sinh_half_over_k,
         )
     } else {
         let k = (-eps).sqrt();
         let sin_half_over_k = (0.5 * k).sin() / k;
-        dt * sqrt_a.mul_add(
+        dt * sqrt_a.madd(
             k.sin() / k,
             2.0 * b * dt * sin_half_over_k * sin_half_over_k,
         )
     }
 }
 
-/// Post-process a mutable `(a, b)` profile so that interpolated `a(s)` stays strictly positive per interval.
+/// Adjust `a` and `b` in place before time integration if rounding makes
+/// interpolated `a(s)` reach or cross zero inside a motion interval.
 ///
-/// This is a numerical safety utility for downstream timing integration on
-/// profiles that may be very close to zero due to finite precision.
+/// Zero parameter speed at the start or end of the path is valid. Recheck the adjusted
+/// profile against the original constraints.
 ///
 /// # Returns
-/// Returns `true` when in-place adjustment succeeds, otherwise `false`.
+/// `true` means no attempted local repair reported a failure. A repair needs a
+/// station on either side of the interval, so the first and last motion intervals
+/// are skipped. Check the result of [`s_to_t_topp3`] even after `true`.
+/// On `false`, other intervals may already have been adjusted.
 ///
 /// # Errors
 /// Returns [`CoppError::InvalidInput`](crate::diag::CoppError::InvalidInput) when dimensions, station ordering, profile
@@ -646,7 +666,7 @@ fn inverse_constant_jerk_interval(h: f64, a: f64, b: f64, u: f64, dt: f64) -> f6
 ///
 /// # Contract
 /// - requires `a.len() == b.len() == s.len()` and `s.len() >= 4`;
-/// - requires endpoint `a` values to be nonnegative.
+/// - requires finite, nonnegative `a` at every station.
 pub fn force_positive_a(
     profile: Topp3ProfileMut<'_>,
     s: &[f64],
@@ -710,35 +730,30 @@ pub fn force_positive_a(
                 let s0 = s[i - 1];
                 let s3 = s[i + 2];
                 let delta_s_end = (s3 - s0, s3 - s1, s3 - s2);
-                let coeff = match solve_2x2(
+                // A*[c1;c2] = b*c0
+                let Some(coeff) = solve_2x2(
                     (
                         (delta_s_end.1, delta_s_end.2),
                         (delta_s_end.1 * delta_s_end.1, delta_s_end.2 * delta_s_end.2),
                     ),
                     (-delta_s_end.0, -delta_s_end.0 * delta_s_end.0),
-                ) {
-                    Some(coeff) => {
-                        // A*[c1;c2] = b*c0
-                        coeff
-                    }
-                    None => {
-                        crate::verbosity_log!(
-                            crate::diag::Verbosity::Debug,
-                            "coeff is None? A = {:?}, b = {:?}",
-                            (
-                                (delta_s_end.1, delta_s_end.2),
-                                (delta_s_end.1 * delta_s_end.1, delta_s_end.2 * delta_s_end.2)
-                            ),
-                            (-delta_s_end.0, -delta_s_end.0 * delta_s_end.0)
-                        );
-                        flag_succeed = false;
-                        continue;
-                    }
+                ) else {
+                    crate::diag::copp_log!(
+                        crate::diag::Verbosity::Debug,
+                        "coeff is None? A = {:?}, b = {:?}",
+                        (
+                            (delta_s_end.1, delta_s_end.2),
+                            (delta_s_end.1 * delta_s_end.1, delta_s_end.2 * delta_s_end.2)
+                        ),
+                        (-delta_s_end.0, -delta_s_end.0 * delta_s_end.0)
+                    );
+                    flag_succeed = false;
+                    continue;
                 };
                 // c1 = coeff.0 * c0, c2 = coeff.1 * c0
                 // Changes: a[i] += c0 * (s1-s0)^2, b[i] += c0 * (s1-s0), b[i+1] += c0 * (s2-s0) + c1 * (s2-s1)
                 let ds0 = s1 - s0;
-                let coeff_c = (ds0 * ds0, ds0, ds0 + ds1 * (1.0 + coeff.0));
+                let coeff_c = (ds0 * ds0, ds0, ds1.madd(1.0 + coeff.0, ds0));
                 // Changes: a[i] += c0 * coeff_c.0, b[i] += c0 * coeff_c.1, b[i+1] += c0 * coeff_c.2
                 // We hope that a(s) = a[i] + 2 * b[i] * (s - s[i]) + (b[i+1] - b[i]) / ds1 * (s - s[i])^2 >= amin holds in (s[i],s[i+1])
                 // b[i] ^ 2 * ds1 == (a[i] - amin) * (b[i+1] - b[i]) should hold for new ones.
@@ -746,13 +761,16 @@ pub fn force_positive_a(
                 // (coeff_c.1^2 * c0^2 + 2 * b1 * coeff_c.1 * c0 + b1 ^ 2) * ds1 == coeff_c.0 * (coeff_c.2-coeff_c.1) * c0^2 + (da * (coeff_c.2-coeff_c.1) + coeff_c.0 * db) * c0 + da * db
                 // (coeff_c.1^2 * ds1 - coeff_c.0 * (coeff_c.2-coeff_c.1)) * c0^2 + (2 * b1 * coeff_c.1 * ds1 - da * (coeff_c.2-coeff_c.1) - coeff_c.0 * db) * c0 + (b1 * b1 * ds1 - da * db) == 0
                 let coeff_solve = (
-                    coeff_c.1 * coeff_c.1 * ds1 - coeff_c.0 * (coeff_c.2 - coeff_c.1),
-                    2.0 * b1 * coeff_c.1 * ds1 - da * (coeff_c.2 - coeff_c.1) - coeff_c.0 * db,
-                    b1 * b1 * ds1 - da * db,
+                    (-coeff_c.0).madd(coeff_c.2 - coeff_c.1, coeff_c.1 * coeff_c.1 * ds1),
+                    (-coeff_c.0).madd(
+                        db,
+                        (-da).madd(coeff_c.2 - coeff_c.1, 2.0 * b1 * coeff_c.1 * ds1),
+                    ),
+                    (-da).madd(db, b1 * b1 * ds1),
                 );
                 let norm = coeff_solve.0.abs() + coeff_solve.1.abs() + coeff_solve.2.abs();
                 if norm < EPS_ZERO {
-                    crate::verbosity_log!(
+                    crate::diag::copp_log!(
                         crate::diag::Verbosity::Debug,
                         "norm = {norm} < EPS_ZERO, coeff_solve = {coeff_solve:.8?}"
                     );
@@ -768,8 +786,9 @@ pub fn force_positive_a(
                 // coeff_solve.0 * c0^2 + coeff_solve.1 * c0 + coeff_solve.2 == 0
                 let c0 = if coeff_solve.0.abs() > EPS_ZERO {
                     // Use quadratic formula to solve for c0
-                    let discriminant =
-                        coeff_solve.1 * coeff_solve.1 - 4.0 * coeff_solve.0 * coeff_solve.2;
+                    let discriminant = coeff_solve
+                        .1
+                        .madd(coeff_solve.1, -4.0 * coeff_solve.0 * coeff_solve.2);
                     if discriminant < 0.0 {
                         if coeff_c.1.abs() > EPS_ZERO && coeff_c.2.abs() > EPS_ZERO {
                             (-b1 / coeff_c.1).min(b2 / coeff_c.2)
@@ -778,7 +797,7 @@ pub fn force_positive_a(
                         } else if coeff_c.2.abs() > EPS_ZERO {
                             b2 / coeff_c.2
                         } else {
-                            crate::verbosity_log!(
+                            crate::diag::copp_log!(
                                 crate::diag::Verbosity::Debug,
                                 "discriminant = {discriminant:.8} < 0 for c0 (i={i}): coeff_solve = {coeff_solve:.8?}, coeff_c = {coeff_c:.8?}"
                             );
@@ -801,14 +820,41 @@ pub fn force_positive_a(
                         };
                         if c0.1 >= 0.0 { c0.1 } else { c0.0 }
                     }
-                } else {
+                } else if coeff_solve.1.abs() > EPS_ZERO {
                     // Linear case
                     -coeff_solve.2 / coeff_solve.1
+                } else {
+                    crate::diag::copp_log!(
+                        crate::diag::Verbosity::Debug,
+                        "linear c0 solve degenerate (i={i}): coeff_solve = {coeff_solve:.8?}"
+                    );
+                    flag_succeed = false;
+                    continue;
                 };
-                a[i] += coeff_c.0 * c0;
-                b[i] += coeff_c.1 * c0;
-                b[i + 1] += coeff_c.2 * c0;
-                a[i + 1] += (coeff_c.0 + (coeff_c.1 + coeff_c.2) * ds1) * c0;
+                let a_i_new = coeff_c.0.madd(c0, a[i]);
+                let b_i_new = coeff_c.1.madd(c0, b[i]);
+                let b_ip1_new = coeff_c.2.madd(c0, b[i + 1]);
+                let a_ip1_new = (coeff_c.1 + coeff_c.2)
+                    .madd(ds1, coeff_c.0)
+                    .madd(c0, a[i + 1]);
+                if !a_i_new.is_finite()
+                    || !b_i_new.is_finite()
+                    || !b_ip1_new.is_finite()
+                    || !a_ip1_new.is_finite()
+                    || a_i_new < 0.0
+                    || a_ip1_new < 0.0
+                {
+                    crate::diag::copp_log!(
+                        crate::diag::Verbosity::Debug,
+                        "invalid smoothed state at i={i}: a=({a_i_new}, {a_ip1_new}), b=({b_i_new}, {b_ip1_new})"
+                    );
+                    flag_succeed = false;
+                    continue;
+                }
+                a[i] = a_i_new;
+                b[i] = b_i_new;
+                b[i + 1] = b_ip1_new;
+                a[i + 1] = a_ip1_new;
             }
         }
     }
@@ -1021,4 +1067,82 @@ mod tests {
         assert_eq!(sampled, [0.0, 1.0, 1.5, 2.0, 3.0]);
         Ok(())
     }
+
+    #[test]
+    fn uniform_grid_recovers_rounded_last_step() -> Result<(), CoppError> {
+        let start = 1e8;
+        let s = [0.0, 0.05, 0.1];
+        let profile: Topp3ProfileRef<'_> = (&[1.0; 3], &[0.0; 3], (0, 0));
+        let (end, times) = s_to_t_topp3(&s, profile, start)?;
+        assert!(end - start < 0.1);
+        let mode = InterpolationMode::UniformTimeGrid(start, 0.1, false);
+        assert_eq!(t_to_s_topp3(&s, profile, &times, mode)?, [0.0, 0.1]);
+        Ok(())
+    }
+
+    #[test]
+    fn uniform_time_grid_includes_final_floor_step() -> Result<(), CoppError> {
+        let s = [0.0, 0.175, 0.35];
+        let a = [1.0, 1.0, 1.0];
+        let b = [0.0, 0.0, 0.0];
+        let (_tf, t_s) = s_to_t_topp3(&s, (&a, &b, (0, 0)), 0.0)?;
+
+        let no_final = t_to_s_topp3(
+            &s,
+            (&a, &b, (0, 0)),
+            &t_s,
+            InterpolationMode::UniformTimeGrid(0.0, 0.1, false),
+        )?;
+        assert_eq!(no_final.len(), 4);
+        assert!((no_final[3] - 0.3).abs() < 1e-12);
+
+        let with_final = t_to_s_topp3(
+            &s,
+            (&a, &b, (0, 0)),
+            &t_s,
+            InterpolationMode::UniformTimeGrid(0.0, 0.1, true),
+        )?;
+        assert_eq!(with_final.len(), 5);
+        assert!((with_final[3] - 0.3).abs() < 1e-12);
+        assert_eq!(with_final[4], 0.35);
+
+        let s_exact = [0.0, 0.25, 0.5];
+        let (_tf_ex, ts_exact) = s_to_t_topp3(&s_exact, (&a, &b, (0, 0)), 0.0)?;
+        let exact_no_final = t_to_s_topp3(
+            &s_exact,
+            (&a, &b, (0, 0)),
+            &ts_exact,
+            InterpolationMode::UniformTimeGrid(0.0, 0.25, false),
+        )?;
+        assert_eq!(exact_no_final, vec![0.0, 0.25, 0.5]);
+        let exact_with_final = t_to_s_topp3(
+            &s_exact,
+            (&a, &b, (0, 0)),
+            &ts_exact,
+            InterpolationMode::UniformTimeGrid(0.0, 0.25, true),
+        )?;
+        assert_eq!(exact_with_final, vec![0.0, 0.25, 0.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn pre_motion_samples_are_nan_with_include_final() -> Result<(), CoppError> {
+        let s = [0.0, 0.5, 1.0];
+        let a = [1.0, 1.0, 1.0];
+        let b = [0.0, 0.0, 0.0];
+        let (_tf, t_s) = s_to_t_topp3(&s, (&a, &b, (0, 0)), 10.0)?;
+        // Query starts before t_start=10.0 with dt=1.0 -> samples [9.0, 10.0, 11.0].
+        // t=9.0 -> NaN, t=10.0 -> 0.0, t=11.0 -> 1.0; if dt=0.8: [9.0(NaN), 9.8(NaN), 10.6(0.6), final(1.0)].
+        let s_with_nan = t_to_s_topp3(
+            &s,
+            (&a, &b, (0, 0)),
+            &t_s,
+            InterpolationMode::UniformTimeGrid(9.0, 0.8, true),
+        )?;
+        assert_eq!(s_with_nan.len(), 4);
+        assert!(s_with_nan[0].is_nan() && s_with_nan[1].is_nan());
+        assert_eq!(*s_with_nan.last().unwrap(), 1.0);
+        Ok(())
+    }
+
 }

@@ -1,4 +1,4 @@
-//! Franka Panda no-viscous RobotTorque integration model.
+//! Franka Panda no-viscous dynamics integration model.
 
 #![allow(clippy::float_cmp)]
 #![allow(clippy::many_single_char_names)]
@@ -6,15 +6,17 @@
 #![allow(clippy::too_many_lines)]
 #![allow(unused_variables)]
 
+use copp::constraints::Constraints;
 use copp::diag::RobotDynamicsError;
 use copp::path::{Path, SplineConfig};
-use copp::robot::{Robot, RobotBasic, RobotTorque};
+use copp::robot::{Dynamics, KinematicLimits, LimitSet, PathInstance, Robot, TorqueLimits};
 use copp::solver::copp3_socp::{
     ClarabelOptionsBuilder, Copp3ProblemBuilder, CoppObjective, Topp3Profile, copp3_socp,
     s_to_t_topp3,
 };
 use copp::solver::topp2_ra::{ReachSet2OptionsBuilder, Topp2ProblemBuilder, topp2_ra};
 use nalgebra::DMatrix;
+use std::sync::Arc;
 
 const FRANKA_DOF: usize = 7;
 const FRANKA_DYN_PARAMS: usize = 84;
@@ -101,14 +103,12 @@ const FRANKA_NONZERO_PARAMS: &[(usize, f64)] = &[
 #[derive(Clone, Copy, Debug, Default)]
 struct FrankaNoViscousModel;
 
-impl RobotBasic for FrankaNoViscousModel {
+impl Dynamics for FrankaNoViscousModel {
     #[inline(always)]
     fn dim(&self) -> usize {
         FRANKA_DOF
     }
-}
 
-impl RobotTorque for FrankaNoViscousModel {
     fn inverse_dynamics(
         &self,
         q: &[f64],
@@ -1138,18 +1138,29 @@ mod tests {
 
     #[test]
     fn solve_franka_carry_with_copp3_socp_time_and_hybrid() -> TestResult<()> {
-        let (mut robot, path) = make_franka_carry_robot_and_path(PATH_SAMPLES)?;
-        let s = robot.constraints.s_vec(0, robot.constraints.len())?;
+        let (robot, path, s) = make_franka_carry_robot_and_path(PATH_SAMPLES)?;
+        let instance = robot.track(robot.config(), Arc::clone(&path), &s)?;
+        let mut limits = LimitSet::new(&robot);
+        limits.add_kinematic(
+            robot.config(),
+            KinematicLimits::new()
+                .with_component_velocity(VMAX, negated(VMAX))
+                .with_component_acceleration(AMAX, negated(AMAX))
+                .with_component_jerk(JMAX, negated(JMAX)),
+        )?;
+        limits.add_dynamic(TorqueLimits::new().with_torque(TMAX, negated(TMAX)))?;
+        let constraints = instance.generate_constraints(&limits)?;
         let idx_s_interval = (0, s.len() - 1);
         let a_boundary = (0.0, 0.0);
         let b_boundary = (0.0, 0.0);
 
         let a_seed = {
-            let problem = Topp2ProblemBuilder::new(&robot, idx_s_interval, a_boundary).build()?;
+            let problem =
+                Topp2ProblemBuilder::new((&instance, &constraints), idx_s_interval, a_boundary)
+                    .build()?;
             let options = ReachSet2OptionsBuilder::new().build()?;
             topp2_ra(&problem, &options)?
         };
-        robot.constraints.amax_substitute(&a_seed, 0)?;
 
         let opts_socp = ClarabelOptionsBuilder::new()
             .allow_almost_solved(true)
@@ -1158,24 +1169,27 @@ mod tests {
         let time_objectives = vec![CoppObjective::Time(1.0)];
         let profile_time = {
             let profile_first = solve_copp3_socp_iteration(
-                &mut robot,
+                (&instance, &constraints),
                 &time_objectives,
+                &a_seed,
                 &a_seed,
                 a_boundary,
                 b_boundary,
                 &opts_socp,
             )?;
             let profile_second = solve_copp3_socp_iteration(
-                &mut robot,
+                (&instance, &constraints),
                 &time_objectives,
+                &a_seed,
                 &profile_first.a,
                 a_boundary,
                 b_boundary,
                 &opts_socp,
             )?;
             solve_copp3_socp_iteration(
-                &mut robot,
+                (&instance, &constraints),
                 &time_objectives,
+                &a_seed,
                 &profile_second.a,
                 a_boundary,
                 b_boundary,
@@ -1193,24 +1207,27 @@ mod tests {
         ];
         let profile_hybrid = {
             let profile_first = solve_copp3_socp_iteration(
-                &mut robot,
+                (&instance, &constraints),
                 &hybrid_objectives,
+                &a_seed,
                 &a_seed,
                 a_boundary,
                 b_boundary,
                 &opts_socp,
             )?;
             let profile_second = solve_copp3_socp_iteration(
-                &mut robot,
+                (&instance, &constraints),
                 &hybrid_objectives,
+                &a_seed,
                 &profile_first.a,
                 a_boundary,
                 b_boundary,
                 &opts_socp,
             )?;
             solve_copp3_socp_iteration(
-                &mut robot,
+                (&instance, &constraints),
                 &hybrid_objectives,
+                &a_seed,
                 &profile_second.a,
                 a_boundary,
                 b_boundary,
@@ -1262,23 +1279,25 @@ mod tests {
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+    /// One COPP3-SOCP solve linearized at `a_linearization`, reading the
+    /// TOPP2-RA seed `a_max` as the first-order upper bounds.
     fn solve_copp3_socp_iteration(
-        robot: &mut Robot<FrankaNoViscousModel>,
+        path: (&PathInstance<'_>, &Constraints),
         objectives: &[CoppObjective<'_>],
-        a_seed: &[f64],
+        a_max: &[f64],
+        a_linearization: &[f64],
         a_boundary: (f64, f64),
         b_boundary: (f64, f64),
         opts_socp: &copp::solver::copp3_socp::ClarabelOptions,
     ) -> TestResult<Topp3Profile> {
         let problem =
-            Copp3ProblemBuilder::new(robot, objectives, 0, a_seed, a_boundary, b_boundary)
+            Copp3ProblemBuilder::new(path, objectives, 0, a_linearization, a_boundary, b_boundary)
+                .with_amax_substitute(a_max)
                 .build_with_linearization()?;
         Ok(copp3_socp(&problem, opts_socp)?)
     }
 
-    fn make_franka_carry_robot_and_path(
-        n: usize,
-    ) -> TestResult<(Robot<FrankaNoViscousModel>, Path)> {
+    fn make_franka_carry_robot_and_path(n: usize) -> TestResult<(Robot, Arc<Path>, Vec<f64>)> {
         let waypoints: &[[f64; FRANKA_DOF]] = &[
             [
                 0.012153940129962843,
@@ -1385,16 +1404,8 @@ mod tests {
         let path = Path::from_waypoints_interpolating(&wp_mat, SplineConfig::default())?;
         let s: Vec<f64> = (0..n).map(|j| j as f64 / (n - 1) as f64).collect();
 
-        let mut robot = Robot::with_capacity(FrankaNoViscousModel, n);
-        robot
-            .with_s(s.as_slice())?
-            .with_q_from_path_3rd(&path, 0, n)?
-            .with_axial_velocity((VMAX.as_slice(), n), (negated(VMAX).as_slice(), n), 0)?
-            .with_axial_acceleration((AMAX.as_slice(), n), (negated(AMAX).as_slice(), n), 0)?
-            .with_axial_jerk((JMAX.as_slice(), n), (negated(JMAX).as_slice(), n), 0)?
-            .with_axial_torque((TMAX.as_slice(), n), (negated(TMAX).as_slice(), n), 0)?;
-
-        Ok((robot, path))
+        let robot = Robot::new(FRANKA_DOF)?.with_dynamics(FrankaNoViscousModel)?;
+        Ok((robot, Arc::new(path), s))
     }
 
     fn thermal_energy_on_station_grid(

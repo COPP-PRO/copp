@@ -7,23 +7,28 @@ Clarabel-backed solvers expose strict APIs that return accepted profiles and
 expert APIs that return raw status, residuals, objective values, and primal/dual
 vectors for diagnostics.
 
-.. autoclass:: Options
+``copp_py.clarabel`` also exports every class below under a short name:
+``Options``, ``Settings``, ``SolverStatus``, ``DirectSolveMethod``,
+``LinearSolverInfo``, ``Copp2Result``, and ``Copp3Result``. The solver modules
+use these short names as well, for example ``copp_py.solver.topp3_socp.Options``.
+
+.. autoclass:: ClarabelOptions
    :members:
 
-.. autoclass:: Settings
+.. autoclass:: ClarabelSettings
    :members:
 
-.. autoclass:: SolverStatus
+.. autoclass:: ClarabelSolverStatus
    :members:
 
-.. autoclass:: DirectSolveMethod
+.. autoclass:: ClarabelDirectSolveMethod
    :members:
 
-.. autoclass:: LinearSolverInfo
+.. autoclass:: ClarabelLinearSolverInfo
    :members:
 
-.. autoclass:: Copp2Result
+.. autoclass:: Copp2SocpResult
    :members:
 
-.. autoclass:: Copp3Result
+.. autoclass:: Copp3ClarabelResult
    :members:

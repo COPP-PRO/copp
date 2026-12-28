@@ -3,9 +3,10 @@ function objective = total_variation_torque(weight, normalize)
 %
 % OBJ = copp.objective.total_variation_torque(WEIGHT, NORMALIZE) returns a
 % COPP objective that penalizes total variation of torque. This objective is
-% supported by SOCP backends. NORMALIZE is a per-axis nonnegative vector with
-% length dim=robot.dim; it may be 1-by-dim or dim-by-1 and is stored as a
-% dim-by-1 double column.
+% supported by COPP2-SOCP and COPP3-SOCP in MATLAB. NORMALIZE contains one
+% nonnegative entry per torque row and is stored as a double column vector.
+% Supply torque_coefficients as a copp.TorqueCoefficients or use a
+% copp.PathInstance with inverse dynamics. SCP requires the latter.
 arguments
     weight (1,1) double {mustBeReal, mustBeFinite, mustBeNonnegative}
     normalize {mustBeNumeric, mustBeReal, mustBeFinite, mustBeNonnegative}

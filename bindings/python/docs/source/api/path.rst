@@ -26,6 +26,11 @@ quintic fit whose diagnostics are available from ``Path.smoothing_report``.
 Both constructor families are unstable: names, signatures, and configuration
 types may change as more waypoint algorithms are added.
 
+``Path.from_line_segment`` builds an exact straight line between two points,
+and ``Path.from_polyline_legs`` splits a polyline into one such path per leg.
+Use them when the motion stops at every corner: each leg is planned as a path
+of its own, from rest to rest, and corners and reversals stay exact.
+
 .. autoclass:: SplineConfig
    :members:
 

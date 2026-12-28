@@ -1,6 +1,6 @@
 # COPP Python Bindings
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/TOPP-THU/copp/blob/main/LICENSE) [![Website](https://img.shields.io/badge/website-copp.pro-2ff0d8)](https://copp.pro/) [![Docs](https://img.shields.io/badge/docs-docs.copp.pro-1f6feb)](https://docs.copp.pro/) [![PyPI](https://img.shields.io/pypi/v/copp-py.svg?color=3A6DA8)](https://pypi.org/project/copp-py/) [![Python](https://img.shields.io/badge/Python-bindings-3776ab)](#copp-python-bindings)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/COPP-PRO/copp/blob/main/LICENSE) [![Website](https://img.shields.io/badge/website-copp.pro-2ff0d8)](https://copp.pro/) [![Docs](https://img.shields.io/badge/docs-docs.copp.pro-1f6feb)](https://docs.copp.pro/) [![PyPI](https://img.shields.io/pypi/v/copp-py.svg?color=3A6DA8)](https://pypi.org/project/copp-py/) [![Python](https://img.shields.io/badge/Python-bindings-3776ab)](#copp-python-bindings)
 
 ## Convex-Objective Path Parameterization
 
@@ -30,7 +30,7 @@ $$
 a(s) = \dot{s}^2,\qquad b(s) = \ddot{s}.
 $$
 
-The Python API follows the Rust crate layout: core modeling namespaces live at `copp_py.path`, `copp_py.robot`, `copp_py.constraints`, `copp_py.objective`, `copp_py.interpolation`, and `copp_py.clarabel`, while algorithms live under `copp_py.solver.<algorithm>`. Examples import `copp_py as copp`, so user code can use the short `copp.Path` and `copp.solver.*` aliases. This README focuses on installing, building, running examples, and using the Python interface. For the full project overview, benchmark tables, citation information, and collaboration contact details, see the [COPP GitHub README](https://github.com/TOPP-THU/copp#readme).
+The Python API follows the Rust crate layout: core modeling namespaces live at `copp_py.path`, `copp_py.robot`, `copp_py.constraints`, `copp_py.objective`, `copp_py.interpolation`, and `copp_py.clarabel`, while algorithms live under `copp_py.solver.<algorithm>`. Examples import `copp_py as copp`, so user code can use the short `copp.Path` and `copp.solver.*` aliases. This README focuses on installing, building, running examples, and using the Python interface. For the full project overview, benchmark tables, citation information, and collaboration contact details, see the [COPP GitHub README](https://github.com/COPP-PRO/copp#readme).
 
 > **Open-source / PRO note:** this README documents the open-source Python package, imported as `copp_py`. COPP PRO provides additional licensed solvers and support options; see the repository-level PRO section or contact [hello@copp.pro](mailto:hello@copp.pro) if those capabilities are relevant to your application.
 
@@ -39,7 +39,7 @@ The Python bindings follow a deliberately small set of rules:
 - import the package with `import copp_py as copp`;
 - pass numerical data as NumPy-compatible arrays or ordinary Python sequences;
 - use `float64` data for predictable behavior and fewer copies;
-- build paths with `copp.Path`, constraints with `copp.Robot`, and solver inputs with solver-specific `Problem` classes;
+- build paths with `copp.Path`, constraints with `copp.Robot` and `copp.LimitSet`, and solver inputs with solver-specific `Problem` classes;
 - call algorithms through Rust-like solver modules such as `copp.solver.topp2_ra`, `copp.solver.copp2_socp`, and `copp.solver.copp3_socp`;
 - use `copp.interpolation` for profile-to-time conversion helpers.
 
@@ -49,15 +49,16 @@ The Python bindings follow a deliberately small set of rules:
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | Core utilities | `copp.core`, root aliases for `version`, `__version__`, errors, and common enums                                                            |
 | Path           | `copp.path.Path`, interpolating and tolerance-fitted waypoint paths, evaluator paths, path derivative evaluation                           |
-| Robot          | `copp.robot.Robot`, station grids, sampled path derivatives, velocity/acceleration/jerk/torque limits, raw constraints, inverse-dynamics callbacks |
+| Robot          | `copp.robot.Robot`, path instances on station grids, velocity/acceleration/jerk/torque limit sets, raw constraints, inverse-dynamics callbacks |
 | TOPP2          | `copp.solver.topp2_ra.solve`, `copp.solver.reach_set2.backward`, `copp.solver.reach_set2.bidirectional`                                     |
 | COPP2          | `copp.solver.copp2_socp.solve`, `copp.solver.copp2_socp.solve_expert`                                                                       |
 | TOPP3          | `copp.solver.topp3_lp.solve`, `copp.solver.topp3_lp.solve_expert`, `copp.solver.topp3_socp.solve`, `copp.solver.topp3_socp.solve_expert`    |
 | COPP3          | `copp.solver.copp3_socp.solve`, `copp.solver.copp3_socp.solve_expert`                                                                       |
+| SCP            | `copp.solver.scp.ScpSolver` for TOPP3 and COPP3                                                                                             |
 | Objectives     | `copp.objective.Time`, `ThermalEnergy`, `TotalVariationTorque`, `Linear`                                                                    |
 | Interpolation  | `copp.interpolation.s_to_t_topp2`, `t_to_s_topp2_uniform`, `s_to_t_topp3`, `t_to_s_topp3_uniform`, sample-based variants                    |
 
-Runnable examples are in [examples](examples/). The Sphinx tutorials include those same files with `literalinclude`, so examples and documentation stay aligned.
+Runnable examples are in [examples](https://github.com/COPP-PRO/copp/tree/main/bindings/python/examples). The Sphinx tutorials include those same files with `literalinclude`, so examples and documentation stay aligned.
 
 ## Quick Start
 
@@ -83,7 +84,7 @@ python -m pip install -U copp-py
 For examples that use `Path.from_jax`, install JAX as well:
 
 ```sh
-python -m pip install -U jax
+python -m pip install -U "copp-py[jax]"
 ```
 
 After installation:
@@ -120,12 +121,12 @@ python -c "import copp_py as copp; print(copp.version())"
 Run examples from the repository root after installing the package:
 
 ```sh
-python bindings/python/examples/topp2_ra.py
-python bindings/python/examples/copp2_socp.py
-python bindings/python/examples/topp3_lp.py
-python bindings/python/examples/topp3_socp.py
-python bindings/python/examples/copp3_socp.py
-python bindings/python/examples/reach_set2.py
+python bindings/python/examples/solvers/topp2_ra.py
+python bindings/python/examples/solvers/copp2_socp.py
+python bindings/python/examples/solvers/topp3_lp.py
+python bindings/python/examples/solvers/topp3_socp.py
+python bindings/python/examples/solvers/copp3_socp.py
+python bindings/python/examples/solvers/reach_set2.py
 ```
 
 ## General Workflow
@@ -134,15 +135,14 @@ Most Python scripts follow the same shape:
 
 1. Build a path from waypoints or a Python evaluator object.
 2. Build a station grid `s`.
-3. Create a `copp.Robot`.
-4. Append stations and sample path derivatives into the robot.
-5. Add velocity, acceleration, jerk, torque, or raw constraints.
-6. Build a `Problem` descriptor for the chosen solver family.
-7. Call a solver.
-8. Convert the returned path-domain profile into `t(s)` or `s(t)` samples.
-9. Evaluate the original path at `s(t)` for downstream control or plotting.
+3. Create a `copp.Robot` and track the path on the stations with `robot.track(...)`, which returns a path instance.
+4. Add velocity, acceleration, jerk, or torque limits to a `copp.LimitSet` and turn them into constraints with `instance.generate_constraints(limits)`.
+5. Build a `Problem` for a direct solve or a `copp.solver.scp.ScpSolver` for sequential convex programming (SCP).
+6. Call the solver function or the corresponding `ScpSolver` method.
+7. Convert the returned path-domain profile into `t(s)` or `s(t)` samples.
+8. Evaluate the original path at `s(t)` for downstream control or plotting.
 
-For second-order problems, the solver output is usually an `a` profile sampled on the station grid. For third-order problems, the output is a `Profile3rd` object with `a` and `b` profiles.
+Second-order solvers usually return an `a` profile sampled on the station grid. A direct third-order solve returns a `Profile3rd` object with `a` and `b` profiles. The solve methods of `ScpSolver` return an `ScpResult`. Use `result.profile` for interpolation.
 
 Path evaluation helpers return a consistent `PathDerivatives` object. For
 position-only evaluation, use the `.q` field:
@@ -183,7 +183,7 @@ def main() -> None:
         import jax
         import jax.numpy as jnp
     except ImportError as exc:
-        raise SystemExit("Install JAX to run this example: python -m pip install jax") from exc
+        raise SystemExit('Install JAX to run this example: python -m pip install "copp-py[jax]"') from exc
 
     jax.config.update("jax_enable_x64", True)
 
@@ -201,18 +201,24 @@ def main() -> None:
     s = np.linspace(0.0, 1.0, n, dtype=np.float64)
 
     # 2) Build robot constraints, then apply symmetric velocity and acceleration limits in [-1, 1].
-    robot = copp.Robot(dim, capacity=n)
-    robot.append_s(s)
-    robot.set_q_from_path_2nd(path, 0, n)
+    robot = copp.Robot(dim)
+    instance = robot.track(robot.config(), path, s)
 
     upper = np.ones(dim, dtype=np.float64)
     lower = -upper
-    robot.add_velocity_limits(upper, lower, start_idx_s=0, length=n)
-    robot.add_acceleration_limits(upper, lower, start_idx_s=0, length=n)
+    limits = copp.LimitSet(robot)
+    limits.add_kinematic(
+        robot.config(),
+        copp.KinematicLimits(
+            component_velocity=(upper, lower),
+            component_acceleration=(upper, lower),
+        ),
+    )
+    constraints = instance.generate_constraints(limits)
 
     # 3) Solve TOPP2-RA with boundary values a(0) = 0 and a(1) = 0.
     problem = copp.solver.topp2_ra.Problem(
-        robot.constraints,
+        (instance, constraints),
         idx_s_interval=(0, n - 1),
         a_boundary=(0.0, 0.0),
     )
@@ -242,7 +248,7 @@ if __name__ == "__main__":
     main()
 ```
 
-The same structure extends to COPP2 by replacing the TOPP2 problem with `copp.solver.copp2_socp.Problem` and an objective list, and to third-order solvers by using `set_q_from_path_3rd`, jerk constraints, `copp.solver.topp3_socp.Problem` or `copp.solver.copp3_socp.Problem`, and the TOPP3 interpolation helpers.
+For COPP2, pass an objective list to `copp.solver.copp2_socp.Problem`. Torque objectives require additional inputs as described below. For third-order problems, add `component_jerk` limits and use the TOPP3 interpolation helpers.
 
 ## Solver Namespaces
 
@@ -252,24 +258,41 @@ TOPP2 is the second-order time-optimal family. It optimizes `a(s)` under first- 
 
 ### `copp.solver.copp2_socp`
 
-COPP2 solves second-order convex-objective problems. Objectives are constructed through `copp.objective`, for example:
+COPP2 can minimize a weighted sum of traversal time and thermal energy. `ThermalEnergy` needs joint torques. In step 2 above, replace `copp.Robot(dim)` with `copp.Robot(dim, inverse_dynamics=copp.PointMass(dim))` before tracking the path. For a real robot, supply its inverse dynamics or pass `torque_coefficients` to the problem. In step 3, build the COPP2 problem with the new path instance and constraints.
 
 ```python
 objectives = [
     copp.objective.Time(1.0),
     copp.objective.ThermalEnergy(0.1, np.ones(dim, dtype=np.float64)),
 ]
+problem = copp.solver.copp2_socp.Problem(
+    (instance, constraints),
+    objectives,
+    idx_s_interval=(0, n - 1),
+    a_boundary=(0.0, 0.0),
+)
+a_profile = copp.solver.copp2_socp.solve(problem, copp.solver.copp2_socp.Options())
 ```
 
 Use `copp.solver.copp2_socp.solve` for the Clarabel SOCP formulation. Use `copp.solver.copp2_socp.solve_expert` when application code needs solver status and diagnostics instead of only the accepted profile.
 
 ### `copp.solver.topp3_lp` and `copp.solver.topp3_socp`
 
-TOPP3 is the third-order time-optimal family. It uses the `(a,b)` state and supports jerk-aware constraints. Use `copp.solver.topp3_lp.solve` for the linear-objective approximation or `copp.solver.topp3_socp.solve` for the Clarabel conic formulation. A common pattern is to generate an initial `a` profile with TOPP2-RA, substitute it into the constraints, then solve the third-order problem with LP or SOCP. When refining with a previous third-order profile, pass `b_linearization=profile.b` together with `profile.a`; this adaptive linearization is recommended when `a` can approach zero.
+TOPP3 minimizes traversal time subject to third-order constraints. We recommend `copp.solver.scp.ScpSolver`. It generates a missing reference profile with TOPP2-RA and performs one third-order solve by default. To refine the profile with up to five solves, pass `options_scp=copp.solver.scp.ScpOptions(max_iterations=5)` to the solver method.
+
+For a direct solve, use `copp.solver.topp3_lp.solve` for the linear-objective approximation or `copp.solver.topp3_socp.solve` for the Clarabel conic formulation. When refining a previous third-order profile by hand, pass `b_linearization=profile.b` together with `profile.a` to the problem. This adaptive linearization is recommended when `a` can approach zero.
 
 ### `copp.solver.copp3_socp`
 
-COPP3 combines third-order constraints with convex objectives. Use `copp.solver.copp3_socp.solve` for the Clarabel SOCP formulation. Third-order solvers return `Profile3rd` objects that can be post-processed with `copp.interpolation.s_to_t_topp3` and `copp.interpolation.t_to_s_topp3_uniform`.
+COPP3 combines third-order constraints with convex objectives. Use `profile = copp.solver.copp3_socp.solve(problem, options)` for a direct solve. The [COPP3-SOCP example](https://github.com/COPP-PRO/copp/blob/main/bindings/python/examples/solvers/copp3_socp.py) uses SCP with `amax_substitute=True` to keep the initial TOPP2-RA profile as an upper bound on `a`.
+
+```python
+options_scp = copp.solver.scp.ScpOptions(amax_substitute=True)
+result = solver.copp3_socp(options, options_scp=options_scp)
+profile = result.profile
+```
+
+In either case, pass the complete profile to `copp.interpolation.s_to_t_topp3(s, profile)` and `copp.interpolation.t_to_s_topp3_uniform`.
 
 ## Data Conventions
 
@@ -315,7 +338,9 @@ The Python documentation is generated with Sphinx from:
 bindings/python/docs/source/
 ```
 
-Install documentation dependencies:
+Sphinx imports `copp_py` to read the API docstrings. Use the same Python
+environment for COPP and Sphinx. Install a wheel matching the checkout,
+or [build and install from source](#build-and-install-from-source) to document local changes.
 
 ```sh
 python -m pip install -U sphinx
@@ -349,8 +374,8 @@ bindings/python/
     __init__.py          # public package facade
     core.py              # shared enums, version, and errors
     path.py              # path constructors and evaluation
-    robot.py             # robot sampling and high-level constraints
-    constraints.py       # raw constraint buffer namespace
+    robot/               # robot model, limit sets, and path instances
+    constraints.py       # constraint rows
     objective.py         # objective constructors
     interpolation.py     # profile/time conversion helpers
     clarabel.py          # Clarabel options and diagnostics
@@ -389,7 +414,7 @@ maturin develop --release --features python
 Then verify that the same interpreter can import the package:
 
 ```sh
-python -c "import sys, copp; print(sys.executable); print(copp.version())"
+python -c "import sys, copp_py as copp; print(sys.executable); print(copp.version())"
 ```
 
 ### Sphinx Cannot Import `copp_py`
@@ -408,4 +433,4 @@ Convert inputs explicitly before calling into COPP:
 values = np.ascontiguousarray(values, dtype=np.float64)
 ```
 
-For path samples, verify the intended matrix layout and station count. Most robot-building helpers expect lengths to match the station grid already stored in `Robot`.
+For path samples, verify the intended matrix layout and station count. Derivative arrays passed to `Robot.track` are shaped `(dim, len(s))`, one column per station.

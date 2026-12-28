@@ -16,7 +16,7 @@ debugging view when a TOPP2 problem appears infeasible.
 Runnable Example
 ----------------
 
-.. literalinclude:: ../../../examples/reach_set2.py
+.. literalinclude:: ../../../examples/solvers/reach_set2.py
    :language: python
    :linenos:
 

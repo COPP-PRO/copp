@@ -36,27 +36,22 @@ def _build_rust_c_aligned_reach_set2_example():
     path = copp.Path.from_evaluator_2nd(LissajousPath2nd(), 0.0, 1.0)
     s = np.linspace(0.0, 1.0, EXAMPLE_NUM_POINTS, dtype=np.float64)
 
-    robot = copp.Robot(EXAMPLE_DIM, capacity=EXAMPLE_NUM_POINTS)
-    robot.append_s(s)
-    robot.set_q_from_path_2nd(path, 0, EXAMPLE_NUM_POINTS)
-
+    robot = copp.Robot(EXAMPLE_DIM)
+    instance = robot.track(robot.config(), path, s)
     upper = np.ones(EXAMPLE_DIM, dtype=np.float64)
     lower = -upper
-    robot.add_velocity_limits(
-        upper,
-        lower,
-        start_idx_s=0,
-        length=EXAMPLE_NUM_POINTS,
+    limits = copp.LimitSet(robot)
+    limits.add_kinematic(
+        robot.config(),
+        copp.KinematicLimits(
+            component_velocity=(upper, lower),
+            component_acceleration=(upper, lower),
+        ),
     )
-    robot.add_acceleration_limits(
-        upper,
-        lower,
-        start_idx_s=0,
-        length=EXAMPLE_NUM_POINTS,
-    )
+    constraints = instance.generate_constraints(limits)
 
     problem = copp.solver.reach_set2.Problem(
-        robot.constraints,
+        (instance, constraints),
         idx_s_interval=(0, EXAMPLE_NUM_POINTS - 1),
         a_boundary=(0.0, 0.0),
     )

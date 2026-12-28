@@ -6,8 +6,9 @@
 pub mod c;
 
 #[cfg(feature = "cpp")]
-pub mod cpp;
+pub(crate) mod cpp;
 
+#[cfg(not(doctest))]
 #[cfg(feature = "python")]
 pub(crate) mod python;
 

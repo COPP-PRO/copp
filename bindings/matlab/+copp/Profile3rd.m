@@ -1,13 +1,13 @@
 classdef Profile3rd
-    %PROFILE3RD Third-order path-speed profile.
+    %PROFILE3RD Third-order parameter-speed profile.
     %
     % A Profile3rd stores the two station profiles used by TOPP3/COPP3:
     %
     %   a(k) = (ds/dt)^2
     %   b(k) = d2s/dt2
     %
-    % The stationary counters describe how many grid points at each end are
-    % treated as stationary by the third-order interpolation formulas. Solver
+    % The stationary counters give the number of grid intervals at each end
+    % that use the stationary boundary interpolation formulas. Solver
     % outputs are copied into MATLAB-owned double column vectors of length N,
     % so users do not manage native buffers or handles. A and B may be passed
     % as row or column vectors, but obj.a and obj.b are always N-by-1.
@@ -23,10 +23,10 @@ classdef Profile3rd
         %B Node profile b(s) = d2s/dt2 as an N-by-1 double column vector.
         b
 
-        %NUM_STATIONARY_START Number of stationary nodes at the profile start.
+        %NUM_STATIONARY_START Number of stationary intervals at the profile start.
         num_stationary_start
 
-        %NUM_STATIONARY_END Number of stationary nodes at the profile end.
+        %NUM_STATIONARY_END Number of stationary intervals at the profile end.
         num_stationary_end
     end
 
@@ -34,7 +34,7 @@ classdef Profile3rd
         %LEN Number of station samples in a and b.
         len
 
-        %NUM_STATIONARY Two-element vector [start, end].
+        %NUM_STATIONARY Stationary interval counts [start, end].
         num_stationary
     end
 
@@ -48,7 +48,7 @@ classdef Profile3rd
             % nonnegative because a(k) stores (ds/dt)^2.
             %
             % P = ...Profile3rd(..., num_stationary=[NS0, NSF]) stores the
-            % stationary-node metadata returned by TOPP3 solvers.
+            % stationary interval counts returned by TOPP3 solvers.
             arguments
                 a {mustBeNumeric, mustBeReal, mustBeVector, mustBeFinite}
                 b {mustBeNumeric, mustBeReal, mustBeVector, mustBeFinite}
@@ -98,38 +98,41 @@ classdef Profile3rd
 
         function value = length(obj)
             %LENGTH Number of station samples in scalar Profile3rd objects.
+            if ~isscalar(obj)
+                value = builtin('length', obj);
+                return
+            end
             value = obj.len;
         end
 
         function [obj, succeeded] = force_positive_a(obj, s, opts)
-            %FORCE_POSITIVE_A Adjust a and b so interpolated a(s) stays positive.
+            %FORCE_POSITIVE_A Attempt local repairs of interpolated a(s).
             %
             % [P, SUCCEEDED] = force_positive_a(P, S) returns a copy of profile
-            % P whose a and b node values are adjusted so the third-order
-            % interpolated a(s) stays strictly positive on every interval of
-            % the station grid S. S must be a strictly increasing real finite
-            % vector with numel(S) == P.len and at least four stations. The
+            % P with adjusted a and b node values. Use it before s_to_t_topp3
+            % if rounding makes interpolated a(s) reach or cross zero inside
+            % a motion interval. Zero parameter speed at a start or end station is valid.
+            % S must be a strictly increasing real finite vector with
+            % numel(S) == P.len and at least four stations. The
             % returned object keeps the class of P, including solver-local
             % Profile3rd aliases, and its num_stationary metadata.
             %
-            % SUCCEEDED is false when the adjustment failed for some interval.
-            % This is not an error, but other intervals may still have been
-            % adjusted, so keep using the original profile in that case.
+            % SUCCEEDED is true if no attempted local repair reported a failure.
+            % The first and last motion intervals are skipped, so s_to_t_topp3
+            % can still raise an error. On false, the returned copy may contain
+            % partial adjustments, so keep using the original profile in that case.
             % Invalid input raises copp:InvalidArgument: a length mismatch,
             % fewer than four stations, negative a or a_min, non-finite values,
             % non-increasing S, or stationary counts that leave no motion
             % interval.
             %
-            % This is a numerical safety pass for profiles whose a values may
-            % touch zero because of finite precision, applied before
-            % s_to_t_topp3. It rewrites a and
-            % b without knowing the robot limits, so re-check the delivered
-            % profile with Robot.exceed_topp3 afterwards.
+            % Check the adjusted profile against the original limits with
+            % Constraints.exceed_topp3.
             %
             % Name-value options:
             %   a_min:
-            %       Nonnegative lower target for interpolated a. Defaults to
-            %       1e-12.
+            %       Nonnegative value used with the interval's endpoint values
+            %       to choose a local repair target for a(s). Defaults to 1e-12.
             arguments
                 obj (1,1) copp.Profile3rd
                 s {mustBeNumeric, mustBeReal, mustBeVector, mustBeFinite}

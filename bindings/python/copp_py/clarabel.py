@@ -1,5 +1,3 @@
-r"""Clarabel backend options and diagnostic result types."""
-
 from ._native import (
     ClarabelDirectSolveMethod as DirectSolveMethod,
     ClarabelLinearSolverInfo as LinearSolverInfo,
@@ -9,6 +7,10 @@ from ._native import (
     Copp2SocpResult as Copp2Result,
     Copp3ClarabelResult as Copp3Result,
 )
+from . import _native
+
+# The docstring is written in the extension module, with its Chinese translation.
+__doc__ = _native._doc_clarabel.__doc__
 
 ClarabelDirectSolveMethod = DirectSolveMethod
 ClarabelLinearSolverInfo = LinearSolverInfo

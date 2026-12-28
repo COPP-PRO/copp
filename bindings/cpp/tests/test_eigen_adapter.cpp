@@ -14,6 +14,60 @@
 
 #include <Eigen/Core>
 #include <iostream>
+#include <type_traits>
+
+namespace
+{
+    template <typename T, typename = void>
+    struct CanCallMatrixView : std::false_type
+    {
+    };
+
+    template <typename T>
+    struct CanCallMatrixView<
+        T,
+        std::void_t<decltype(copp::eigen::matrix_view(std::declval<T>()))>> : std::true_type
+    {
+    };
+
+    static_assert(CanCallMatrixView<copp::eigen::ColMajorMatrix &>::value,
+                  "lvalue ColMajorMatrix must be accepted");
+    static_assert(CanCallMatrixView<const copp::eigen::ColMajorMatrix &>::value,
+                  "const lvalue ColMajorMatrix must be accepted");
+    static_assert(CanCallMatrixView<copp::eigen::RowMajorMatrix &>::value,
+                  "lvalue RowMajorMatrix must be accepted");
+    static_assert(!CanCallMatrixView<copp::eigen::ColMajorMatrix &&>::value,
+                  "rvalue ColMajorMatrix temporary must be deleted");
+    static_assert(!CanCallMatrixView<copp::eigen::RowMajorMatrix &&>::value,
+                  "rvalue RowMajorMatrix temporary must be deleted");
+    static_assert(!CanCallMatrixView<Eigen::Matrix<double, 2, 3> &&>::value,
+                  "rvalue fixed-size Eigen::Matrix temporary must be deleted");
+
+    template <typename T, typename = void>
+    struct CanCallSpan : std::false_type
+    {
+    };
+
+    template <typename T>
+    struct CanCallSpan<
+        T,
+        std::void_t<decltype(copp::eigen::span(std::declval<T>()))>> : std::true_type
+    {
+    };
+
+    static_assert(CanCallSpan<const copp::eigen::Vector &>::value,
+                  "const lvalue Eigen::VectorXd must be accepted by span");
+    static_assert(CanCallSpan<const Eigen::Vector3d &>::value,
+                  "const lvalue Eigen::Vector3d must be accepted by span");
+    static_assert(CanCallSpan<const Eigen::RowVectorXd &>::value,
+                  "const lvalue Eigen::RowVectorXd must be accepted by span");
+    static_assert(!CanCallSpan<copp::eigen::Vector &&>::value,
+                  "rvalue Eigen vector must not bind to copp::eigen::span");
+    static_assert(!CanCallSpan<Eigen::Vector3d &&>::value,
+                  "rvalue fixed-size Eigen vector must not bind to copp::eigen::span");
+    static_assert(!CanCallSpan<Eigen::RowVectorXd &&>::value,
+                  "rvalue row Eigen vector must not bind to copp::eigen::span");
+} // namespace
 #endif
 
 int main()
@@ -46,6 +100,33 @@ int main()
         return 1;
     }
 
+    // Verify fixed-size matrices, contiguous sub-blocks, and Eigen::Ref work on Eigen 3.4 & 5.x.
+    Eigen::Matrix<double, 2, 3> fixed_col;
+    fixed_col << 0.0, 0.5, 1.0, 0.0, 0.25, 1.0;
+    const auto fixed_view = copp::eigen::matrix_view(fixed_col);
+    if (fixed_view.layout() != copp::MatrixLayout::ColumnMajor ||
+        fixed_view.rows() != 2 || fixed_view.cols() != 3 || fixed_view.leading_dim() != 2)
+    {
+        std::cerr << "unexpected fixed-size Eigen MatrixView metadata\n";
+        return 1;
+    }
+
+    const auto block_view = copp::eigen::matrix_view(waypoints.leftCols(2));
+    if (block_view.layout() != copp::MatrixLayout::ColumnMajor ||
+        block_view.rows() != 2 || block_view.cols() != 2 || block_view.leading_dim() != 2)
+    {
+        std::cerr << "unexpected block Eigen MatrixView metadata\n";
+        return 1;
+    }
+
+    Eigen::Ref<const copp::eigen::RowMajorMatrix> row_ref(row_major);
+    const auto row_ref_view = copp::eigen::matrix_view(row_ref);
+    if (row_ref_view.layout() != copp::MatrixLayout::RowMajor || row_ref_view.leading_dim() != 2)
+    {
+        std::cerr << "unexpected Eigen::Ref row-major MatrixView metadata\n";
+        return 1;
+    }
+
     copp::eigen::Vector s(3);
     s(0) = 0.0;
     s(1) = 0.5;
@@ -54,6 +135,24 @@ int main()
     if (span.size() != 3 || span[2] != 1.0)
     {
         std::cerr << "unexpected Eigen vector span\n";
+        return 1;
+    }
+
+    Eigen::Vector3d fixed_vec(0.0, 0.25, 1.0);
+    const auto fixed_span = copp::eigen::span(fixed_vec);
+    Eigen::RowVectorXd row_vec(3);
+    row_vec << 0.0, 0.5, 1.0;
+    const auto row_span = copp::eigen::span(row_vec);
+    const auto head_span = copp::eigen::span(s.head(2));
+    const auto col_span = copp::eigen::span(waypoints.col(1));
+    Eigen::Map<const copp::eigen::Vector> map_vec(s.data(), s.size());
+    const auto map_span = copp::eigen::span(map_vec);
+    Eigen::Ref<const copp::eigen::Vector> ref_vec(s);
+    const auto ref_span = copp::eigen::span(ref_vec);
+    if (fixed_span.size() != 3 || row_span.size() != 3 || head_span.size() != 2 ||
+        col_span.size() != 2 || map_span.size() != 3 || ref_span.size() != 3)
+    {
+        std::cerr << "unexpected generalized Eigen vector span metadata\n";
         return 1;
     }
 

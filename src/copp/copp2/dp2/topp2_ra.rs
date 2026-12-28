@@ -16,16 +16,30 @@
 //! 2. Run forward clipping against local constraints and backward intervals.
 //! 3. Select maximal feasible `a[k]` at each stage to recover the time-optimal profile.
 
-use super::reach_set2::{ReachSet2Options, reach_set2_backward};
+use super::reach_set2::{ReachSet2Options, ReachSet2Workspace, reach_set2_backward_into};
+use crate::copp::constraints::try_alloc_vec_elem;
 use crate::copp::copp2::formulation::Topp2Problem;
 use crate::copp::{ApproxOrdering, approx_order};
 use crate::diag::{
-    CoppError, DebugVerboser, SilentVerboser, SummaryVerboser, TraceVerboser, Verboser, Verbosity,
-    format_duration_human,
+    CoppError, NonSilentVerboser, SilentVerboser, SolverSummaryOutcome, Verboser, Verbosity,
+    log_solver_err, log_solver_ok, log_solver_start, without_subsolver_summary,
 };
-use crate::math::numerical::{LpToleranceOptions, lp_1d};
-use core::f64;
+use crate::math::float::FloatMulAdd;
+use crate::math::numerical::{EPS_ROUNDING, lp_1d_with_index_raw};
 use itertools::izip;
+
+// Buffers for the backward intervals and the constraint rows.
+pub(crate) struct Topp2RaWorkspace {
+    reach: ReachSet2Workspace,
+}
+
+impl Topp2RaWorkspace {
+    pub(crate) fn try_new(max_nodes: usize, acc_rows: usize) -> Result<Self, CoppError> {
+        Ok(Self {
+            reach: ReachSet2Workspace::try_new(max_nodes, acc_rows)?,
+        })
+    }
+}
 
 /// Solve TOPP2 with RA and return the profile $a(s)=\dot{s}^2$.
 ///
@@ -47,11 +61,113 @@ use itertools::izip;
 /// - `options` must contain valid tolerance settings.
 pub fn topp2_ra(problem: &Topp2Problem, options: &ReachSet2Options) -> Result<Vec<f64>, CoppError> {
     match options.verbosity {
-        Verbosity::Silent => topp2_ra_core(problem, (options, SilentVerboser)),
-        Verbosity::Summary => topp2_ra_core(problem, (options, SummaryVerboser::new())),
-        Verbosity::Debug => topp2_ra_core(problem, (options, DebugVerboser::new())),
-        Verbosity::Trace => topp2_ra_core(problem, (options, TraceVerboser::new())),
+        Verbosity::Silent => topp2_ra_owned_run(problem, options, SilentVerboser),
+        level => topp2_ra_owned_run(problem, options, NonSilentVerboser::new(level)),
     }
+}
+
+fn topp2_ra_owned_run(
+    problem: &Topp2Problem,
+    options: &ReachSet2Options,
+    verboser: impl Verboser,
+) -> Result<Vec<f64>, CoppError> {
+    topp2_ra_run(problem, verboser, |verboser| {
+        let mut workspace = Topp2RaWorkspace::try_new(problem.s_len(), problem.constraints.acc_rows())?;
+        let mut a = try_alloc_vec_elem(problem.s_len(), 0.0, "topp2_ra")?;
+        topp2_ra_core(problem, options, &mut workspace, &mut a, verboser)?;
+        Ok(a)
+    })
+}
+
+fn topp2_ra_run<R, V: Verboser>(
+    problem: &Topp2Problem,
+    mut verboser: V,
+    solve: impl FnOnce(&V) -> Result<R, CoppError>,
+) -> Result<R, CoppError> {
+    verboser.record_start_time();
+    let len = problem
+        .idx_s_interval
+        .1
+        .saturating_sub(problem.idx_s_interval.0)
+        .saturating_add(1);
+    log_solver_start(&verboser, "topp2_ra", len);
+    match solve(&verboser) {
+        Ok(result) => {
+            log_solver_ok(&verboser, "topp2_ra", SolverSummaryOutcome::Completed, None);
+            Ok(result)
+        }
+        Err(err) => {
+            log_solver_err(&verboser, "topp2_ra", &err);
+            Err(err)
+        }
+    }
+}
+
+/// One-step forward `a_curr` interval from `rows` (`c0 * a_curr + c1 * a_prev <= c2`),
+/// returning `((a_max_raw, a_min_raw), raw_valid, rounding_dominated)`.
+///
+/// Detects when the binding upper/lower row divides a cancellation residual by a
+/// near-zero `|c0|` (`|c0| * scale <= 64 * eps * row_scale`), which otherwise turns
+/// 1-ULP noise in `a_prev` into a macroscopic false upper bound (`a_curr ~ 0`) or
+/// false empty interval.
+#[inline]
+pub(crate) fn forward_step_interval(
+    rows: &[(f64, f64, f64)],
+    a_prev: f64,
+) -> ((f64, f64), bool, bool) {
+    let ((a_max_raw, a_min_raw), (id_upper, id_lower)) =
+        lp_1d_with_index_raw(rows.iter().map(|&coeffs| {
+            let rhs = if a_prev.is_finite() {
+                (-coeffs.1).madd(a_prev, coeffs.2)
+            } else if coeffs.1 == 0.0 {
+                coeffs.2
+            } else if (coeffs.1 < 0.0) == (a_prev > 0.0) {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
+            (coeffs.0, rhs)
+        }));
+    let raw_valid = !a_max_raw.is_nan() && !a_min_raw.is_nan();
+    let state_scale = a_prev.abs().max(1.0);
+    let row_is_rounding_dominated = |row_idx: usize| -> bool {
+        let Some(&(c0, c1, c2)) = rows.get(row_idx) else {
+            return false;
+        };
+        if !c0.is_finite() || c0 == 0.0 || !c1.is_finite() || !c2.is_finite() {
+            return false;
+        }
+        let row_scale = (c1.abs() * state_scale).max(c2.abs()).max(1.0);
+        c0.abs() * state_scale <= 64.0 * f64::EPSILON * row_scale
+    };
+    let rounding_dominated = raw_valid
+        && (row_is_rounding_dominated(id_upper) || row_is_rounding_dominated(id_lower));
+    ((a_max_raw, a_min_raw), raw_valid, rounding_dominated)
+}
+
+// With large station units even one ulp of a squared speed can exceed the
+// absolute normalized tolerance. Check cancellation at the original row scale
+// and retain the independent physical residual cap.
+#[cold]
+fn forward_rows_hold_at_roundoff(
+    rows: &[(f64, f64, f64)],
+    a_prev: f64,
+    a_curr: f64,
+    feas_tol: f64,
+) -> bool {
+    rows.iter().all(|&(c, d, rhs)| {
+        if rhs == f64::INFINITY {
+            return true;
+        }
+        let x = c * a_curr;
+        let y = d * a_prev;
+        let residual = (c.madd(a_curr, y) - rhs).max(x + y - rhs);
+        let scale = x.abs() + y.abs() + rhs.abs();
+        residual.is_finite()
+            && scale.is_finite()
+            && residual <= EPS_ROUNDING * scale
+            && residual <= feas_tol * rhs.abs().max(1.0)
+    })
 }
 
 /// Recover the largest state in the current backward interval whose edge from
@@ -76,7 +192,7 @@ pub fn topp2_ra(problem: &Topp2Problem, options: &ReachSet2Options) -> Result<Ve
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn recover_forward_intersection(
+pub(crate) fn recover_forward_intersection(
     rows: &[(f64, f64, f64)],
     a_prev: f64,
     prev_backward: (f64, f64),
@@ -152,9 +268,14 @@ fn recover_forward_intersection(
             if !raw_tol.is_finite() {
                 return None;
             }
-            let normalized_residual =
-                (coef_curr * norm_inv) * a_curr + (coef_prev * norm_inv) * a_prev - rhs * norm_inv;
-            let raw_residual = coef_curr * a_curr + coef_prev * a_prev - rhs;
+            let normalized_residual = (-rhs)
+                .madd(
+                    norm_inv,
+                    (coef_curr * norm_inv).madd(a_curr, (coef_prev * norm_inv) * a_prev),
+                )
+                .max((coef_curr / norm) * a_curr + (coef_prev / norm) * a_prev - rhs / norm);
+            let raw_residual = (coef_curr.madd(a_curr, coef_prev * a_prev) - rhs)
+                .max(coef_curr * a_curr + coef_prev * a_prev - rhs);
             let raw_normalized_residual = raw_residual / norm;
             if !normalized_residual.is_finite()
                 || !raw_residual.is_finite()
@@ -173,101 +294,111 @@ fn recover_forward_intersection(
         Some((a_curr, worst_normalized, worst_raw))
     };
 
-    // This is both the cheapest and the strongest recovery: attaining the
-    // backward cap preserves the greedy stage optimum exactly.
-    if let Some(certified) = certify(upper) {
-        return Some(certified);
-    }
-
-    // Search only after the cap itself failed its certificate.  At fixed
-    // `a_prev`, each normalized 2D half-space cuts out a 1D interval.  Their
-    // intersection with the backward interval therefore gives the complete
-    // tolerance-feasible candidate set; its upper endpoint is the maximizer.
-    let mut projected_lower = lower;
-    let mut projected_upper = upper;
-    for &(coef_curr, coef_prev, rhs) in rows {
-        let norm = coef_curr.hypot(coef_prev);
-        if norm == 0.0 {
-            if rhs < 0.0 {
+    // Compute the 1D projected interval only if `upper` does not certify directly.
+    let project_interval = || {
+        let mut projected_lower = lower;
+        let mut projected_upper = upper;
+        for &(coef_curr, coef_prev, rhs) in rows {
+            let norm = coef_curr.hypot(coef_prev);
+            if norm == 0.0 {
+                if rhs < 0.0 {
+                    return None;
+                }
+                continue;
+            }
+            if !norm.is_finite() {
                 return None;
             }
-            continue;
+            let norm_inv = 1.0 / norm;
+            let raw_tol = feas_tol * rhs.abs().max(1.0);
+            if !raw_tol.is_finite() {
+                return None;
+            }
+            let normalized_tol = feas_tol.min(raw_tol * norm_inv);
+            let coef_curr = coef_curr * norm_inv;
+            let coef_prev = coef_prev * norm_inv;
+            let rhs = (-coef_prev).madd(a_prev, rhs.madd(norm_inv, normalized_tol));
+            if !rhs.is_finite() {
+                return None;
+            }
+            if coef_curr > 0.0 {
+                projected_upper = projected_upper.min(rhs / coef_curr);
+            } else if coef_curr < 0.0 {
+                projected_lower = projected_lower.max(rhs / coef_curr);
+            } else if rhs < 0.0 {
+                return None;
+            }
         }
-        if !norm.is_finite() {
+        if !projected_lower.is_finite()
+            || !projected_upper.is_finite()
+            || projected_lower > projected_upper
+        {
             return None;
         }
-        let norm_inv = 1.0 / norm;
-        let raw_tol = feas_tol * rhs.abs().max(1.0);
-        if !raw_tol.is_finite() {
-            return None;
-        }
-        let normalized_tol = feas_tol.min(raw_tol * norm_inv);
-        let coef_curr = coef_curr * norm_inv;
-        let coef_prev = coef_prev * norm_inv;
-        let rhs = rhs * norm_inv + normalized_tol - coef_prev * a_prev;
-        if !rhs.is_finite() {
-            return None;
-        }
-        if coef_curr > 0.0 {
-            projected_upper = projected_upper.min(rhs / coef_curr);
-        } else if coef_curr < 0.0 {
-            projected_lower = projected_lower.max(rhs / coef_curr);
-        } else if rhs < 0.0 {
-            return None;
-        }
-    }
-    if !projected_lower.is_finite()
-        || !projected_upper.is_finite()
-        || projected_lower > projected_upper
-    {
-        return None;
-    }
+        Some((projected_lower, projected_upper))
+    };
 
-    // A division can put the endpoint outside the certificate by much more
-    // than one x-ulp when its normalized coefficient is tiny: one residual ulp
-    // is then many coordinate ulps.  Try the immediate neighbours first, then
-    // establish an interior certified point and bisect back toward the upper
-    // endpoint.  Every retained point has passed the complete row certificate.
-    let mut candidate = projected_upper;
-    for _ in 0..=4 {
-        if candidate < projected_lower {
-            break;
-        }
-        if let Some(certified) = certify(candidate) {
-            return Some(certified);
-        }
-        candidate = candidate.next_down();
-    }
+    let hi_cert = if let Some(certified) = certify(upper) {
+        certified
+    } else {
+        let (projected_lower, projected_upper) = project_interval()?;
 
-    let mut certified_lower_x = 0.5 * projected_lower + 0.5 * projected_upper;
-    let mut certified_lower = certify(certified_lower_x)?;
-    let mut rejected_upper = projected_upper;
-    for _ in 0..64 {
-        let midpoint = 0.5 * certified_lower_x + 0.5 * rejected_upper;
-        if midpoint == certified_lower_x || midpoint == rejected_upper {
-            break;
+        let mut candidate = projected_upper;
+        let mut found = None;
+        for _ in 0..=4 {
+            if candidate < projected_lower {
+                break;
+            }
+            if let Some(certified) = certify(candidate) {
+                found = Some(certified);
+                break;
+            }
+            candidate = candidate.next_down();
         }
-        if let Some(certified) = certify(midpoint) {
-            certified_lower_x = midpoint;
-            certified_lower = certified;
+        if let Some(certified) = found {
+            certified
         } else {
-            rejected_upper = midpoint;
+            let mut certified_lower_x = 0.5_f64.madd(projected_lower, 0.5 * projected_upper);
+            let mut certified_lower = certify(certified_lower_x)?;
+            let mut rejected_upper = projected_upper;
+            for _ in 0..64 {
+                let midpoint = 0.5_f64.madd(certified_lower_x, 0.5 * rejected_upper);
+                if midpoint == certified_lower_x || midpoint == rejected_upper {
+                    break;
+                }
+                if let Some(certified) = certify(midpoint) {
+                    certified_lower_x = midpoint;
+                    certified_lower = certified;
+                } else {
+                    rejected_upper = midpoint;
+                }
+            }
+            certified_lower
         }
-    }
-    Some(certified_lower)
+    };
+
+    Some(hi_cert)
 }
 
 /// Core implementation of Reachability Analysis for TOPP2 with layered verbosity logging.
 fn topp2_ra_core(
     problem: &Topp2Problem,
-    options_verboser: (&ReachSet2Options, impl Verboser),
-) -> Result<Vec<f64>, CoppError> {
-    let (options, mut verboser) = options_verboser;
-    if verboser.is_enabled(Verbosity::Summary) {
-        verboser.record_start_time();
-        crate::verbosity_log!(
-            Verbosity::Summary,
-            "\ntopp2_ra started: {} <= idx_s <= {}, a_start = {}, a_final = {}.",
+    options: &ReachSet2Options,
+    workspace: &mut Topp2RaWorkspace,
+    a: &mut [f64],
+    verboser: &impl Verboser,
+) -> Result<(), CoppError> {
+    let len = problem.s_len();
+    if a.len() != len {
+        return Err(CoppError::InvalidInput(
+            "topp2_ra".into(),
+            "output length must match the problem interval".into(),
+        ));
+    }
+    if verboser.is_enabled(Verbosity::Debug) {
+        crate::diag::copp_log!(
+            Verbosity::Debug,
+            "topp2_ra: {} <= idx_s <= {}, a_start = {}, a_final = {}.",
             problem.idx_s_interval.0,
             problem.idx_s_interval.1,
             problem.a_boundary.0,
@@ -276,87 +407,64 @@ fn topp2_ra_core(
     }
 
     // Step 1. Compute the backward reachable set.
-    let reach_set = reach_set2_backward(problem, options).map_err(|e| {
-        if verboser.is_enabled(Verbosity::Debug) {
-            crate::verbosity_log!(Verbosity::Debug, "{e:?}");
-        } else if verboser.is_enabled(Verbosity::Summary) {
-            crate::verbosity_log!(
-                Verbosity::Summary,
-                "topp2_ra: failed while computing backward reachable set."
-            );
-        }
-        e
-    })?;
-    let a_max = &reach_set.a_max;
-    let a_min = &reach_set.a_min;
+    without_subsolver_summary(|| reach_set2_backward_into(problem, options, &mut workspace.reach))?;
+    let a_max = &workspace.reach.a_max[..len];
+    let a_min = &workspace.reach.a_min[..len];
 
     // Step 2. Forward pass to select the maximal feasible state at each grid point.
     if verboser.is_enabled(Verbosity::Debug) {
-        crate::verbosity_log!(Verbosity::Debug, "Forward pass started.");
+        crate::diag::copp_log!(Verbosity::Debug, "Forward pass started.");
     }
 
-    let (idx_s_start, idx_s_final) = problem.idx_s_interval;
-    let n = idx_s_final - idx_s_start;
-    let mut a = vec![0.0; n + 1];
+    let idx_s_start = problem.idx_s_interval.0;
     let mut a_prev = problem.a_boundary.0;
     *a.first_mut().unwrap() = a_prev;
 
-    let mut a_b = Vec::<(f64, f64, f64)>::with_capacity(2 * problem.constraints.acc_rows());
+    let a_b = &mut workspace.reach.rows;
     for (k, (a_curr, &a_max_curr_, &a_min_curr_)) in
         izip!(a.iter_mut(), a_max, a_min).enumerate().skip(1)
     {
         let idx_s = idx_s_start + k;
         if verboser.is_enabled(Verbosity::Trace) {
-            crate::verbosity_log!(
+            crate::diag::copp_log!(
                 Verbosity::Trace,
                 "\tForward pass at k = {k} (idx_s = {idx_s}): backward interval {a_min_curr_} <= a[k] <= {a_max_curr_}, a_prev = {a_prev}."
             );
         }
 
         a_b.clear();
-        problem
-            .constraints
-            .fill_acc_topp2::<true>(&mut a_b, idx_s - 1);
+        problem.constraints.fill_acc_topp2::<true>(a_b, idx_s - 1);
         // a_b.0 * a[k] + a_b.1 * a[k-1] <= a_b.2
-        // Preserve the raw interval.  Any exact inversion is sent through the
-        // cold 2D certificate below instead of being folded to an unchecked
-        // midpoint by LP-1D's AUTONAN tolerance path.
-        let (mut a_max_curr, mut a_min_curr) = lp_1d::<false>(
-            a_b.iter().map(|&coeffs| {
-                // coeffs.0 * a_curr  + coeffs.1* a_prev <= coeffs.2
-                // coeffs.0 * a_curr <= coeffs.2 - coeffs.1 * a_prev
-                (coeffs.0, coeffs.2 - coeffs.1 * a_prev)
-            }),
-            &LpToleranceOptions::with_feas_tol(options.lp_feas_tol),
-        );
+        // Preserve the raw interval and flag tiny-c0 rows where 1-ULP noise in
+        // `a_prev` turns a near-cancellation into a spurious drop toward zero.
+        let ((mut a_max_curr, mut a_min_curr), raw_valid, rounding_dominated) =
+            forward_step_interval(a_b, a_prev);
 
         if verboser.is_enabled(Verbosity::Trace) {
-            crate::verbosity_log!(
+            crate::diag::copp_log!(
                 Verbosity::Trace,
                 "\t\tForward LP result before clipping: {a_min_curr} <= a[k] <= {a_max_curr}."
             );
         }
 
-        // The clipping below destroys the raw one-step range, so keep a copy.
-        let (a_max_fwd, a_min_fwd) = (a_max_curr, a_min_curr);
         // `f64::min`/`max` deliberately return the non-NaN operand.  Remember
         // an infeasible 1D result before clipping, otherwise the finite
         // backward bounds would silently turn `(NaN, NaN)` into a seemingly
         // valid interval.
-        let forward_lp_failed = a_max_fwd.is_nan() || a_min_fwd.is_nan();
+        let forward_lp_failed = !raw_valid;
         a_max_curr = a_max_curr.min(a_max_curr_);
         a_min_curr = a_min_curr.max(a_min_curr_);
         if verboser.is_enabled(Verbosity::Trace) {
-            crate::verbosity_log!(
+            crate::diag::copp_log!(
                 Verbosity::Trace,
                 "\t\tAfter clipping with backward reachable set: {a_min_curr} <= a[k] <= {a_max_curr}."
             );
         }
 
-        if forward_lp_failed || a_max_curr < a_min_curr {
+        if forward_lp_failed || rounding_dominated || a_max_curr < a_min_curr {
             let recovered = if a_max_curr_.is_finite() && a_min_curr_.is_finite() {
                 recover_forward_intersection(
-                    &a_b,
+                    a_b,
                     a_prev,
                     (a_min[k - 1], a_max[k - 1]),
                     (a_min_curr_, a_max_curr_),
@@ -369,85 +477,57 @@ fn topp2_ra_core(
             };
             if let Some((a_recovered, worst_normalized, worst_raw)) = recovered {
                 if verboser.is_enabled(Verbosity::Debug) {
-                    crate::verbosity_log!(
+                    crate::diag::copp_log!(
                         Verbosity::Debug,
                         "Recovered the forward step at idx_s = {idx_s}: a[k] = {a_recovered}, max normalized violation = {worst_normalized:.6e}, max raw violation = {worst_raw:.6e}."
                     );
                 }
                 a_max_curr = a_recovered;
                 a_min_curr = a_recovered;
+            } else if rounding_dominated && a_max_curr >= a_min_curr {
+                // Keep the raw feasible interval when no higher backward endpoint
+                // could be certified.
             } else if !forward_lp_failed
-                && !matches!(
-                    approx_order(
-                        a_max_curr,
-                        a_min_curr,
-                        // Both endpoints are differences of terms at the scale
-                        // of `a_prev`, so their rounding is inherited from it.
-                        options
-                            .a_cmp_abs_tol
-                            .max(options.a_cmp_rel_tol * a_prev.abs()),
-                        options.a_cmp_rel_tol,
-                    ),
-                    ApproxOrdering::Less
-                )
+                && a_max_curr.is_finite()
+                && a_min_curr.is_finite()
+                && a_max_curr >= a_min_curr_.max(0.0)
+                && a_max_curr <= problem.constraints.amax_unchecked(idx_s)
+                && a_min_curr - a_max_curr <= EPS_ROUNDING * a_prev.max(a_min_curr)
+                && forward_rows_hold_at_roundoff(a_b, a_prev, a_max_curr, options.lp_feas_tol)
             {
-                // An inversion within the comparison tolerance is a degenerate
-                // interval, not an empty one.
-                let a_degenerate = 0.5 * (a_max_curr + a_min_curr);
-                if verboser.is_enabled(Verbosity::Debug) {
-                    crate::verbosity_log!(
-                        Verbosity::Debug,
-                        "The forward reachable interval at idx_s = {idx_s} is inverted by {:.3e} at scale {:.3e}; treated as the degenerate point a[k] = {a_degenerate}.",
-                        a_min_curr - a_max_curr,
-                        a_prev.abs()
-                    );
-                }
-                a_max_curr = a_degenerate;
-                a_min_curr = a_degenerate;
+                // Keep the checked upper endpoint inside the backward interval.
+                a_min_curr = a_max_curr;
             } else {
-                // `a_prev` is `a_max_curr` of the previous step, hence already
-                // `<= a_max[k - 1]`.  So an empty intersection here can only mean
-                // the backward set is not self-consistent: its own cap at `k - 1`
-                // cannot reach its own cap at `k`.
-                let err = CoppError::Infeasible(
+                return Err(CoppError::Infeasible(
                     "topp2_ra".into(),
-                    format!(
-                        "The reachable set is empty at index {} during the forward pass where a_max = {}, a_min = {}",
-                        idx_s_start + k,
-                        a_max_curr,
-                        a_min_curr
+                    crate::diag::copp_diag!(
+                        format!(
+                            "No feasible profile could be computed at station index {}.",
+                            idx_s_start + k
+                        ),
+                        format!(
+                            "The reachable set is empty at index {} during the forward pass where a_max = {}, a_min = {}",
+                            idx_s_start + k,
+                            a_max_curr,
+                            a_min_curr
+                        ),
                     ),
-                );
-                if verboser.is_enabled(Verbosity::Debug) {
-                    crate::verbosity_log!(Verbosity::Debug, "{err:?}");
-                } else if verboser.is_enabled(Verbosity::Summary) {
-                    crate::verbosity_log!(
-                        Verbosity::Summary,
-                        "topp2_ra: the forward pass failed at index {idx_s} due to infeasibility."
-                    );
-                }
-                return Err(err);
+                ));
             }
         }
 
         if a_max_curr.is_infinite() {
-            let err = CoppError::Unbounded(
+            return Err(CoppError::Unbounded(
                 "topp2_ra".into(),
-                format!(
-                    "The reachable set is unbounded at index {} during the forward pass where a_max = {}",
-                    idx_s_start + k,
-                    a_max_curr
+                crate::diag::copp_diag!(
+                    format!("The profile is unbounded at station index {}.", idx_s_start + k),
+                    format!(
+                        "The reachable set is unbounded at index {} during the forward pass where a_max = {}",
+                        idx_s_start + k,
+                        a_max_curr
+                    ),
                 ),
-            );
-            if verboser.is_enabled(Verbosity::Debug) {
-                crate::verbosity_log!(Verbosity::Debug, "{err:?}");
-            } else if verboser.is_enabled(Verbosity::Summary) {
-                crate::verbosity_log!(
-                    Verbosity::Summary,
-                    "topp2_ra: the forward pass failed at index {idx_s} due to unboundedness."
-                );
-            }
-            return Err(err);
+            ));
         }
 
         if verboser.is_enabled(Verbosity::Debug)
@@ -461,7 +541,7 @@ fn topp2_ra_core(
                 ApproxOrdering::Equal
             )
         {
-            crate::verbosity_log!(
+            crate::diag::copp_log!(
                 Verbosity::Debug,
                 "The one-step forward reachable set at k = {k} (idx_s = {idx_s}) is degenerate since a_max and a_min are approximately equal at {}.",
                 0.5 * (a_max_curr + a_min_curr)
@@ -472,22 +552,14 @@ fn topp2_ra_core(
         *a_curr = a_prev;
 
         if verboser.is_enabled(Verbosity::Trace) {
-            crate::verbosity_log!(
+            crate::diag::copp_log!(
                 Verbosity::Trace,
                 "\t\tSelected maximal feasible state: a[k] = {a_prev}."
             );
         }
     }
 
-    if verboser.is_enabled(Verbosity::Summary) {
-        crate::verbosity_log!(
-            Verbosity::Summary,
-            "topp2_ra: total elapsed time = {}.\n",
-            format_duration_human(verboser.elapsed())
-        );
-    }
-
-    Ok(a)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -499,16 +571,70 @@ mod tests {
         Topp2ProblemBuilder, a_to_b_topp2, s_to_t_topp2, t_to_s_topp2,
     };
     use crate::copp::copp2::stable::reach_set2::ReachSet2OptionsBuilder;
-    use crate::path::{
-        Path, SplineConfig, add_symmetric_axial_limits_for_test, lissajous_path_for_test,
-    };
-    use crate::robot::robot_core::Robot;
+    use crate::math::numerical::lp_1d;
+    use crate::path::{Path, SplineConfig, lissajous_path_for_test, symmetric_limits_for_test};
+    use crate::robot::test_models::config_rows;
     use nalgebra::DMatrix;
     use std::time::{Duration, Instant};
 
     #[test]
+    fn test_forward_pass_ignores_row_that_cannot_resolve_a_curr() {
+        let options = ReachSet2OptionsBuilder::new().build().unwrap();
+        let rows = [
+            // Genuine bound: a_curr <= 1.0 + 0.0 * a_prev
+            (1.0, 0.0, 1.0),
+            // Cancellation-dominated row: 1e-17 * a_curr + a_prev <= 1.0 + 1e-17
+            // With 1-ULP noise a_prev = 1.0 - 2*eps or 1.0 + 2*eps, raw division
+            // by 1e-17 swings wildly; the 2D recovery certifies a_curr = 1.0.
+            (1e-17, 1.0, 1.0),
+        ];
+        let a_prev = 1.0;
+        let ((raw_max, _), raw_valid, rounding_dominated) = forward_step_interval(&rows, a_prev);
+        assert!(raw_valid);
+        assert!(rounding_dominated);
+        assert!(raw_max < 1e-10);
+        let recovered = recover_forward_intersection(
+            &rows,
+            a_prev,
+            (0.0, 1.0),
+            (0.0, 1.0),
+            2.0,
+            2.0,
+            &options,
+        );
+        let (a_rec, _, _) = recovered.expect("near-cancellation row should recover a_curr = 1.0");
+        assert!(a_rec > 0.99, "expected a_rec > 0.99, got {a_rec}");
+    }
+
+    #[test]
     fn test_topp2_ra() -> Result<(), CoppError> {
         run_test_topp2_ra_repeated(1, false)
+    }
+
+    // First-order rows must be positive, so only a substitute can put an
+    // interior stop into the rows; the builder must reject two in a row.
+    #[test]
+    fn test_builder_rejects_consecutive_zero_amax() -> Result<(), CoppError> {
+        let n = 21;
+        let s: Vec<f64> = (0..n).map(|k| k as f64 / (n - 1) as f64).collect();
+        let mut constraints = Constraints::with_capacity(n).unwrap();
+        constraints
+            .with_s(s.as_slice())?
+            .with_constraint_1order(vec![4.0; n].as_slice(), 0)?;
+        assert!(
+            Topp2ProblemBuilder::new(&constraints, (0, n - 1), (0.0, 0.0))
+                .build()
+                .is_ok()
+        );
+        let mut amax = vec![4.0; n];
+        amax[10] = 0.0;
+        amax[11] = 0.0;
+        constraints.amax_substitute(&amax, 0)?;
+        assert!(matches!(
+            Topp2ProblemBuilder::new(&constraints, (0, n - 1), (0.0, 0.0)).build(),
+            Err(CoppError::InvalidInput(..))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -595,7 +721,7 @@ mod tests {
         ds: f64,
         path_cap: f64,
     ) -> Constraints {
-        let mut constraints = Constraints::with_capacity(1, 3);
+        let mut constraints = Constraints::with_capacity(3).unwrap();
         constraints.with_s(&[0.0, ds, 2.0 * ds][..]).unwrap();
         constraints
             .with_constraint_1order(&[path_cap, path_cap, path_cap][..], 0)
@@ -656,8 +782,6 @@ mod tests {
             [2, 0, 1],
             [2, 1, 0],
         ];
-        let mut midpoint_cases = 0usize;
-        let mut masked_nan_cases = 0usize;
         let mut total_cases = 0usize;
 
         for &(path_cap, a_prev, tiny_upper_offset) in &base_cases {
@@ -674,7 +798,7 @@ mod tests {
                         let tiny_row = (tiny, coef_prev, row_rhs);
                         let actual_tiny = first_edge_row_after_round_trip(tiny_row, ds);
                         let actual_tiny_upper =
-                            (actual_tiny.2 - actual_tiny.1 * a_prev) / actual_tiny.0;
+                            (-actual_tiny.1).madd(a_prev, actual_tiny.2) / actual_tiny.0;
 
                         assert!(
                             actual_tiny_upper.is_finite()
@@ -705,45 +829,16 @@ mod tests {
                                 )
                                 .build()
                                 .unwrap();
-                                let reach = reach_set2_backward(&problem, &options).unwrap();
                                 let mut actual_rows = Vec::new();
                                 constraints.fill_acc_topp2::<true>(&mut actual_rows, 0);
-                                let lp_tol = LpToleranceOptions::with_feas_tol(epsilon);
-                                let reduced_rows =
-                                    || actual_rows.iter().map(|&(c, d, rhs)| (c, rhs - d * a_prev));
-                                let (raw_max, raw_min) = lp_1d::<false>(reduced_rows(), &lp_tol);
+                                let reduced_rows = actual_rows
+                                    .iter()
+                                    .map(|&(c, d, rhs)| (c, (-d).madd(a_prev, rhs)));
+                                let (raw_max, raw_min) = lp_1d::<false>(reduced_rows);
                                 assert!(
                                     raw_max < raw_min,
                                     "generated interval is not inverted: cap={path_cap:e}, prev={a_prev:e}, ds_exp={ds_exponent}, row_scale_exp={row_scale_exponent}, cond_exp={condition_exponent}, gap_factor={gap_factor}, perm={permutation_id}, raw=[{raw_min:e},{raw_max:e}]"
                                 );
-
-                                // Recreate the previous forward control flow.  For a
-                                // sub-tolerance gap it folds the exact inversion to a
-                                // midpoint; otherwise it returns NaNs, which f64
-                                // clipping silently replaces by the backward interval.
-                                let (legacy_max, legacy_min) =
-                                    lp_1d::<true>(reduced_rows(), &lp_tol);
-                                let legacy_choice = legacy_max.min(reach.a_max[1]);
-                                let legacy_lower = legacy_min.max(reach.a_min[1]);
-                                assert!(
-                                    legacy_choice >= legacy_lower,
-                                    "legacy fixture did not survive clipping: cap={path_cap:e}, prev={a_prev:e}, ds_exp={ds_exponent}, row_scale_exp={row_scale_exponent}, cond_exp={condition_exponent}, gap_factor={gap_factor}, perm={permutation_id}"
-                                );
-                                if legacy_max.is_nan() && legacy_min.is_nan() {
-                                    masked_nan_cases += 1;
-                                    let gross_residual = legacy_choice + a_prev - path_cap;
-                                    assert!(
-                                        gross_residual > 0.5 * a_prev,
-                                        "legacy NaN masking was not grossly infeasible: residual={gross_residual:e}"
-                                    );
-                                } else {
-                                    midpoint_cases += 1;
-                                    assert_eq!(legacy_max, legacy_min);
-                                    assert!(
-                                        robust_upper - legacy_choice > 0.5 * tiny_upper_offset,
-                                        "legacy midpoint was not observably suboptimal: legacy={legacy_choice:e}, robust_upper={robust_upper:e}"
-                                    );
-                                }
 
                                 let profile = topp2_ra(&problem, &options).unwrap_or_else(|error| {
                                     panic!(
@@ -797,8 +892,6 @@ mod tests {
         }
 
         assert_eq!(total_cases, 2592);
-        assert_eq!(midpoint_cases, 1296);
-        assert_eq!(masked_nan_cases, 1296);
     }
 
     #[test]
@@ -821,14 +914,15 @@ mod tests {
         let path = Path::from_waypoints_interpolating(&waypoints, SplineConfig::default())?;
         let s = DMatrix::<f64>::from_fn(1, n, |_, j| j as f64 / (n - 1) as f64);
 
-        let mut robot = Robot::with_capacity(dim, n);
-        robot
-            .with_s(&s.as_view())?
-            .with_q_from_path_2nd(&path, 0, n)?
-            .with_q_from_path_3rd(&path, 0, n)?;
-        add_symmetric_axial_limits_for_test(&mut robot, 10.0, 50.0, Some(1000.0))?;
+        let robot = crate::robot::Robot::new(dim)?;
+        let instance = robot.track(robot.config(), path, s.as_slice())?;
+        let constraints = config_rows(
+            &instance,
+            symmetric_limits_for_test(10.0, 50.0, Some(1000.0)),
+        )?;
 
-        let topp2_problem = Topp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0)).build()?;
+        let topp2_problem =
+            Topp2ProblemBuilder::new((&instance, &constraints), (0, n - 1), (0.0, 0.0)).build()?;
         let options = ReachSet2OptionsBuilder::new().build()?;
         let a_profile = topp2_ra(&topp2_problem, &options)?;
 
@@ -840,7 +934,7 @@ mod tests {
             InterpolationMode::UniformTimeGrid(0.0, 1e-3, true),
         )?;
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             Verbosity::Summary,
             "TOPP2-RA Rust bindings parity test: t_final={:.17}, s_t.len={}",
             t_final,
@@ -850,8 +944,6 @@ mod tests {
         Ok(())
     }
 
-    /// Conditions: release, --include-ignored, CPU = Intel(R) Core(TM) Ultra 9 285K.
-    /// Average over 10000 experiments: tc_topp2_ra = 0.286978 ms, tc_interpolation = 0.002001 ms, t_final = 6.168578
     #[test]
     #[ignore = "slow"]
     fn test_topp2_ra_robust() -> Result<(), CoppError> {
@@ -873,19 +965,19 @@ mod tests {
         for i_exp in 0..n_exp {
             let dim = 7;
             let n: usize = 1000;
-            let mut robot = Robot::with_capacity(dim, n);
+            let robot = crate::robot::Robot::new(dim)?;
 
             let mut rng = rand::rng();
             let (s, path, _, _) = lissajous_path_for_test(dim, n, &mut rng).map_err(|e| {
                 CoppError::InvalidInput("lissajous_path_for_test".into(), e.to_string())
             })?;
-            robot
-                .with_s(&s.as_view())?
-                .with_q_from_path_2nd(&path, 0, n)?;
-            add_symmetric_axial_limits_for_test(&mut robot, 1.0, 1.0, None)?;
+            let instance = robot.track(robot.config(), path, s.as_slice())?;
+            let constraints = config_rows(&instance, symmetric_limits_for_test(1.0, 1.0, None))?;
 
             let start = Instant::now();
-            let topp2_problem = Topp2ProblemBuilder::new(&robot, (0, n - 1), (0.0, 0.0)).build()?;
+            let topp2_problem =
+                Topp2ProblemBuilder::new((&instance, &constraints), (0, n - 1), (0.0, 0.0))
+                    .build()?;
             let a_profile = topp2_ra(&topp2_problem, &options)?;
             let tc_topp2_ra = start.elapsed();
 
@@ -920,7 +1012,7 @@ mod tests {
             t_final_sum += t_final;
 
             if flag_print_step && ((i_exp + 1) % 100 == 0) {
-                crate::verbosity_log!(
+                crate::diag::copp_log!(
                     Verbosity::Summary,
                     "Exp #{}: tc_topp2_ra = {:.4} ms, tc_interpolation = {:.4} ms, t_final = {:.4} s, s_t.len() = {}",
                     i_exp + 1,
@@ -932,7 +1024,7 @@ mod tests {
             }
         }
 
-        crate::verbosity_log!(
+        crate::diag::copp_log!(
             Verbosity::Summary,
             "Average over {} experiments: tc_topp2_ra = {:.6} ms, tc_interpolation = {:.6} ms, t_final = {:.6}",
             n_exp,

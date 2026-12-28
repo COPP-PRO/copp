@@ -2,10 +2,11 @@ function objective = thermal_energy(weight, normalize)
 %THERMAL_ENERGY Construct a thermal-energy objective descriptor.
 %
 % OBJ = copp.objective.thermal_energy(WEIGHT, NORMALIZE) returns a torque
-% energy style objective. NORMALIZE is a per-axis nonnegative vector with
-% length dim=robot.dim; it may be 1-by-dim or dim-by-1 and is stored as a
-% dim-by-1 double column. If no inverse-dynamics callback is installed on the
-% Robot, the native solver uses point dynamics tau = ddq.
+% energy style objective. NORMALIZE is a per-joint nonnegative vector with
+% one entry per torque row. A row or column vector is stored as a double
+% column. COPP2 and COPP3 problems accept torque_coefficients from a
+% copp.TorqueCoefficients. Otherwise supply a copp.PathInstance
+% with inverse dynamics. SCP always requires the latter for this objective.
 arguments
     weight (1,1) double {mustBeReal, mustBeFinite, mustBeNonnegative}
     normalize {mustBeNumeric, mustBeReal, mustBeFinite, mustBeNonnegative}

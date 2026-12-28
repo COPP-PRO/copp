@@ -10,7 +10,7 @@
 //! are intended to be run explicitly in release mode. Keeping those workloads
 //! ignored prevents ordinary test runs from becoming performance campaigns.
 
-/// Deterministic path families shared by integration tests and the plotting example.
+/// Deterministic path families for smoothing regressions.
 pub(crate) mod cases {
     use nalgebra::DMatrix;
 
@@ -413,11 +413,13 @@ mod tests {
                 .map(|i| (i as f64 / (n - 1) as f64).powf(1.5))
                 .collect();
             let stationary = DMatrix::from_element(7, n, 3.25);
-            let path =
-                Path::from_waypoints_fitting(&stationary, SmoothingConfig::default()).unwrap();
-            assert_eq!(path.smoothing_report().unwrap().segments, 1);
-            let out = path.evaluate_up_to_3rd(&[0., 0.123, 0.73, 1.]).unwrap();
-            assert!(out.q.iter().all(|v| (v - 3.25).abs() < 1e-12));
+            let err = Path::from_waypoints_fitting(&stationary, SmoothingConfig::default())
+                .err()
+                .expect("consecutive duplicate waypoints must be rejected");
+            assert!(
+                matches!(err, copp::diag::PathError::DuplicateWaypoint { index: 0 }),
+                "unexpected error: {err}"
+            );
             let p = DMatrix::from_fn(3, n, |a, i| {
                 if a == 0 {
                     s[i]
@@ -444,6 +446,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn duplicate_waypoints_are_rejected_while_reversals_are_preserved() {
+        let dup = DMatrix::from_row_slice(2, 4, &[0.0, 1.0, 1.0, 2.0, 0.0, 0.5, 0.5, 0.0]);
+        let fit_err = Path::from_waypoints_fitting(&dup, SmoothingConfig::default())
+            .err()
+            .expect("fitting must reject consecutive duplicate waypoints");
+        assert!(
+            matches!(fit_err, copp::diag::PathError::DuplicateWaypoint { index: 1 }),
+            "unexpected fit error: {fit_err}"
+        );
+        let interp_err = Path::from_waypoints_interpolating(&dup, SplineConfig::default())
+            .err()
+            .expect("interpolating must reject consecutive duplicate waypoints");
+        assert!(
+            matches!(interp_err, copp::diag::PathError::DuplicateWaypoint { index: 1 }),
+            "unexpected interp error: {interp_err}"
+        );
+
+        let reversal = DMatrix::from_row_slice(2, 3, &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let path = Path::from_waypoints_fitting(&reversal, SmoothingConfig::default()).unwrap();
+        assert!(path.smoothing_report().unwrap().segments > 1);
+        let mid = path.evaluate_q(&[0.5]).unwrap();
+        assert!(
+            (mid.q[(0, 0)] - 1.0).abs() <= 1e-3,
+            "reversal apex should be preserved within tolerance, got {}",
+            mid.q[(0, 0)]
+        );
     }
 
     #[test]

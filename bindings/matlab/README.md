@@ -1,7 +1,7 @@
 # COPP MATLAB Bindings
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/TOPP-THU/copp/blob/main/LICENSE) [![Website](https://img.shields.io/badge/website-copp.pro-2ff0d8)](https://copp.pro/) [![Docs](https://img.shields.io/badge/docs-docs.copp.pro-1f6feb)](https://docs.copp.pro/) [![Crates.io](https://img.shields.io/crates/v/copp.svg?color=b7410e)](https://crates.io/crates/copp) [![PyPI](https://img.shields.io/pypi/v/copp-py.svg?color=3A6DA8)](https://pypi.org/project/copp-py/)
-[![Rust](https://img.shields.io/badge/Rust-native-b7410e)](https://docs.rs/copp/latest/copp/) [![C](https://img.shields.io/badge/C-ABI-a8b9cc)](https://github.com/TOPP-THU/copp/blob/main/bindings/c/README.md) [![Python](https://img.shields.io/badge/Python-bindings-ffd43b)](https://github.com/TOPP-THU/copp/blob/main/bindings/python/README.md) [![C++](https://img.shields.io/badge/C%2B%2B-bindings-00599c)](https://github.com/TOPP-THU/copp/blob/main/bindings/cpp/README.md) [![MATLAB](https://img.shields.io/badge/MATLAB-toolbox-e16737)](https://www.mathworks.com/matlabcentral/fileexchange/184715-copp-convex-objective-path-parameterization)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/COPP-PRO/copp/blob/main/LICENSE) [![Website](https://img.shields.io/badge/website-copp.pro-2ff0d8)](https://copp.pro/) [![Docs](https://img.shields.io/badge/docs-docs.copp.pro-1f6feb)](https://docs.copp.pro/) [![Crates.io](https://img.shields.io/crates/v/copp.svg?color=b7410e)](https://crates.io/crates/copp) [![PyPI](https://img.shields.io/pypi/v/copp-py.svg?color=3A6DA8)](https://pypi.org/project/copp-py/)
+[![Rust](https://img.shields.io/badge/Rust-native-b7410e)](https://docs.rs/copp/latest/copp/) [![C](https://img.shields.io/badge/C-ABI-a8b9cc)](https://github.com/COPP-PRO/copp/blob/main/bindings/c/README.md) [![Python](https://img.shields.io/badge/Python-bindings-ffd43b)](https://github.com/COPP-PRO/copp/blob/main/bindings/python/README.md) [![C++](https://img.shields.io/badge/C%2B%2B-bindings-00599c)](https://github.com/COPP-PRO/copp/blob/main/bindings/cpp/README.md) [![MATLAB](https://img.shields.io/badge/MATLAB-toolbox-e16737)](https://www.mathworks.com/matlabcentral/fileexchange/184715-copp-convex-objective-path-parameterization)
 
 ## <font color="#C00000">C</font>onvex-<font color="#C00000">O</font>bjective <font color="#C00000">P</font>ath <font color="#C00000">P</font>arameterization
 
@@ -45,7 +45,7 @@ The MATLAB binding follows a small set of rules:
 - make the directory that contains `+copp` visible to MATLAB (the prebuilt toolbox does this for you; from a clone, `addpath` that directory);
 - call public APIs through `copp.*`;
 - use `double` inputs for predictable behavior and fewer conversions;
-- pass path and robot sample matrices as `dim x N`, with one station/query sample per column;
+- pass path sample matrices as `dim x N`, with one station/query sample per column;
 - use 1-based public station indices in MATLAB;
 - use solver-specific `Problem` and `Options` classes for readability;
 - use `copp.interpolation` for profile-to-time conversion helpers.
@@ -73,7 +73,7 @@ This section focuses on open-source algorithms. If you need the best possible pe
 
 ### Benchmark
 
-The tests are provided in [test_random_spline.rs](https://github.com/TOPP-THU/copp/blob/main/tests/test_random_spline.rs). Condition: 
+The tests are provided in [test_random_spline.rs](https://github.com/COPP-PRO/copp/blob/main/tests/test_random_spline.rs). Condition: 
 
 + `release, --include-ignored`
 + CPU: Intel(R) Core(TM) Ultra 9 285K.
@@ -158,16 +158,17 @@ For other use cases, please cite:
 | --- | --- |
 | Core utilities | `copp.version`, `copp.diag.CoppError`, `copp.diag.last_error`, `copp.diag.Verbosity` |
 | Path | `copp.Path`, waypoint paths, evaluator paths, symbolic/CasADi/Jet3 parametric paths, derivative evaluation |
-| Robot | `copp.Robot`, station grids, sampled path derivatives, velocity/acceleration/jerk/torque limits, raw constraints, inverse-dynamics callbacks |
+| Robot | `copp.Robot`, `copp.LimitSet`, `copp.PathInstance`, `copp.Constraints`, velocity/acceleration/jerk/torque limits, raw constraints, inverse-dynamics callbacks |
 | TOPP2 | `copp.solver.topp2_ra.solve`, `copp.solver.reach_set2.backward`, `bidirectional` |
 | COPP2 | `copp.solver.copp2_socp.solve`, `solve_expert` |
 | TOPP3 | `copp.solver.topp3_lp.solve`, `copp.solver.topp3_socp.solve`, expert variants |
 | COPP3 | `copp.solver.copp3_socp.solve`, `solve_expert` |
+| SCP | `copp.solver.scp.ScpSolver` for TOPP3 and COPP3 |
 | Clarabel | `copp.clarabel.Options`, `Settings`, `DirectSolveMethod`, solver-local Clarabel aliases |
 | Objectives | `copp.objective.time`, `linear`, `thermal_energy`, `total_variation_torque` |
 | Interpolation | `s_to_t_topp2`, `t_to_s_topp2`, explicit uniform/sample variants, TOPP3 counterparts, `Profile3rd` |
 
-Runnable examples are in [examples](examples/) and ship with the toolbox. Targeted tests are in [tests](https://github.com/TOPP-THU/copp/tree/main/bindings/matlab/tests) in the source repository; the prebuilt toolbox does not include them.
+Runnable examples are in [examples](examples/) and ship with the toolbox. Targeted tests are in [tests](https://github.com/COPP-PRO/copp/tree/main/bindings/matlab/tests) in the source repository; the prebuilt toolbox does not include them.
 
 ## Quick Start
 
@@ -176,30 +177,50 @@ Runnable examples are in [examples](examples/) and ship with the toolbox. Target
 + **Inputs**
     + path grid: prepare a strictly increasing station grid $0=s_0<s_1<\dots<s_{n-1}=s_\text{f}$;
     + path data: provide path derivatives through `copp.Path` evaluators or sampled matrices. 2nd-order problems use $\boldsymbol{q}$, $\frac{\mathrm{d}\boldsymbol{q}}{\mathrm{d}s}$, and $\frac{\mathrm{d}^2\boldsymbol{q}}{\mathrm{d}s^2}$; 3rd-order problems additionally use $\frac{\mathrm{d}^3\boldsymbol{q}}{\mathrm{d}s^3}$;
-    + robot and constraints: create a `copp.Robot`, attach the station grid with `append_s`, then fill path data with `set_q_from_path_2nd` or `set_q_from_path_3rd`. Standard constraint APIs include `add_velocity_limits`, `add_acceleration_limits`, `add_torque_limits`, and `add_jerk_limits` for 3rd-order problems. Asymmetric and station-dependent limits are supported;
-    + objective: TOPP solvers use traversal time as the objective. COPP solvers take a list of built-in objective terms, such as `copp.objective.time`, `copp.objective.thermal_energy`, `copp.objective.total_variation_torque`, and `copp.objective.linear`.
+    + robot and constraints: create a `copp.Robot`, collect limits in a `copp.LimitSet` with `add_kinematic` (velocity, acceleration, and jerk for 3rd-order problems) and `add_dynamic` (torque, which needs `InverseDynamics`, for example `copp.PointMass(dim)`), track the path on the station grid with `robot.track(...)`, and turn the limits into `copp.Constraints` with `instance.generate_constraints(limits)`. Asymmetric and station-dependent limits are supported;
+    + objective: TOPP solvers use traversal time as the objective. COPP solvers take a list of built-in objective terms, such as `copp.objective.time`, `copp.objective.thermal_energy`, `copp.objective.total_variation_torque`, and `copp.objective.linear`. `thermal_energy` and `total_variation_torque` use joint torques, so the robot needs `InverseDynamics` (for example `copp.PointMass(dim)` for `tau = ddq`), or the problem needs explicit `torque_coefficients`.
 + **Problem construction**
     + 2nd-order: build a `copp.solver.topp2_ra.Problem` or `copp.solver.copp2_socp.Problem`;
-    + 3rd-order: first prepare a feasible linearization profile `a_linearization`, commonly from `copp.solver.topp2_ra.solve`. Optionally tighten the first-order upper bound with `robot.add_raw_constraint_1st(...)`. Then pass the profile to `copp.solver.topp3_lp.Problem`, `copp.solver.topp3_socp.Problem`, or `copp.solver.copp3_socp.Problem`; the shared descriptor `copp.solver.topp3.Problem` is accepted by both TOPP3 solvers.
+    + 3rd-order: the recommended way is `copp.solver.scp.ScpSolver`, which starts from a TOPP2-RA profile. To build a problem by hand, first prepare a feasible linearization profile `a_linearization`, commonly from `copp.solver.topp2_ra.solve`. Optionally pass the same profile as `amax_substitute` to tighten the first-order upper bound. Then pass the profile to `copp.solver.topp3_lp.Problem`, `copp.solver.topp3_socp.Problem`, or `copp.solver.copp3_socp.Problem`; the shared descriptor `copp.solver.topp3.Problem` is accepted by both TOPP3 solvers.
 + **Solving**
     + choose the solver namespace according to the problem class and algorithm, for example `copp.solver.topp2_ra`, `copp.solver.copp2_socp`, `copp.solver.topp3_lp`, `copp.solver.topp3_socp`, or `copp.solver.copp3_socp`;
     + build solver options with the corresponding `Options` class, then call the namespace's `solve` function.
 + **Outputs and post-processing**
     + 2nd-order solvers return an `a` profile, where $a(s)=\dot{s}^2$;
-    + 3rd-order solvers return a `copp.Profile3rd`, containing `a`, `b`, and stationary-boundary metadata;
-    + convert path-domain profiles to timing data with `copp.interpolation.s_to_t_topp2` or `s_to_t_topp3`. For a `copp.Profile3rd`, pass `profile.a` and `profile.b`;
+    + 3rd-order solvers return a `copp.Profile3rd`, containing `a`, `b`, and stationary-boundary metadata. The methods of `copp.solver.scp.ScpSolver` return a `copp.solver.scp.ScpResult`, whose `profile` property holds this profile;
+    + convert path-domain profiles to timing data with `copp.interpolation.s_to_t_topp2(s, a)` or `copp.interpolation.s_to_t_topp3(s, profile)`. Pass the complete `copp.Profile3rd` object for third order;
     + convert timing data to sampled inverse parameterization `s(t)` with `copp.interpolation.t_to_s_topp2` or `t_to_s_topp3`;
     + evaluate the original path at `s(t)` to generate position, velocity, and acceleration references for downstream controllers.
 
-For second-order problems, solver output is usually an `N x 1` profile `a`. For third-order problems, solver output is a `copp.Profile3rd` object containing `a`, `b`, and stationary-boundary metadata.
+For second-order problems, solver output is usually an `N x 1` profile `a`. For third-order problems, solver output is a `copp.Profile3rd` object containing `a`, `b`, and stationary-boundary metadata; with `ScpSolver`, read it from `result.profile`.
+
+### Straight paths
+
+Use `copp.Path.from_line_segment(start, finish)` for one straight path.
+For a polyline, each column is a waypoint. The returned paths use consecutive
+arc-length intervals. Solve each leg on its own interval, from rest to rest, so
+that corners and reversals stay exact.
+
+```matlab
+paths = copp.Path.from_polyline_legs([0 1 1; 0 0 1]);
+```
+
+### Torque coefficients
+
+For a COPP2-SOCP or COPP3-SOCP problem, pass `torque_coefficients=coeffs`
+to the problem constructor to reuse `coeffs = instance.torque_coefficients()`
+with the constraint rows. To supply your own coefficients, use
+`copp.TorqueCoefficients(first, a, b, g)` with a one-based first station
+and one column per station in each matrix. The SCP solver obtains coefficients
+from the path instance.
 
 ### Installation
 
 COPP for MATLAB reaches you in one of three forms. The rest of this document uses these three names, and any instruction that is not valid for all three says which form it belongs to.
 
-- **Installed toolbox** — the prebuilt `copp-matlab.mltbx`, installed from [File Exchange](https://www.mathworks.com/matlabcentral/fileexchange/184715-copp-convex-objective-path-parameterization), from the [COPP GitHub Releases page](https://github.com/TOPP-THU/copp/releases), or by `install_copp`. Installation manages the MATLAB path for you, so never `addpath` anything for it. It contains `+copp/` and `examples/`; it does not contain the tests, the documentation sources, `build.m`, or `install_copp.m`.
-- **Source clone** — a clone of <https://github.com/TOPP-THU/copp>, where the MATLAB binding is the `bindings/matlab` directory. This is the only form that can build the MEX gateway.
-- **File Exchange mirror** — a clone of <https://github.com/TOPP-THU/copp-matlab>, a read-only republication of `bindings/matlab` at that repository's root, so there is no `bindings/` level. It deliberately ships **no MEX gateway, no gateway sources, and no build script**, so nothing in it can run on its own: adding the clone to the MATLAB path only yields `Unrecognized function or variable 'copp.internal.copp_mex'`. Read the sources there, and install the prebuilt toolbox to run anything — that repository's Releases page carries the same `.mltbx`.
+- **Installed toolbox** — the prebuilt `copp-matlab.mltbx`, installed from [File Exchange](https://www.mathworks.com/matlabcentral/fileexchange/184715-copp-convex-objective-path-parameterization), from the [COPP GitHub Releases page](https://github.com/COPP-PRO/copp/releases), or by `install_copp`. Installation manages the MATLAB path for you, so never `addpath` anything for it. It contains `+copp/` and `examples/`; it does not contain the tests, the documentation sources, `build.m`, or `install_copp.m`.
+- **Source clone** — a clone of <https://github.com/COPP-PRO/copp>, where the MATLAB binding is the `bindings/matlab` directory. This is the only form that can build the MEX gateway.
+- **File Exchange mirror** — a clone of <https://github.com/COPP-PRO/copp-matlab>, a read-only republication of `bindings/matlab` at that repository's root, so there is no `bindings/` level. It deliberately ships **no MEX gateway, no gateway sources, and no build script**, so nothing in it can run on its own: adding the clone to the MATLAB path only yields `Unrecognized function or variable 'copp.internal.copp_mex'`. Read the sources there, and install the prebuilt toolbox to run anything — that repository's Releases page carries the same `.mltbx`.
 
 Throughout this document, **the binding directory** means the directory that contains `+copp`: the installed toolbox root, `bindings/matlab` in a source clone, or the repository root in the mirror. Once MATLAB can find COPP, that directory is `fileparts(fileparts(which("copp.version")))`.
 
@@ -207,7 +228,7 @@ One toolbox covers every supported platform. The `.mltbx` ships the MEX gateway 
 
 ### Prerequisites
 
-For the prebuilt toolbox, you need MATLAB R2024b or newer on one of the supported platforms: Windows x86-64, Linux x86-64, macOS arm64, or macOS x86-64.
+For the prebuilt toolbox, you need MATLAB R2024a or newer on one of the supported platforms: Windows x86-64, Linux x86-64, macOS arm64, or macOS x86-64. On Linux, if the `libstdc++.so.6` bundled with MATLAB shadows the newer system one that the MEX gateway needs, start MATLAB with `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6 matlab`.
 
 For a source build, you also need:
 
@@ -228,7 +249,7 @@ The shortest route is MATLAB's own Add-On Explorer: open the [File Exchange page
 To install from a GitHub Release instead, download `copp-matlab.mltbx` from:
 
 ```text
-https://github.com/TOPP-THU/copp/releases
+https://github.com/COPP-PRO/copp/releases
 ```
 
 Then install it and verify the package. Run this from the folder your browser saved the file in, or pass the full path to the `.mltbx`:
@@ -238,13 +259,13 @@ matlab.addons.toolbox.installToolbox("copp-matlab.mltbx", true)
 copp.version()
 ```
 
-`install_copp.m` automates the same steps and resolves the newest release on its own. It is not part of the installed toolbox: download the single file <https://raw.githubusercontent.com/TOPP-THU/copp/main/bindings/matlab/install_copp.m> (in the File Exchange mirror it sits at the repository root), then `cd` in MATLAB to the folder you saved it in — a folder that does not itself contain a `+copp` — and run:
+`install_copp.m` automates the same steps and resolves the newest release on its own. It is not part of the installed toolbox: download the single file <https://raw.githubusercontent.com/COPP-PRO/copp/main/bindings/matlab/install_copp.m> (in the File Exchange mirror it sits at the repository root), then `cd` in MATLAB to the folder you saved it in — a folder that does not itself contain a `+copp` — and run:
 
 ```matlab
 install_copp()
 ```
 
-Every release publishes the toolbox twice: `copp-matlab.mltbx` always points at the newest release, and `copp-matlab-<tag>.mltbx` is the immutable copy for that tag. Pass `install_copp(Version="v0.2.3")` to pin one.
+Every release publishes the toolbox twice: `copp-matlab.mltbx` always points at the newest release, and `copp-matlab-<tag>.mltbx` is the immutable copy for that tag. Pass `install_copp(Version="v0.3.0")` to pin one.
 
 Do not unpack `.mltbx` files manually. They are MATLAB toolbox installers, and installation manages the MATLAB path automatically.
 
@@ -255,7 +276,7 @@ Use this path when you are developing COPP, using a platform the prebuilt toolbo
 Run these commands in a system terminal, not inside MATLAB. They are the same on Windows PowerShell, Windows Command Prompt, macOS Terminal, and Linux shells:
 
 ```sh
-git clone https://github.com/TOPP-THU/copp.git
+git clone https://github.com/COPP-PRO/copp.git
 cd copp
 cargo build --release --lib --features matlab
 ```
@@ -292,12 +313,12 @@ The examples ship with the installed toolbox and with both repositories. Run the
 
 ```matlab
 coppRoot = fileparts(fileparts(which("copp.version")));   % the binding directory
-run(fullfile(coppRoot, "examples", "topp2_ra.m"))
-run(fullfile(coppRoot, "examples", "copp2_socp.m"))
-run(fullfile(coppRoot, "examples", "topp3_lp.m"))
-run(fullfile(coppRoot, "examples", "topp3_socp.m"))
-run(fullfile(coppRoot, "examples", "copp3_socp.m"))
-run(fullfile(coppRoot, "examples", "reach_set2.m"))
+run(fullfile(coppRoot, "examples", "solvers", "topp2_ra.m"))
+run(fullfile(coppRoot, "examples", "solvers", "copp2_socp.m"))
+run(fullfile(coppRoot, "examples", "solvers", "topp3_lp.m"))
+run(fullfile(coppRoot, "examples", "solvers", "topp3_socp.m"))
+run(fullfile(coppRoot, "examples", "solvers", "copp3_socp.m"))
+run(fullfile(coppRoot, "examples", "solvers", "reach_set2.m"))
 run(fullfile(coppRoot, "examples", "version_demo.m"))
 ```
 
@@ -366,7 +387,7 @@ With the prebuilt toolbox installed, the MATLAB API is available immediately —
 fprintf("COPP version: %s\n", copp.version());
 ```
 
-Complete runnable examples are available in [the examples directory](examples/). A [quick example (2nd-order)](examples/topp2_ra.m) is as follows. It builds a three-axis parametric path, samples second-order path derivatives into a robot, adds symmetric velocity and acceleration limits, solves TOPP2-RA, and converts the result into uniform time samples.
+Complete runnable examples are available in [the examples directory](examples/). A [quick example (2nd-order)](examples/solvers/topp2_ra.m) is as follows. It builds a three-axis parametric path, tracks it on a station grid, adds symmetric velocity and acceleration limits, solves TOPP2-RA, and converts the result into uniform time samples.
 
 ```matlab
 dim = 3;
@@ -385,23 +406,25 @@ path = copp.Path.from_parametric( ...
 path_cleanup = onCleanup(@() path.release());
 
 % 2) Build robot constraints, then apply symmetric velocity and acceleration limits in [-1, 1].
-robot = copp.Robot(dim, Capacity=n);
+robot = copp.Robot(dim);
 robot_cleanup = onCleanup(@() robot.release());
 
-robot.append_s(s);
-robot.set_q_from_path_2nd(path);
+instance = robot.track(robot.config(), path, s);
 
 vel_max = ones(dim, 1);
 vel_min = -vel_max;
 acc_max = ones(dim, 1);
 acc_min = -acc_max;
 
-robot.add_velocity_limits(vel_max, vel_min);
-robot.add_acceleration_limits(acc_max, acc_min);
+limits = copp.LimitSet(robot);
+limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    .with_component_velocity(vel_max, vel_min) ...
+    .with_component_acceleration(acc_max, acc_min));
+constraints = instance.generate_constraints(limits);
 
 % 3) Solve TOPP2-RA with boundary values a(0) = 0 and a(1) = 0.
 problem = copp.solver.topp2_ra.Problem( ...
-    robot, ...
+    {instance, constraints}, ...
     idx_s_interval=[1, n], ...
     a_boundary=[0, 0]);
 options = copp.solver.topp2_ra.Options();
@@ -421,14 +444,14 @@ fprintf("a_profile.len() = %d\n", numel(a_profile));
 fprintf("s(t) samples = %d\n", numel(s_t));
 ```
 
-The same structure extends to COPP2 by replacing the TOPP2 problem with `copp.solver.copp2_socp.Problem` and objective descriptors, and to third-order solvers by using `set_q_from_path_3rd`, jerk constraints, a third-order problem descriptor, and TOPP3 interpolation helpers.
+The same structure extends to COPP2 by replacing the TOPP2 problem with `copp.solver.copp2_socp.Problem` and objective descriptors, and to third-order solvers by adding jerk limits with `with_component_jerk`, a third-order problem descriptor, and TOPP3 interpolation helpers.
 
 ### API for Other languages
 
-- Rust: add the `copp` crate dependency with `copp = "*"`, then refer to [the repository README](https://github.com/TOPP-THU/copp/blob/main/README.md) and <https://docs.rs/copp/latest/copp/>.
-- C: enable the Cargo `c` feature with `cargo build --release --lib --features c`, then refer to [README.md for C](https://github.com/TOPP-THU/copp/blob/main/bindings/c/README.md).
-- Python: Please refer to [README.md for Python](https://github.com/TOPP-THU/copp/blob/main/bindings/python/README.md).
-- C++: Please refer to [README.md for C++](https://github.com/TOPP-THU/copp/blob/main/bindings/cpp/README.md).
+- Rust: add the `copp` crate dependency with `copp = "*"`, then refer to [the repository README](https://github.com/COPP-PRO/copp/blob/main/README.md) and <https://docs.rs/copp/latest/copp/>.
+- C: enable the Cargo `c` feature with `cargo build --release --lib --features c`, then refer to [README.md for C](https://github.com/COPP-PRO/copp/blob/main/bindings/c/README.md).
+- Python: Please refer to [README.md for Python](https://github.com/COPP-PRO/copp/blob/main/bindings/python/README.md).
+- C++: Please refer to [README.md for C++](https://github.com/COPP-PRO/copp/blob/main/bindings/cpp/README.md).
 
 If you have suggestions for these language interfaces, please feel free to [contact us](#contact-us), open an issue, or submit a pull request.
 
@@ -452,7 +475,7 @@ Use `solve` for an accepted profile and `solve_expert` when application code nee
 
 ### `copp.solver.topp3_lp` and `copp.solver.topp3_socp`
 
-TOPP3 is the third-order time-optimal family. It uses the `(a,b)` state and supports jerk-aware constraints. A common pattern is to generate an initial `a` profile with TOPP2-RA, substitute it into third-order constraints when needed, and then solve with LP or SOCP.
+TOPP3 is the third-order time-optimal family. It uses the `(a,b)` state and supports jerk-aware constraints. A common pattern is to generate an initial `a` profile with TOPP2-RA, pass it as `a_linearization` (and, when needed, as `amax_substitute`), and then solve with LP or SOCP. `copp.solver.scp.ScpSolver` does this for you and is the recommended way; it also solves COPP3. Its methods return a `ScpResult`; pass `result.profile` to the interpolation functions.
 
 The shared descriptor `copp.solver.topp3.Problem` is accepted by `topp3_lp` and `topp3_socp`. Solver-specific `Problem` classes are readability facades, not strict namespace gates.
 
@@ -466,11 +489,11 @@ MATLAB uses a consistent shape convention across the binding:
 
 - `dim` is the robot/path dimension;
 - `N` is the number of station or query samples;
-- path and robot matrices `q`, `dq`, `ddq`, and `dddq` are `dim x N`;
+- path matrices `q`, `dq`, `ddq`, and `dddq` are `dim x N`;
 - evaluator callbacks receive `s` as a `1 x N` row vector and return `dim x N` matrices;
 - profile outputs such as `a`, `b`, `t_s`, and `s_t` are `N x 1` double columns;
 - per-axis limit vectors have length `dim`;
-- per-axis station-varying limit matrices are `dim x N`;
+- per-axis station-varying limit matrices are `dim x N`, passed as `copp.Bound.per_station(M)`;
 - raw constraint matrices are `R x N`;
 - public MATLAB station indices are 1-based.
 
@@ -498,7 +521,7 @@ For Clarabel-based solvers, simple solver functions return an accepted profile o
 ## Package Layout
 
 ```text
-Source clone (github.com/TOPP-THU/copp), under bindings/matlab/:
+Source clone (github.com/COPP-PRO/copp), under bindings/matlab/:
 
   README.md                # this document
   build.m                  # build the MEX gateway; static is the default
@@ -508,6 +531,9 @@ Source clone (github.com/TOPP-THU/copp), under bindings/matlab/:
   +copp/
     Path.m
     Robot.m
+    LimitSet.m
+    PathInstance.m
+    Constraints.m
     Profile3rd.m
     +diag/
     +clarabel/
@@ -526,7 +552,7 @@ Source clone (github.com/TOPP-THU/copp), under bindings/matlab/:
     copp_mex.cpp           # single-command-dispatch MEX gateway
 ```
 
-**File Exchange mirror** (github.com/TOPP-THU/copp-matlab): the same contents at the repository root, without `src/`, `build.m`, and without any MEX or native runtime file under `+copp/+internal/`. Nothing in that tree can be run or built as it stands.
+**File Exchange mirror** (github.com/COPP-PRO/copp-matlab): the same contents at the repository root, without `src/`, `build.m`, and without any MEX or native runtime file under `+copp/+internal/`. Nothing in that tree can be run or built as it stands.
 
 **Installed toolbox**: `+copp/` (with the gateway for all four platforms in `+copp/+internal/`), `examples/`, `MATLAB-README.md` (this document, renamed), `CHANGELOG.md`, and `LICENSE`. The tests, the documentation sources, `info.xml`, `build.m`, and `install_copp.m` are not part of it.
 
@@ -581,11 +607,11 @@ The build copies `copp.dll`, `libcopp.so`, or `libcopp.dylib` next to the MEX. L
 
 ### Matrix Shape Errors
 
-Check the matrix orientation before calling into COPP. Robot/path sample matrices are `dim x N`, not `N x dim`.
+Check the matrix orientation before calling into COPP. Path sample matrices are `dim x N`, not `N x dim`.
 
 ```matlab
 assert(size(q, 1) == robot.dim)
-assert(size(q, 2) == robot.len)
+assert(size(q, 2) == numel(s))
 ```
 
 Use column vectors for profile-like data when possible:
@@ -601,7 +627,7 @@ a = a(:);
 
 ### Open-source vs <font color="#C00000">**PRO**</font>
 
-The open-source release and PRO release provide complementary solvers for the above problem classes. Performance evaluations for the open-source methods are documented in the corresponding Rust test/example source files; all methods are summarized below. For challenging trajectory-planning tasks that require both high solution quality and robust numerical behavior, we recommend the PRO solvers. If you are interested in COPP PRO licensing or collaboration, please see [Contact Us](#contact-us).
+The open-source release and PRO release provide complementary solvers for the above problem classes. The benchmarks of the open-source methods can be rerun with [test_random_spline.rs](https://github.com/COPP-PRO/copp/blob/main/tests/test_random_spline.rs); all methods are summarized below. For challenging trajectory-planning tasks that require both high solution quality and robust numerical behavior, we recommend the PRO solvers. If you are interested in COPP PRO licensing or collaboration, please see [Contact Us](#contact-us).
 
 | Problem class | Algorithm  | Availability                         | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------- | ---------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -667,6 +693,6 @@ Project maintainers:
 
 + [Mr. Yunan Wang](https://scholar.google.com/citations?user=RXaTo_kAAAAJ): [wang-yn22@mails.tsinghua.edu.cn](mailto:wang-yn22@mails.tsinghua.edu.cn)
 + [Dr. Suqin He](https://github.com/hsqthu2012): [hsq_thu2012@163.com](mailto:hsq_thu2012@163.com)
-+ [Dr. Shize Lin](https://github.com/thume4zzzz).
++ [Mr. Jun Chen](https://github.com/JCh4205).
 
-Furthermore, we would like to thank [Jizhou Yan](https://github.com/yixing312) for his expertise on Rust and robotics, and to thank [Jun Chen](https://github.com/orgs/TOPP-THU/people/JCh4205) for his contribution to chattering elimination and his expertise on CNC machining.
+Furthermore, we would like to thank [Jizhou Yan](https://github.com/yixing312) for his expertise on Rust and robotics, to thank [Dr. Shize Lin](https://github.com/thume4zzzz) for his expertise on TOPP, and to thank [Daoming Chen](https://github.com/Daoming-Chen) for his contribution to Python bindings.

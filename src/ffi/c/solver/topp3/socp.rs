@@ -4,8 +4,11 @@ use crate::copp::copp3::opt3::topp3_socp::{
     topp3_socp as rust_topp3_socp, topp3_socp_expert_with_info as rust_topp3_socp_expert,
 };
 use crate::ffi::c::core::status::panic_to_status;
+use crate::ffi::c::core::types::checked_out_ptr;
 use crate::ffi::c::solver::copp3::socp::Copp3SocpResult;
-use crate::ffi::c::{CoppClarabelOptions, CoppProfile3rd, CoppStatus, Topp3Problem};
+use crate::ffi::c::{
+    CoppClarabelOptions, CoppProfile3rd, CoppStatus, Topp3Problem,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Solve a TOPP3-SOCP problem.
@@ -31,11 +34,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 /// ```
 ///
 /// # Safety
-/// `problem.robot` must be a non-null mutable handle returned by
-/// `copp_robot_create` and must remain valid for the duration of this call.
-/// The solver builds the internal problem by linearizing third-order constraints,
-/// which mutates the robot's internal constraint cache. `out_profile` must be
-/// valid for one `CoppProfile3rd` write.
+/// `problem.constraints` must be a live handle and `problem.instance` a live
+/// handle or null; they must remain valid for the duration of this call.
+/// The solver builds the internal problem by linearizing the third-order
+/// constraints, without modifying the rows. `out_profile` must be valid for
+/// one `CoppProfile3rd` write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn topp3_socp(
     problem: Topp3Problem,
@@ -43,26 +46,28 @@ pub unsafe extern "C" fn topp3_socp(
     out_profile: *mut CoppProfile3rd,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_profile.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-    // SAFETY: `out_profile` was checked for null above and is expected to be
-    // valid for one write by the C ABI contract.
+    let out_profile = match checked_out_ptr(out_profile) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    // SAFETY: `out_profile` was validated via `checked_out_ptr` above.
     unsafe {
-        out_profile.write(CoppProfile3rd::empty());
+        out_profile.as_ptr().write(CoppProfile3rd::empty());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
-        let options = options.build();
-        // SAFETY: The C ABI contract requires the borrowed robot and
+        let options = options.build()?;
+        // SAFETY: The C ABI contract requires the borrowed rows and
         // linearization slice inside `problem` to be valid for this call.
-        let problem = unsafe { problem.build_rust()? };
-        let profile =
-            rust_topp3_socp(&problem, &options).map_err(|error| CoppStatus::from(&error))?;
+        let profile = unsafe {
+            problem.with_rust_problem(|problem| {
+                rust_topp3_socp(&problem, &options).map_err(|error| CoppStatus::from(&error))
+            })?
+        };
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_profile.write(CoppProfile3rd::from_parts(
+            out_profile.as_ptr().write(CoppProfile3rd::from_parts(
                 profile.a,
                 profile.b,
                 profile.num_stationary,
@@ -80,7 +85,7 @@ pub unsafe extern "C" fn topp3_socp(
 /// This expert entry follows the advanced-diagnostics convention: true
 /// runtime failures still return a non-OK `CoppStatus`, but non-accepted
 /// Clarabel statuses are reported inside `out_result` with
-/// `has_profile == false` and the function returns `COPP_STATUS_OK`.
+/// `has_profile == 0` and the function returns `COPP_STATUS_OK`.
 ///
 /// TOPP3-SOCP has no user-provided COPP objective list, so
 /// `out_result.objective_value` is NaN and `out_result.objective_terms` is an
@@ -101,28 +106,30 @@ pub unsafe extern "C" fn topp3_socp_expert(
     out_result: *mut Copp3SocpResult,
 ) -> CoppStatus {
     crate::ffi::c::core::status::clear_last_error();
-    if out_result.is_null() {
-        return CoppStatus::NullPointer.into_ffi_status();
-    }
-    // SAFETY: `out_result` was checked for null above and is expected to be
-    // valid for one write by the C ABI contract.
+    let out_result = match checked_out_ptr(out_result) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
+    // SAFETY: `out_result` was validated via `checked_out_ptr` above.
     unsafe {
-        out_result.write(Copp3SocpResult::empty());
+        out_result.as_ptr().write(Copp3SocpResult::empty());
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
-        let options = options.build();
-        // SAFETY: The C ABI contract requires the borrowed robot and
+        let options = options.build()?;
+        // SAFETY: The C ABI contract requires the borrowed rows and
         // linearization slice inside `problem` to be valid for this call.
-        let problem = unsafe { problem.build_rust()? };
-        let expert =
-            rust_topp3_socp_expert(&problem, &options).map_err(|error| CoppStatus::from(&error))?;
+        let expert = unsafe {
+            problem.with_rust_problem(|problem| {
+                rust_topp3_socp_expert(&problem, &options).map_err(|error| CoppStatus::from(&error))
+            })?
+        };
         let result =
             Copp3SocpResult::from_solution(expert.result, expert.solution, expert.linsolver, None);
 
         // SAFETY: Same checked output location as above.
         unsafe {
-            out_result.write(result);
+            out_result.as_ptr().write(result);
         }
         Ok(CoppStatus::Ok)
     })) {

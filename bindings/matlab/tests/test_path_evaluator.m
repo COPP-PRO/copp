@@ -101,6 +101,28 @@ classdef test_path_evaluator < matlab.unittest.TestCase
 
             clear cleaner
         end
+
+        function evaluator_error_preserves_matlab_identifier_and_message(testCase)
+            % A MATLAB exception thrown inside a user callback must surface its
+            % original MException identifier and message without Rust panic.
+            path = copp.Path.from_evaluator_2nd( ...
+                @failing_evaluator_2nd, ...
+                dim=2, ...
+                s_range=[0, 1]);
+            cleaner = onCleanup(@() path.release());
+
+            threw = false;
+            try
+                path.evaluate_up_to_2nd([0.0, 0.5]);
+            catch err
+                threw = true;
+                testCase.verifyEqual(string(err.identifier), "test_path_evaluator:CustomFailure");
+                testCase.verifyTrue(contains(string(err.message), "boom from callback"));
+            end
+            testCase.verifyTrue(threw);
+
+            clear cleaner
+        end
     end
 end
 
@@ -119,4 +141,12 @@ q = [s.^3; s.^2 + 1.0];
 dq = [3.0 .* s.^2; 2.0 .* s];
 ddq = [6.0 .* s; 2.0 .* ones(size(s))];
 dddq = [6.0 .* ones(size(s)); zeros(size(s))];
+end
+
+function [q, dq, ddq] = failing_evaluator_2nd(~)
+%FAILING_EVALUATOR_2ND Callback that raises a user MException.
+q = []; %#ok<NASGU>
+dq = []; %#ok<NASGU>
+ddq = []; %#ok<NASGU>
+error('test_path_evaluator:CustomFailure', 'boom from callback');
 end

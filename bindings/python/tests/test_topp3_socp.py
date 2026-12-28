@@ -6,37 +6,43 @@ import copp_py as copp
 
 def _build_topp3_problem(n_samples=7, dim=2):
     s = np.linspace(0.0, 1.0, n_samples, dtype=np.float64)
-    q = np.empty((n_samples, dim), dtype=np.float64)
+    # Derivatives with respect to s, one row per joint and one column per station.
+    q = np.empty((dim, n_samples), dtype=np.float64)
     dq = np.empty_like(q)
     ddq = np.empty_like(q)
     dddq = np.empty_like(q)
 
-    for col in range(dim):
-        scale = float(col + 1)
-        q[:, col] = scale * s
-        dq[:, col] = scale
-        ddq[:, col] = 0.0
-        dddq[:, col] = 0.0
+    for row in range(dim):
+        scale = float(row + 1)
+        q[row] = scale * s
+        dq[row] = scale
+        ddq[row] = 0.0
+        dddq[row] = 0.0
 
-    robot = copp.Robot(dim, capacity=n_samples)
-    robot.append_s(s)
-    robot.set_q(q, dq, ddq, 0, dddq=dddq)
-
+    robot = copp.Robot(dim)
+    instance = robot.track(robot.config(), (q, dq, ddq, dddq), s)
     upper = np.full(dim, 100.0, dtype=np.float64)
     lower = -upper
-    robot.add_velocity_limits(upper, lower, start_idx_s=0)
-    robot.add_acceleration_limits(upper, lower, start_idx_s=0)
-    robot.add_jerk_limits(upper, lower, start_idx_s=0)
+    limits = copp.LimitSet(robot)
+    limits.add_kinematic(
+        robot.config(),
+        copp.KinematicLimits(
+            component_velocity=(upper, lower),
+            component_acceleration=(upper, lower),
+            component_jerk=(upper, lower),
+        ),
+    )
+    constraints = instance.generate_constraints(limits)
 
     problem = copp.solver.topp3_socp.Problem(
-        robot.constraints,
+        (instance, constraints),
         np.ones(n_samples, dtype=np.float64),
         idx_s_start=0,
         a_boundary=(0.0, 0.0),
         b_boundary=(0.0, 0.0),
         num_stationary_max=1,
     )
-    return s, robot, problem
+    return s, (instance, constraints), problem
 
 
 def _assert_profile(profile, n_samples):
@@ -61,7 +67,7 @@ def _assert_expert_result(result, n_samples):
 
 
 def test_topp3_lp_and_expert_return_shared_result_type():
-    s, _robot, problem = _build_topp3_problem()
+    s, _input, problem = _build_topp3_problem()
 
     profile = copp.solver.topp3_lp.solve(problem)
     _assert_profile(profile, s.size)
@@ -71,7 +77,7 @@ def test_topp3_lp_and_expert_return_shared_result_type():
 
 
 def test_topp3_socp_and_expert_return_shared_result_type():
-    s, _robot, problem = _build_topp3_problem()
+    s, _input, problem = _build_topp3_problem()
 
     profile = copp.solver.topp3_socp.solve(problem)
     _assert_profile(profile, s.size)
@@ -81,30 +87,30 @@ def test_topp3_socp_and_expert_return_shared_result_type():
 
 
 def test_constraints_exceed_topp3_audits_post_processed_profile():
-    s, robot, problem = _build_topp3_problem(n_samples=21)
+    s, (instance, constraints), problem = _build_topp3_problem(n_samples=21)
     profile = copp.solver.topp3_socp.solve(problem)
     profile.force_positive_a(s)
     num_stationary = profile.num_stationary
 
-    exceed = robot.constraints.exceed_topp3(profile)
+    exceed = constraints.exceed_topp3(profile)
     assert len(exceed) == 3
     assert max(exceed) <= 1.0e-6
-    explicit = robot.constraints.exceed_topp3(
+    explicit = constraints.exceed_topp3(
         profile.a, profile.b, num_stationary=num_stationary
     )
     assert explicit == exceed
 
-    too_fast = robot.constraints.exceed_topp3(
+    too_fast = constraints.exceed_topp3(
         profile.a + 1.0e4, profile.b, num_stationary=num_stationary
     )
     assert too_fast[0] > 0.0
-    too_hard = robot.constraints.exceed_topp3(
+    too_hard = constraints.exceed_topp3(
         profile.a, 1.0e3 * profile.b, num_stationary=num_stationary
     )
     assert too_hard[1] > 0.0
-    assert np.isnan(robot.constraints.exceed_topp3(profile.a, profile.b[:-1])).all()
+    assert np.isnan(constraints.exceed_topp3(profile.a, profile.b[:-1])).all()
 
     with pytest.raises(ValueError, match="`b` is required"):
-        robot.constraints.exceed_topp3(profile.a)
+        constraints.exceed_topp3(profile.a)
     with pytest.raises(ValueError, match="not both"):
-        robot.constraints.exceed_topp3(profile, profile.b)
+        constraints.exceed_topp3(profile, profile.b)

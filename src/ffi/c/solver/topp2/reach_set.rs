@@ -1,15 +1,13 @@
 //! C ABI wrappers for TOPP2 reachable-set construction.
 
-use crate::ffi::c::core::status::{clear_last_error, panic_to_status};
+use crate::ffi::c::core::status::panic_to_status;
+use crate::ffi::c::formulation::ProblemRows;
 use crate::ffi::c::formulation::Topp2Problem;
 use crate::ffi::c::solver::topp2::ra::Topp2RaOptions;
-use crate::ffi::c::{CoppRobot, CoppStatus, CoppVecF64};
-use crate::solver::{
-    reach_set2::{
-        ReachSet2, reach_set2_backward as rust_reach_set2_backward,
-        reach_set2_bidirectional as rust_reach_set2_bidirectional,
-    },
-    topp2_ra::Topp2ProblemBuilder,
+use crate::ffi::c::{CoppStatus, CoppVecF64};
+use crate::solver::reach_set2::{
+    ReachSet2, reach_set2_backward as rust_reach_set2_backward,
+    reach_set2_bidirectional as rust_reach_set2_bidirectional,
 };
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -19,7 +17,7 @@ use std::{
 /// Reachable intervals returned by TOPP2 reachable-set construction.
 ///
 /// For each station, the feasible interval is `a_min[k] <= a[k] <= a_max[k]`
-/// where `a = (ds/dt)^2`.  The field order is `a_max` first, then `a_min`.
+/// where `a = (ds/dt)^2`. The field order is `a_max` first, then `a_min`.
 /// Both vectors are library-owned and must
 /// be released together with `copp_reach_set2_result_free`.
 #[repr(C)]
@@ -47,7 +45,7 @@ impl CoppReachSet2Result {
     }
 
     fn out_ptr(out: *mut Self) -> Result<NonNull<Self>, CoppStatus> {
-        NonNull::new(out).ok_or(CoppStatus::NullPointer)
+        crate::ffi::c::core::types::checked_out_ptr(out)
     }
 
     /// # Safety
@@ -81,7 +79,7 @@ impl CoppReachSet2Result {
 /// checked for basic feasibility and is not imposed by a forward clipping pass.
 ///
 /// On success, `out_result` owns two vectors with length
-/// `idx_s_final - idx_s_start + 1`, ordered as `a_max` then `a_min`.  Release
+/// `idx_s_final - idx_s_start + 1`, ordered as `a_max` then `a_min`. Release
 /// them with `copp_reach_set2_result_free`.
 ///
 /// # Example
@@ -90,7 +88,7 @@ impl CoppReachSet2Result {
 ///
 /// ```c
 /// struct Topp2RaOptions options;
-/// struct Topp2Problem problem = {robot, 0, n - 1, 0.0, 0.0};
+/// struct Topp2Problem problem = {instance, constraints, 0, n - 1, 0.0, 0.0};
 /// struct CoppReachSet2Result reach = {0};
 ///
 /// check(topp2_ra_default_options(&options));
@@ -99,9 +97,9 @@ impl CoppReachSet2Result {
 /// ```
 ///
 /// # Safety
-/// `problem.robot` must be a non-null handle returned by `copp_robot_create`
-/// and must remain valid for the duration of this call.  The robot must not be
-/// freed or mutated concurrently.  `out_result` must be valid for one
+/// `problem.constraints` must be a live handle and `problem.instance` a live
+/// handle or null. The handles must remain valid for the duration of this call
+/// and must not be released or modified concurrently during the solve. `out_result` must be valid for one
 /// `CoppReachSet2Result` write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_reach_set2_backward(
@@ -119,7 +117,7 @@ pub unsafe extern "C" fn copp_reach_set2_backward(
 /// both boundary values `a_start` and `a_final`.
 ///
 /// On success, `out_result` owns two vectors with length
-/// `idx_s_final - idx_s_start + 1`, ordered as `a_max` then `a_min`.  Release
+/// `idx_s_final - idx_s_start + 1`, ordered as `a_max` then `a_min`. Release
 /// them with `copp_reach_set2_result_free`.
 ///
 /// # Example
@@ -136,9 +134,9 @@ pub unsafe extern "C" fn copp_reach_set2_backward(
 /// ```
 ///
 /// # Safety
-/// `problem.robot` must be a non-null handle returned by `copp_robot_create`
-/// and must remain valid for the duration of this call.  The robot must not be
-/// freed or mutated concurrently.  `out_result` must be valid for one
+/// `problem.constraints` must be a live handle and `problem.instance` a live
+/// handle or null. The handles must remain valid for the duration of this call
+/// and must not be released or modified concurrently during the solve. `out_result` must be valid for one
 /// `CoppReachSet2Result` write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_reach_set2_bidirectional(
@@ -170,16 +168,13 @@ fn solve_reach_set2(
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: The C ABI contract requires `problem.robot` to be a live
-        // handle created by this module for the duration of this call.
-        let robot = unsafe { CoppRobot::robot(problem.robot) }.ok_or(CoppStatus::NullPointer)?;
-        let problem = Topp2ProblemBuilder::new(
-            robot,
-            (problem.idx_s_start, problem.idx_s_final),
-            (problem.a_start, problem.a_final),
-        )
-        .build()
-        .map_err(|error| CoppStatus::from(&error))?;
+        // SAFETY: The C ABI contract requires the rows handle of `problem` to
+        // be live for the duration of this call.
+        let rows = unsafe { ProblemRows::borrow(problem.instance, problem.constraints)? };
+        let problem = problem
+            .builder(&rows)
+            .build()
+            .map_err(|error| CoppStatus::from(&error))?;
         let options = options.build()?;
         let reach_set = solve(&problem, &options).map_err(|error| CoppStatus::from(&error))?;
 
@@ -197,11 +192,12 @@ fn solve_reach_set2(
 /// Release a reachable-set result returned by COPP.
 ///
 /// # Safety
-/// `result` must either be empty/null or have been returned by a successful
-/// `copp_reach_set2_backward` / `copp_reach_set2_bidirectional` call.  Passing
-/// arbitrary pointers or modified capacity fields is invalid.
+/// `result` must either be zero-initialized or have been returned by a
+/// successful `copp_reach_set2_backward` / `copp_reach_set2_bidirectional`
+/// call. Passing arbitrary pointers or modified capacity fields is invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copp_reach_set2_result_free(result: CoppReachSet2Result) {
-    result.free();
-    clear_last_error();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        result.free();
+    }));
 }

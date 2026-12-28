@@ -17,9 +17,9 @@
 % that package namespace.
 
 %% Solver profiles
-% Solvers return compact path-speed profiles rather than time-sampled robot
+% Solvers return compact parameter-speed profiles rather than time-sampled robot
 % trajectories. In second-order solvers the main output is \(a\), the squared
-% path speed at station nodes. Third-order solvers return |copp.Profile3rd|,
+% parameter speed at station nodes. Third-order solvers return |copp.Profile3rd|,
 % which stores the node profiles needed by the third-order interpolation
 % helpers.
 %
@@ -47,13 +47,23 @@
 % * |solver.copp2_socp| - second-order Clarabel/SOCP COPP.
 % * |solver.topp3_lp| and |solver.topp3_socp| - third-order Clarabel TOPP.
 % * |solver.copp3_socp| - third-order COPP.
+% * |solver.scp| - sequential convex programming (SCP) over a whole station
+%   interval, the recommended way to solve a third-order problem.
 
 %% Package layout
 % The MATLAB API mirrors the Rust and Python structure while using MATLAB
 % idioms:
 %
 % * |copp.Path| builds and evaluates \(q(s)\).
-% * |copp.Robot| stores station grids, path derivatives, and constraints.
+% * |copp.Robot| is the robot model: joints and inverse dynamics. Its
+%   |track| method pairs the robot with a path on a grid of stations and
+%   returns a |copp.PathInstance|.
+% * |copp.LimitSet| holds the limits of one robot, such as
+%   |copp.KinematicLimits| and |copp.TorqueLimits|, for any number of
+%   paths.
+% * |copp.Constraints| holds the constraint rows that the solvers read.
+%   |PathInstance.generate_constraints| turns a limit set into these rows,
+%   and rows can also be written by hand.
 % * |copp.objective.*| creates objective descriptors for COPP solvers.
 % * |copp.solver.<algorithm>| contains Problem, Options, Result, and solve
 %   entry points.
@@ -66,49 +76,60 @@
 % column.
 %
 % The MATLAB binding is a workflow facade, not a one-to-one C ABI mirror. It
-% prioritizes the public |Path|, |Robot|, solver, objective, and interpolation
-% workflows. Raw native pointers, owned C buffers, status-code plumbing, and
+% prioritizes the public |Path|, |Robot|, |PathInstance|, solver, objective,
+% and interpolation workflows. Raw native pointers, owned C buffers, status-code plumbing, and
 % low-level debug/introspection calls are intentionally hidden unless they make
 % a user-facing workflow clearer.
 
 %% Shape glossary
 % The binding deliberately uses one convention across all MATLAB entry points:
 %
-% * \(\mathrm{dim}\) is the robot/path dimension, equal to |robot.dim| or |path.dim|.
+% * \(\mathrm{dim}\) is the robot/path dimension, equal to |robot.dim|,
+%   |instance.dim|, or |path.dim|.
 % * \(N\) is the number of station or query samples covered by the current call.
-% * Path and robot derivative matrices \(q\), \(\dot{q}\), \(\ddot{q}\), and \(q^{(3)}\) are always
-%   \(\mathrm{dim} \times N\). Column \(k\) belongs to station/query sample \(k\).
+% * Path derivative matrices \(q\), \(q'\), \(q''\), and \(q'''\), with derivatives
+%   taken with respect to \(s\), are always \(\mathrm{dim} \times N\). Column \(k\)
+%   belongs to station/query sample \(k\).
 % * Query vectors such as \(s\), \(a\), \(b\), \(t_s\), and \(t_\mathrm{sample}\) may be row or
 %   column inputs, but profile and interpolation outputs are returned as
 %   double column vectors.
 % * Evaluator callbacks receive \(s\) as a \(1 \times N\) row vector and return
 %   \(\mathrm{dim} \times N\) derivative matrices.
-% * Per-axis limit vectors have length \(\mathrm{dim}\) and are broadcast over stations.
-%   Per-axis limit matrices are \(\mathrm{dim} \times N\). Raw constraint matrices are \(R \times N\),
-%   where \(R\) is the number of inequality rows per station.
+% * Per-axis limit vectors have length \(\mathrm{dim}\) and hold on every station.
+%   Limits that vary along the path use |copp.Bound.piecewise|,
+%   |copp.Bound.from_function|, or |copp.Bound.per_station|. Raw
+%   constraint matrices are \(R \times N\), where \(R\) is the number of
+%   inequality rows per station.
 %
 % A quick mental check: if a matrix is about robot coordinates, rows are axes
-% and columns are stations. If a matrix is about raw inequalities or reachable
-% set polygons, rows are inequality/vertex rows and columns are stations.
+% and columns are stations. If a matrix is about raw inequalities, rows are
+% inequality rows and columns are stations.
 
 %% First complete workflow
 % This example solves a compact TOPP2-RA problem. The path is \(q(s)=s\), sampled
-% on seven stations. The robot starts and ends at rest, with unit velocity and
-% acceleration bounds.
+% on seven stations. The robot starts and ends at rest, with the limits
+% \(-1 \le \mathrm{d}q/\mathrm{d}t \le 1\) and
+% \(-1 \le \mathrm{d}^2 q/\mathrm{d}t^2 \le 1\). The workflow is: create a
+% robot model and a limit set, track the path to get a path instance, generate
+% its constraint rows, and solve a problem built on them.
 
 n = 7;
 s = linspace(0.0, 1.0, n).';
 
-robot = copp.Robot(1, Capacity=n);
-cleanup = onCleanup(@() robot.release());
-robot.append_s(s);
-% q, dq, and ddq are dim x N matrices. Here dim=1 and N=n.
-robot.set_q_2nd(s.', ones(1, n), zeros(1, n));
-robot.add_velocity_limits(1, -1);
-robot.add_acceleration_limits(1, -1);
+robot = copp.Robot(1);
+limits = copp.LimitSet(robot);
+limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    .with_component_velocity(1, -1) ...
+    .with_component_acceleration(1, -1));
+
+% The path and its derivatives with respect to s, as dim x N matrices. Here
+% dim=1 and N=n.
+derivatives = struct('q', s.', 'dq', ones(1, n), 'ddq', zeros(1, n));
+instance = robot.track(robot.config(), derivatives, s);
+constraints = instance.generate_constraints(limits);
 
 problem = copp.solver.topp2_ra.Problem( ...
-    robot, ...
+    {instance, constraints}, ...
     idx_s_interval=[1, n], ...
     a_boundary=[0, 0]);
 a = copp.solver.topp2_ra.solve(problem);
@@ -123,10 +144,11 @@ fprintf("Final traversal time: %.6f seconds\n", t_final);
 %% Reading the rest of the documentation
 % A useful learning order is:
 %
-% # |Path Module| - choose how to represent geometry.
-% # |Robot and Constraints| - convert geometry into station-indexed limits.
-% # |TOPP2 and COPP2 Solvers| - solve the easiest full problems first.
-% # |TOPP3 and COPP3 Solvers| - add jerk-level modeling and reachability.
-% # |Interpolation| - turn \(a(s)\) or |Profile3rd| into \(s(t)\).
-% # |Errors and Diagnostics| - understand exceptions, expert solver statuses,
+% # <path.html Path Module> - choose how to represent geometry.
+% # <robot_constraints.html Robot and Constraints> - build a robot model and its limits, track paths,
+%   and generate station-indexed constraint rows.
+% # <solvers_topp2_copp2.html TOPP2 and COPP2 Solvers> - solve the easiest full problems first.
+% # <solvers_topp3_copp3.html TOPP3 and COPP3 Solvers> - add jerk-level modeling and reachability.
+% # <interpolation.html Interpolation> - turn \(a(s)\) or |Profile3rd| into \(s(t)\).
+% # <errors_diagnostics.html Errors and Diagnostics> - understand exceptions, expert solver statuses,
 %   and verbosity.

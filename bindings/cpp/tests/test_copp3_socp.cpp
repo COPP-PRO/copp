@@ -35,15 +35,14 @@ int main()
     const std::vector<double> amax{1.0, 1.0, 1.0, 1.0, 1.0};
     const std::vector<double> a_linearization{0.25, 0.25, 0.25, 0.25, 0.25};
 
-    copp::Robot robot(1, s.size());
-    robot.append_s(s);
-    robot.constraints().add_constraint_1st(amax, 0);
+    copp::Constraints constraints(s.size());
+    constraints.append_s(s).add_constraint_1st(amax, 0);
 
     namespace copp3 = copp::solver::copp3_socp;
 
     const copp::Boundary3 boundary{0.25, 0.25, 0.0, 0.0};
     copp3::Problem problem{
-        robot,
+        constraints,
         {copp::objective::Time(1.0)},
         a_linearization,
         0,

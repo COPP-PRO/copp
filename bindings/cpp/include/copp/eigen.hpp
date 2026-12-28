@@ -22,57 +22,100 @@ namespace copp::eigen
     /// Dynamic Eigen vector accepted by `Span` adapters.
     using Vector = Eigen::Matrix<double, Eigen::Dynamic, 1>;
 
-    /// Borrow a column-major Eigen matrix as a COPP matrix view.
+    namespace detail
+    {
+        template <typename Derived>
+        using EnableIfDirectDoubleMatrix = typename std::enable_if<
+            std::is_same<typename Derived::Scalar, double>::value &&
+            ((Eigen::internal::traits<Derived>::Flags & Eigen::DirectAccessBit) != 0)>::type;
+
+        template <typename Derived>
+        using EnableIfDirectDoubleVector = typename std::enable_if<
+            std::is_same<typename Derived::Scalar, double>::value &&
+            Derived::IsVectorAtCompileTime &&
+            ((Eigen::internal::traits<Derived>::Flags & Eigen::DirectAccessBit) != 0)>::type;
+    } // namespace detail
+
+    /// Borrow a column-major or row-major Eigen matrix as a COPP matrix view.
     ///
-    /// @param matrix Eigen reference whose inner stride must be one.
+    /// Dispatches on `Derived::IsRowMajor` so both Eigen 3.4 and Eigen 5.x
+    /// resolve unambiguous zero-copy views for column-major and row-major
+    /// matrices, maps, refs, and contiguous blocks.
+    ///
+    /// @param matrix Direct-access `double` Eigen matrix whose inner stride must be one.
     /// @return Non-owning `MatrixView`; the Eigen object must outlive the COPP call.
     /// @throws copp::Error when the view is not contiguous along the inner dimension.
     ///
     /// @code
     /// Eigen::MatrixXd waypoints(2, 3);
+    /// waypoints << 0.0, 0.5, 1.0,
+    ///              0.0, 0.25, 1.0;
     /// auto path = copp::Path::from_waypoints_interpolating(copp::eigen::matrix_view(waypoints));
     /// @endcode
-    inline MatrixView matrix_view(const Eigen::Ref<const ColMajorMatrix> &matrix)
+    template <typename Derived, typename = detail::EnableIfDirectDoubleMatrix<Derived>>
+    inline MatrixView matrix_view(const Eigen::MatrixBase<Derived> &matrix)
     {
-        if (matrix.innerStride() != 1)
+        const Derived &derived = matrix.derived();
+        if (derived.rows() < 0 || derived.cols() < 0 || derived.outerStride() < 0)
         {
-            throw Error(Status::invalid_input, "Eigen column-major MatrixView requires innerStride == 1");
+            throw Error(Status::invalid_input, "Eigen matrix dimensions and stride must be non-negative");
         }
-        return MatrixView::strided_column_major(
-            matrix.data(),
-            static_cast<std::size_t>(matrix.rows()),
-            static_cast<std::size_t>(matrix.cols()),
-            static_cast<std::size_t>(matrix.outerStride()));
+        if (derived.innerStride() != 1)
+        {
+            throw Error(Status::invalid_input, "Eigen MatrixView requires innerStride == 1");
+        }
+        const std::size_t rows = static_cast<std::size_t>(derived.rows());
+        const std::size_t cols = static_cast<std::size_t>(derived.cols());
+        const std::size_t outer_stride = static_cast<std::size_t>(derived.outerStride());
+        (void)copp::detail::checked_matrix_elements(rows, cols);
+        if constexpr (static_cast<bool>(Derived::IsRowMajor))
+        {
+            if (rows != 0 && cols != 0 && outer_stride < cols)
+            {
+                throw Error(Status::invalid_input, "Eigen row-major MatrixView requires outerStride >= cols");
+            }
+            return MatrixView(
+                derived.data(),
+                rows,
+                cols,
+                MatrixLayout::RowMajor,
+                outer_stride);
+        }
+        else
+        {
+            if (rows != 0 && cols != 0 && outer_stride < rows)
+            {
+                throw Error(Status::invalid_input, "Eigen column-major MatrixView requires outerStride >= rows");
+            }
+            return MatrixView::strided_column_major(
+                derived.data(),
+                rows,
+                cols,
+                outer_stride);
+        }
     }
 
-    /// Borrow a row-major Eigen matrix as a COPP matrix view.
-    ///
-    /// Row-major views are useful for user-owned data tables. Public COPP
-    /// functions either interpret the row-major descriptor directly or copy once
-    /// before entering Rust, depending on the operation.
-    inline MatrixView matrix_view(const Eigen::Ref<const RowMajorMatrix> &matrix)
-    {
-        if (matrix.innerStride() != 1)
-        {
-            throw Error(Status::invalid_input, "Eigen row-major MatrixView requires innerStride == 1");
-        }
-        return MatrixView(
-            matrix.data(),
-            static_cast<std::size_t>(matrix.rows()),
-            static_cast<std::size_t>(matrix.cols()),
-            MatrixLayout::RowMajor,
-            static_cast<std::size_t>(matrix.outerStride()));
-    }
+    template <int Rows, int Cols, int Options, int MaxRows, int MaxCols>
+    MatrixView matrix_view(Eigen::Matrix<double, Rows, Cols, Options, MaxRows, MaxCols> &&) = delete;
 
     /// Borrow a contiguous Eigen vector as `Span<const double>`.
-    inline Span<const double> span(const Eigen::Ref<const Vector> &vector)
+    template <typename Derived, typename = detail::EnableIfDirectDoubleVector<Derived>>
+    inline Span<const double> span(const Eigen::MatrixBase<Derived> &vector)
     {
-        if (vector.innerStride() != 1)
+        const Derived &derived = vector.derived();
+        if (derived.size() < 0)
+        {
+            throw Error(Status::invalid_input, "Eigen vector size must be non-negative");
+        }
+        if (derived.innerStride() != 1)
         {
             throw Error(Status::invalid_input, "Eigen vector Span requires innerStride == 1");
         }
-        return Span<const double>(vector.data(), static_cast<std::size_t>(vector.size()));
+        return Span<const double>(derived.data(), static_cast<std::size_t>(derived.size()));
     }
+
+    template <int Rows, int Cols, int Options, int MaxRows, int MaxCols>
+    Span<const double> span(Eigen::Matrix<double, Rows, Cols, Options, MaxRows, MaxCols> &&) = delete;
 
     /// Map a mutable COPP matrix into Eigen without copying.
     ///

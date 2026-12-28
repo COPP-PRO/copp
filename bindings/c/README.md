@@ -1,6 +1,6 @@
 # COPP C Bindings
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](../../LICENSE) [![Website](https://img.shields.io/badge/website-copp.pro-2ff0d8)](https://copp.pro/) [![Docs](https://img.shields.io/badge/docs-docs.copp.pro-1f6feb)](https://docs.copp.pro/) [![C](https://img.shields.io/badge/C-ABI-a8b9cc)](#copp-c-bindings)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/COPP-PRO/copp/blob/main/LICENSE) [![Website](https://img.shields.io/badge/website-copp.pro-2ff0d8)](https://copp.pro/) [![Docs](https://img.shields.io/badge/docs-docs.copp.pro-1f6feb)](https://docs.copp.pro/) ![C](https://img.shields.io/badge/C-ABI-a8b9cc)
 
 ## Convex-Objective Path Parameterization
 
@@ -8,7 +8,7 @@ This directory contains the public C ABI for the open-source COPP library. It fo
 
 The C ABI is in its feedback and stabilization phase. It is intended to be usable today, but function names, problem descriptors, result structs, and packaging details may still evolve before the first stable C release. Feedback from downstream bindings, robotics applications, and packaging workflows is welcome. For C ABI questions, packaging feedback, compatibility requests, COPP PRO licensing, or commercial collaboration, please contact us at [hello@copp.pro](mailto:hello@copp.pro).
 
-> **Open-source / PRO note:** this README documents the open-source C ABI. For the full project overview, open-source vs PRO algorithm matrix, solver-selection guidance, benchmark comparisons, citation information, and collaboration contact details, see the [COPP repository README](https://github.com/TOPP-THU/copp#readme).
+> **Open-source / PRO note:** this README documents the open-source C ABI. For the full project overview, open-source vs PRO algorithm matrix, solver-selection guidance, benchmark comparisons, citation information, and collaboration contact details, see the [COPP repository README](https://github.com/COPP-PRO/copp#readme).
 
 The C API follows a deliberately small set of rules:
 
@@ -18,7 +18,7 @@ The C API follows a deliberately small set of rules:
 - COPP-owned outputs are released with the matching `copp_*_free` function;
 - matrices support column-major, row-major, and strided views, with contiguous column-major as the zero-copy fast path.
 
-The algorithmic background, open-source algorithm availability, benchmark tables, and citation information live in the [COPP repository README](https://github.com/TOPP-THU/copp#readme). This page focuses on building, linking, installing, and using the C ABI.
+The algorithmic background, open-source algorithm availability, benchmark tables, and citation information live in the [COPP repository README](https://github.com/COPP-PRO/copp#readme). This page focuses on building, linking, installing, and using the C ABI.
 
 ## API Availability
 
@@ -26,17 +26,18 @@ The algorithmic background, open-source algorithm availability, benchmark tables
 | -------------- | ------------------------------------------------------------------------------------------------------------------- |
 | Core utilities | status, last error, slices, matrix views, owned vectors/matrices                                                    |
 | Path           | waypoint interpolating, waypoint fitting, Jet3 parametric, evaluator paths, 2nd/3rd derivative evaluation           |
-| Robot          | station grids, path sampling, velocity/acceleration/jerk/torque limits, raw constraints, inverse dynamics callback, constraint-violation checks |
+| Robot          | robot models, path instances on station grids, velocity/acceleration/jerk/torque limit sets, raw constraints, inverse dynamics callback, constraint-violation checks |
 | TOPP2          | TOPP2-RA, ReachSet2, 2nd-order interpolation                                                                        |
 | COPP2          | COPP2-SOCP                                                                                                          |
 | TOPP3          | TOPP3-LP, TOPP3-SOCP, 3rd-order interpolation                                                                       |
 | COPP3          | COPP3-SOCP                                                                                                          |
+| SCP            | SCP solver for TOPP3-LP, TOPP3-SOCP, and COPP3-SOCP                                                                 |
 
-Runnable examples are in [examples](examples/). They are built as CMake targets named `example_*`.
+Runnable examples are in [examples](https://github.com/COPP-PRO/copp/tree/main/bindings/c/examples). They are built as CMake targets named `example_*`.
 
 ## Quick Start
 
-Prebuilt C ABI SDK packages for the latest tagged release are attached to the repository's GitHub Releases. If you want to build COPP from source instead, follow the steps below. The C ABI is behind Cargo's `c` feature, so source builds must enable it explicitly.
+Prebuilt C ABI SDK packages for the latest tagged release are attached to the repository's GitHub Releases. The macOS packages are built for macOS 11.0 or newer on Apple silicon and macOS 10.13 or newer on Intel; they are tested on macOS 15 only. If you want to build COPP from source instead, follow the steps below. The C ABI is behind Cargo's `c` feature, so source builds must enable it explicitly.
 
 ### Prerequisites
 
@@ -180,7 +181,7 @@ a_profile.len() = 1001
 s(t) samples = ...
 ```
 
-The example target is backed by [`examples/topp2_ra.c`](examples/topp2_ra.c). The standalone version below spells out the same TOPP2-RA flow without helper wrappers. The path is written with `CoppJet3`, so COPP obtains `q`, `dq/ds`, and `d2q/ds2` through automatic differentiation instead of requiring hand-written derivative callbacks:
+The example target is backed by [`examples/solvers/topp2_ra.c`](https://github.com/COPP-PRO/copp/blob/main/bindings/c/examples/solvers/topp2_ra.c). The standalone version below spells out the same TOPP2-RA flow without helper wrappers. The path is written with `CoppJet3`, so COPP obtains `q`, `dq/ds`, and `d2q/ds2` through automatic differentiation instead of requiring hand-written derivative callbacks:
 
 ```c
 #include <stdbool.h>
@@ -242,6 +243,9 @@ int main(void)
     double s[N];
     struct CoppPath *path = NULL;
     struct CoppRobot *robot = NULL;
+    struct CoppLimitSet *limits = NULL;
+    struct CoppPathInstance *instance = NULL;
+    struct CoppConstraints *constraints = NULL;
     struct CoppVecF64 a_ra = {NULL, 0, 0};
     struct CoppVecF64 t_s = {NULL, 0, 0};
     struct CoppVecF64 s_t = {NULL, 0, 0};
@@ -260,43 +264,41 @@ int main(void)
     }
 
     /*
-     * 2) Build robot constraints (3-axis), then apply symmetric limits
-     * velocity/acceleration = [-1, 1].
+     * 2) Create a 3-axis robot and track the path on the stations, then turn
+     * symmetric limits velocity/acceleration = [-1, 1] into constraint rows.
      */
-    if (check(copp_robot_create(DIM, N, &robot), "copp_robot_create"))
+    struct CoppSpace joints = {0};
+    if (check(copp_robot_create(DIM, NULL, NULL, &robot), "copp_robot_create"))
     {
         goto cleanup;
     }
-    if (check(copp_robot_append_s(robot, (struct CoppSliceF64){s, N}), "copp_robot_append_s"))
+    if (check(copp_robot_config(robot, &joints), "copp_robot_config"))
     {
         goto cleanup;
     }
-    if (check(copp_robot_sample_path_2nd(robot, path, 0, N), "copp_robot_sample_path_2nd"))
+    if (check(
+            copp_robot_track_path(robot, joints, path, (struct CoppSliceF64){s, N}, &instance),
+            "copp_robot_track_path"))
     {
         goto cleanup;
     }
 
-    double upper[DIM] = {1.0, 1.0, 1.0};
-    double lower[DIM] = {-1.0, -1.0, -1.0};
-    if (check(
-            copp_add_axial_velocity_limits(
-                robot,
-                0,
-                N,
-                (struct CoppSliceF64){upper, DIM},
-                (struct CoppSliceF64){lower, DIM}),
-            "copp_add_axial_velocity_limits"))
+    struct CoppKinematicLimits kinematic = {0};
+    kinematic.component_velocity = copp_signed_bound_symmetric(1.0);
+    kinematic.component_acceleration = copp_signed_bound_symmetric(1.0);
+    if (check(copp_limit_set_create(robot, &limits), "copp_limit_set_create"))
     {
         goto cleanup;
     }
     if (check(
-            copp_add_axial_acceleration_limits(
-                robot,
-                0,
-                N,
-                (struct CoppSliceF64){upper, DIM},
-                (struct CoppSliceF64){lower, DIM}),
-            "copp_add_axial_acceleration_limits"))
+            copp_limit_set_add_kinematic(limits, joints, &kinematic),
+            "copp_limit_set_add_kinematic"))
+    {
+        goto cleanup;
+    }
+    if (check(
+            copp_path_instance_generate_constraints(instance, limits, &constraints),
+            "copp_path_instance_generate_constraints"))
     {
         goto cleanup;
     }
@@ -311,7 +313,7 @@ int main(void)
         goto cleanup;
     }
 
-    struct Topp2Problem problem = {robot, 0, N - 1, 0.0, 0.0};
+    struct Topp2Problem problem = {instance, constraints, 0, N - 1, 0.0, 0.0, 0, 0.0};
     if (check(topp2_ra(problem, options, &a_ra), "topp2_ra"))
     {
         goto cleanup;
@@ -363,6 +365,9 @@ cleanup:
     copp_vec_f64_free(s_t);
     copp_vec_f64_free(t_s);
     copp_vec_f64_free(a_ra);
+    copp_constraints_free(constraints);
+    copp_path_instance_free(instance);
+    copp_limit_set_free(limits);
     copp_robot_free(robot);
     copp_path_free(path);
     return rc;
@@ -463,19 +468,19 @@ Most C examples follow the same shape:
 
 1. Build a path from waypoints, a Jet3 parametric callback, or evaluator callbacks.
 2. Build a station grid.
-3. Create a `CoppRobot`.
-4. Append stations and sample path derivatives into the robot.
-5. Add velocity, acceleration, jerk, torque, or raw constraints.
-6. Build a borrowed `Topp*Problem` or `Copp*Problem` descriptor.
+3. Create a `CoppRobot`. Attach inverse dynamics for torque limits or to compute torque coefficients automatically. Use `copp_point_mass_dynamics` for `tau = ddq`.
+4. Track the path on the stations to get a `CoppPathInstance`.
+5. Add velocity, acceleration, jerk, or torque limits to a `CoppLimitSet` and turn them into a `CoppConstraints` with `copp_path_instance_generate_constraints`; raw constraints go on the `CoppConstraints` directly.
+6. Build a borrowed `Topp*Problem` or `Copp*Problem` descriptor from the path instance and the constraints.
 7. Call a solver.
 8. Convert solver output to timing data with interpolation helpers.
-9. Release COPP-owned outputs with the matching free function.
+9. Release COPP-owned outputs and handles with the matching free function.
+
+For thermal-energy and total-variation torque objectives, direct COPP2-SOCP and COPP3-SOCP solves also accept precomputed coefficients. Set `torque_coefficients` on `Copp2Problem` or `Copp3Problem` to a handle from `copp_path_instance_torque_coefficients` or `copp_torque_coefficients_create`. Keep the handle alive through the solve. Torque objectives in `CoppScpSolver` require a path instance with inverse dynamics.
 
 The C API intentionally avoids implementation-specific lifetimes, generics, closures, and builders. Problem structs are borrowed descriptors used only during the solver call.
 
-### Deprecated Robot Symbols
-
-The supported names for writing joint samples into a robot are `copp_robot_set_q_2nd` and `copp_robot_set_q_3rd`, so that every robot-mutating function shares the `copp_robot_*` prefix. The older names `copp_set_q_2nd` and `copp_set_q_3rd` remain exported from the shared and static libraries as forwarding aliases, so binaries built against an earlier release keep linking. They are not declared in the shipped headers under `include/copp`, so reaching them from new code requires declaring them by hand. They may be removed in a future release; port such code to the `copp_robot_*` names.
+For third-order problems, create a `CoppScpSolver` with `copp_scp_solver_create`, then call `copp_scp_solver_topp3_lp`, `copp_scp_solver_topp3_socp`, or `copp_scp_solver_copp3_socp`. If you omit `a_ref`, the first call computes a reference profile with TOPP2-RA. Each call performs one third-order solve by default. Increase `CoppScpOptions.max_iterations` to allow further iterations around each new profile. See [`examples/solvers/topp3_socp.c`](https://github.com/COPP-PRO/copp/blob/main/bindings/c/examples/solvers/topp3_socp.c).
 
 ## Parametric Paths
 
@@ -506,8 +511,8 @@ copp_path_from_parametric(1, 0.0, 1.0, eval_path, NULL, &path);
 ```
 
 The resulting path works with the same `copp_path_evaluate_up_to_2nd`,
-`copp_path_evaluate_up_to_3rd`, `copp_robot_sample_path_2nd`, and
-`copp_robot_sample_path_3rd` calls as waypoint and evaluator paths.
+`copp_path_evaluate_up_to_3rd`, and `copp_robot_track_path` calls as waypoint
+and evaluator paths.
 
 ## Waypoint Paths
 
@@ -531,6 +536,14 @@ copp_path_from_waypoints_fitting(
     &path);
 ```
 
+## Straight paths
+
+Use `copp_path_from_line_segment` for a single line. For a polyline with N
+columns, pass an array of N − 1 path pointers to `copp_path_from_polyline_legs`.
+Each path covers its own interval of cumulative arc length. Read that interval
+with `copp_path_s_range` and solve each leg separately, from rest to rest, so
+that corners and reversals stay exact. Release each path with `copp_path_free`.
+
 ## Minimal Program
 
 ```c
@@ -553,13 +566,15 @@ Use `copp_status_message(status)` for a short static description. For detailed c
 
 ```c
 size_t len = 0;
-enum CoppStatus status = copp_robot_len(NULL, &len);
+enum CoppStatus status = copp_path_instance_len(NULL, &len);
 if (status != COPP_STATUS_OK) {
     fprintf(stderr, "%s\n", copp_last_error_message());
 }
 ```
 
-Successful C ABI calls clear the thread-local last-error slot. Failed calls set it to a UTF-8 message capped at 64 KiB. The pointer returned by `copp_last_error_message()` is owned by COPP and remains valid until the next COPP C ABI call on the same thread updates or clears it.
+Most functions that return `CoppStatus` clear the calling thread's last error on success and store a UTF-8 message of up to 64 KiB on failure. Reading the error, successfully copying its message, and successfully releasing resources with `copp_*_free` all preserve the error. Call `copp_clear_last_error()` to clear it explicitly.
+
+COPP owns the pointer returned by `copp_last_error_message()`. It remains valid until a call on the same thread updates or clears the error.
 
 Wrappers that need ownership should copy the message:
 
@@ -639,13 +654,13 @@ The generated `bindings/c/docs/` directory is ignored by Git.
 | `copp/copp.h`          | Umbrella header                                         |
 | `copp/core.h`          | status, last error, matrices, vectors, Clarabel options |
 | `copp/path.h`          | path handles, Jet3 helpers, and path evaluation         |
-| `copp/robot.h`         | robot handles, sampling, constraints, callbacks         |
+| `copp/robot.h`         | robot models, limit sets, path instances, constraints   |
 | `copp/formulation.h`   | problem descriptors, objectives, profiles               |
 | `copp/interpolation.h` | 2nd/3rd-order interpolation utilities                   |
 | `copp/topp2.h`         | TOPP2-RA and ReachSet2                                  |
 | `copp/copp2.h`         | COPP2-SOCP                                              |
 | `copp/topp3.h`         | TOPP3-LP and TOPP3-SOCP                                 |
-| `copp/copp3.h`         | COPP3-SOCP                                              |
+| `copp/copp3.h`         | COPP3-SOCP and the SCP solver                           |
 
 ## Examples
 
@@ -666,7 +681,7 @@ example_topp3_socp
 example_copp3_socp
 ```
 
-Algorithms not listed in the open-source availability table in the [COPP repository README](https://github.com/TOPP-THU/copp#readme) are not documented as part of the open-source C ABI.
+Algorithms not listed in the open-source availability table in the [COPP repository README](https://github.com/COPP-PRO/copp#readme) are not documented as part of the open-source C ABI.
 
 ## Troubleshooting
 

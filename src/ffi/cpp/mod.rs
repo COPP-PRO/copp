@@ -39,6 +39,8 @@
 // The bridge and facade signatures mirror the flat C++ API argument lists.
 #![allow(clippy::too_many_arguments)]
 
+mod scp;
+
 #[cxx::bridge(namespace = "copp::bridge")]
 pub mod ffi {
     /// Internal matrix-view descriptor passed by the C++ facade.
@@ -183,6 +185,72 @@ pub mod ffi {
         exceed_3order: f64,
     }
 
+    /// Internal scalar settings of a C++ SCP solver.
+    ///
+    /// The solver covers the stations `idx_s_start` to `idx_s_final`, both
+    /// included. `has_path_regularity_tol` distinguishes `None`.
+    struct ScpSolverSettingsBridge {
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+    }
+
+    /// Internal SCP option bundle, as public C++
+    /// `copp::solver::topp3::ScpOptions` holds it.
+    ///
+    /// `has_objective_rel_tol` distinguishes `None`.
+    struct ScpOptionsBridge {
+        max_iterations: usize,
+        has_objective_rel_tol: bool,
+        objective_rel_tol: f64,
+        consecutive_hits: usize,
+        amax_substitute: bool,
+    }
+
+    /// Internal handle of a space of a robot, as C++ `copp::Space` stores it.
+    ///
+    /// The fields mirror the Rust handle: the id of the robot, the position
+    /// of the space in the list of the robot (`0` is the configuration
+    /// space), and the number of components. No robot has the id `0`.
+    #[derive(Clone, Copy)]
+    struct SpaceBridge {
+        robot: u64,
+        index: usize,
+        components: usize,
+    }
+
+    /// One solve of the C++ `copp::solver::scp::Solver`.
+    ///
+    /// `kind` numbers the algorithm within its bridge function;
+    /// `scp_solver_run_clarabel` takes `0` TOPP3-LP, `1` TOPP3-SOCP, and
+    /// `2` COPP3-SOCP. `has_objectives` tells whether the solve replaces the
+    /// objectives of the solver by its own.
+    struct ScpSolverStepBridge {
+        kind: u8,
+        update_reference: bool,
+        has_objectives: bool,
+    }
+
+    /// What a solver problem reads, as C++ `copp::ProblemInput` views it.
+    ///
+    /// `rows` are the constraint rows. `instance` is the path instance behind
+    /// them and `torque` holds torque coefficients given by hand. Where the
+    /// C++ input has none, the reference names the empty handle of
+    /// `instance_none` or `torque_none`.
+    struct ProblemInputBridge<'a> {
+        rows: &'a RowsHandle,
+        instance: &'a InstanceHandle,
+        torque: &'a TorqueHandle,
+    }
+
     // C++ callback objects owned by Rust-side path/robot wrappers.
     //
     // These are declared as opaque generated bridge types. Their concrete
@@ -199,6 +267,8 @@ pub mod ffi {
         type CppPathEvaluator3rd;
         // Robot inverse-dynamics callback supplied by C++.
         type CppInverseDynamics;
+        // Function bound supplied by C++: one value per joint at a path parameter.
+        type CppBoundFunction;
 
         // Return the evaluator dimension. Used once during path construction.
         fn dim(self: &CppPathEvaluator2nd) -> usize;
@@ -241,9 +311,8 @@ pub mod ffi {
         fn dim(self: &CppInverseDynamics) -> usize;
         // Evaluate one inverse-dynamics state.
         //
-        // Inputs and output have length `dim`. Without a C++ callback,
-        // `CppRobotModel` falls back to point-mass dynamics (`tau = ddq`) and
-        // this bridge function is not called.
+        // Inputs and output have length `dim`. A robot created without a C++
+        // callback never calls this: it has no dynamics or point masses.
         fn inverse_dynamics(
             self: &CppInverseDynamics,
             q: &[f64],
@@ -251,6 +320,10 @@ pub mod ffi {
             ddq: &[f64],
             tau: &mut [f64],
         ) -> Result<()>;
+
+        // Fill `out` with the bound at the path parameter `s`, one value per
+        // joint. Any C++ exception is converted by `cxx` into an error result.
+        fn evaluate(self: &CppBoundFunction, s: f64, out: &mut [f64]) -> Result<()>;
     }
 
     // Rust functions exported to the private C++ facade implementation.
@@ -265,8 +338,16 @@ pub mod ffi {
         type PathEvalQResult;
         type PathHandle;
         type Profile3rdResult;
+        type ScpRunResult;
         type ReachSet2Result;
+        type ScpSolverRun;
         type RobotHandle;
+        type InstanceHandle;
+        type LimitSetHandle;
+        type RowsHandle;
+        type TorqueHandle;
+        type LimitsBridge;
+        type DerivativesResult;
         type SmoothingReportResult;
         type Copp2SocpResult;
         type Topp3SolverResult;
@@ -314,8 +395,8 @@ pub mod ffi {
             num_stationary_end: usize,
             t0: f64,
         ) -> Box<TimeProfile2Result>;
-        // Adjust `a`/`b` in place so interpolated `a(s)` stays strictly
-        // positive per interval. Returns `false` when the adjustment fails.
+        // Attempt local repairs of interpolated `a(s)` in place. Returns
+        // `false` if any attempted repair reported a failure.
         fn force_positive_a_3rd(
             s: &[f64],
             a: &mut [f64],
@@ -352,6 +433,10 @@ pub mod ffi {
         fn b(self: &Profile3rdResult) -> &[f64];
         fn num_stationary_start(self: &Profile3rdResult) -> usize;
         fn num_stationary_end(self: &Profile3rdResult) -> usize;
+        fn profile(self: &ScpRunResult) -> &Profile3rdResult;
+        fn iterations(self: &ScpRunResult) -> usize;
+        // `0` iteration limit, `1` objective tolerance.
+        fn stop_reason(self: &ScpRunResult) -> u8;
 
         // -----------------------------------------------------------------
         // Path construction and evaluation.
@@ -370,6 +455,7 @@ pub mod ffi {
             s_min: f64,
             s_max: f64,
             out_of_range_mode: u8,
+            parametrization: u8,
             start_state_data: &[f64],
             start_state_rows: usize,
             start_state_cols: usize,
@@ -397,11 +483,25 @@ pub mod ffi {
             s_min: f64,
             s_max: f64,
         ) -> Result<Box<PathHandle>>;
-        fn robot_new(dim: usize, capacity: usize) -> Result<Box<RobotHandle>>;
-        fn robot_new_with_inverse_dynamics(
-            inverse_dynamics: UniquePtr<CppInverseDynamics>,
-            capacity: usize,
-        ) -> Result<Box<RobotHandle>>;
+
+        // Exact straight legs. `path_from_line_segment` goes from `start` to
+        // `end` on `[s_min, s_max]`, with `out_of_range_mode` as for
+        // `path_from_waypoints`; `path_from_polyline_legs` makes one path per
+        // pair of consecutive waypoints (columns), on arc-length intervals.
+        fn path_from_line_segment(
+            start: &[f64],
+            end: &[f64],
+            s_min: f64,
+            s_max: f64,
+            out_of_range_mode: u8,
+        ) -> Result<Box<PathHandle>>;
+        fn path_from_polyline_legs(data: &[f64], desc: MatrixDescriptor) -> Result<Box<PathList>>;
+
+        // Paths in order, shared with the `copp::Path` objects they come from.
+        type PathList;
+        fn len(self: &PathList) -> usize;
+        fn get(self: &PathList, index: usize) -> Result<Box<PathHandle>>;
+
         fn dim(self: &PathHandle) -> usize;
         fn s_min(self: &PathHandle) -> f64;
         fn s_max(self: &PathHandle) -> f64;
@@ -436,319 +536,189 @@ pub mod ffi {
         fn dddq(self: &PathEval3Result) -> &[f64];
 
         // -----------------------------------------------------------------
-        // Robot and constraint-buffer operations.
+        // Robot models, path instances, limit sets, and constraint rows.
         //
-        // The same Rust handle backs both C++ `Robot` and independent
-        // `Constraints`. Constraint APIs use global station ids, matching Rust
-        // and Python. Matrix inputs are accompanied by `MatrixDescriptor` so the
-        // bridge can safely accept both row-major and column-major C++ views.
+        // `RobotHandle` backs C++ `Robot` and shares one Rust robot model with
+        // every path instance created from it. `InstanceHandle` backs C++
+        // `PathInstance`, `LimitSetHandle` backs `LimitSet`, `RowsHandle`
+        // backs `Constraints`, and `TorqueHandle` backs `TorqueCoefficients`.
+        // Solver problems borrow the rows, with the instance or the
+        // coefficients that go with them, through `ProblemInputBridge`.
+        // `LimitsBridge` carries one kinematic or torque limit value across
+        // the bridge, one bound at a time. Station ids are global, matching
+        // Rust. Matrix inputs are accompanied by `MatrixDescriptor` so the
+        // bridge accepts row-major and column-major C++ views alike. Spaces
+        // cross as `SpaceBridge`; only the configuration space is available.
         // -----------------------------------------------------------------
-        fn dim(self: &RobotHandle) -> usize;
-        fn len(self: &RobotHandle) -> usize;
-        fn capacity(self: &RobotHandle) -> usize;
-        fn is_empty(self: &RobotHandle) -> bool;
-        fn idx_s_start(self: &RobotHandle) -> usize;
-        fn idx_s_end(self: &RobotHandle) -> usize;
-        fn s_values(
-            self: &RobotHandle,
-            idx_s_from: usize,
-            idx_s_to: usize,
-        ) -> Result<Box<VecF64Result>>;
-        fn amax_values(
-            self: &RobotHandle,
-            idx_s_from: usize,
-            idx_s_to: usize,
-        ) -> Result<Box<VecF64Result>>;
-        fn s_value(self: &RobotHandle, idx_s: usize) -> Result<f64>;
-        fn amax_value(self: &RobotHandle, idx_s: usize) -> Result<f64>;
-        fn has_inverse_dynamics(self: &RobotHandle) -> bool;
-        fn set_inverse_dynamics(
-            self: &mut RobotHandle,
+        fn robot_new(dim: usize) -> Result<Box<RobotHandle>>;
+        fn robot_new_with_inverse_dynamics(
             inverse_dynamics: UniquePtr<CppInverseDynamics>,
-        ) -> Result<()>;
-        fn clear_inverse_dynamics(self: &mut RobotHandle);
-        fn append_s(self: &mut RobotHandle, s: &[f64]) -> Result<()>;
-        fn topp2_problem_s_len(
+        ) -> Result<Box<RobotHandle>>;
+        // The robot with the given dynamics in place of those it has. The
+        // handle moves in and is released when the call fails. A robot takes
+        // dynamics only while no path instance shares its model.
+        fn robot_with_inverse_dynamics(
+            robot: Box<RobotHandle>,
+            inverse_dynamics: UniquePtr<CppInverseDynamics>,
+        ) -> Result<Box<RobotHandle>>;
+        // The robot with point masses of `dim` coordinates, `tau = ddq`, in
+        // place of the dynamics it has; as `robot_with_inverse_dynamics`.
+        fn robot_with_point_mass(robot: Box<RobotHandle>, dim: usize) -> Result<Box<RobotHandle>>;
+        fn dim(self: &RobotHandle) -> usize;
+        fn has_inverse_dynamics(self: &RobotHandle) -> bool;
+        fn config(self: &RobotHandle) -> SpaceBridge;
+        fn track_path(
             self: &RobotHandle,
-            idx_s_start: usize,
-            idx_s_final: usize,
-            a_start: f64,
-            a_final: f64,
-        ) -> Result<usize>;
-        fn copp2_problem_s_len(
+            space: SpaceBridge,
+            path: &PathHandle,
+            s: &[f64],
+        ) -> Result<Box<InstanceHandle>>;
+        fn track_derivatives(
             self: &RobotHandle,
-            idx_s_start: usize,
-            idx_s_final: usize,
-            a_start: f64,
-            a_final: f64,
-            objectives: &[ObjectiveDescriptor],
-            objective_data: &[f64],
-        ) -> Result<usize>;
-        // Maximum TOPP2/TOPP3 violation magnitudes; NaNs when unavailable.
-        fn exceed_topp2(self: &RobotHandle, idx_s_start: usize, a: &[f64]) -> ExceedTopp2Bridge;
-        fn exceed_topp3(
-            self: &RobotHandle,
-            idx_s_start: usize,
-            a: &[f64],
-            b: &[f64],
-            num_stationary_start: usize,
-            num_stationary_end: usize,
-        ) -> ExceedTopp3Bridge;
-
-        // -----------------------------------------------------------------
-        // TOPP2 / COPP2 solver entry points.
-        //
-        // Public C++ `Problem` constructors validate interval length first via
-        // `*_problem_s_len`. Solver functions then borrow the same constraint
-        // window and return either an accepted `a` profile or an expert result.
-        // -----------------------------------------------------------------
-        fn reach_set2_backward(
-            self: &RobotHandle,
-            idx_s_start: usize,
-            idx_s_final: usize,
-            a_start: f64,
-            a_final: f64,
-            lp_feas_tol: f64,
-            a_cmp_abs_tol: f64,
-            a_cmp_rel_tol: f64,
-            verbosity: u8,
-        ) -> Result<Box<ReachSet2Result>>;
-        fn reach_set2_bidirectional(
-            self: &RobotHandle,
-            idx_s_start: usize,
-            idx_s_final: usize,
-            a_start: f64,
-            a_final: f64,
-            lp_feas_tol: f64,
-            a_cmp_abs_tol: f64,
-            a_cmp_rel_tol: f64,
-            verbosity: u8,
-        ) -> Result<Box<ReachSet2Result>>;
-        fn topp2_ra_solve(
-            self: &RobotHandle,
-            idx_s_start: usize,
-            idx_s_final: usize,
-            a_start: f64,
-            a_final: f64,
-            lp_feas_tol: f64,
-            a_cmp_abs_tol: f64,
-            a_cmp_rel_tol: f64,
-            verbosity: u8,
-        ) -> Result<Box<VecF64Result>>;
-        fn copp2_socp_solve(
-            self: &RobotHandle,
-            idx_s_start: usize,
-            idx_s_final: usize,
-            a_start: f64,
-            a_final: f64,
-            objectives: &[ObjectiveDescriptor],
-            objective_data: &[f64],
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<VecF64Result>>;
-        fn copp2_socp_solve_expert(
-            self: &RobotHandle,
-            idx_s_start: usize,
-            idx_s_final: usize,
-            a_start: f64,
-            a_final: f64,
-            objectives: &[ObjectiveDescriptor],
-            objective_data: &[f64],
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<Copp2SocpResult>>;
-
-        // -----------------------------------------------------------------
-        // TOPP3 / COPP3 solver entry points.
-        //
-        // Problem preparation immediately linearizes third-order constraints at
-        // `a_linearization` and returns inferred stationary counts. Solver
-        // functions then borrow the same linearized constraint window.
-        // -----------------------------------------------------------------
-        fn topp3_problem_prepare(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-        ) -> Result<Topp3ProblemInfoBridge>;
-        fn topp3_lp_solve(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<Profile3rdResult>>;
-        fn topp3_lp_solve_expert(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<Topp3SolverResult>>;
-        fn topp3_socp_solve(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<Profile3rdResult>>;
-        fn topp3_socp_solve_expert(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<Topp3SolverResult>>;
-        fn copp3_problem_prepare(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-            objectives: &[ObjectiveDescriptor],
-            objective_data: &[f64],
-        ) -> Result<Topp3ProblemInfoBridge>;
-        fn copp3_socp_solve(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-            objectives: &[ObjectiveDescriptor],
-            objective_data: &[f64],
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<Profile3rdResult>>;
-        fn copp3_socp_solve_expert(
-            self: &mut RobotHandle,
-            idx_s_start: usize,
-            a_linearization: &[f64],
-            b_linearization: &[f64],
-            a_start: f64,
-            a_final: f64,
-            b_start: f64,
-            b_final: f64,
-            num_stationary_max_start: usize,
-            num_stationary_max_end: usize,
-            a_linearization_floor: f64,
-            objectives: &[ObjectiveDescriptor],
-            objective_data: &[f64],
-            options: ClarabelOptionsBridge,
-        ) -> Result<Box<Topp3SolverResult>>;
-        fn set_q_2nd(
-            self: &mut RobotHandle,
+            space: SpaceBridge,
             q_data: &[f64],
             q_desc: MatrixDescriptor,
             dq_data: &[f64],
             dq_desc: MatrixDescriptor,
             ddq_data: &[f64],
             ddq_desc: MatrixDescriptor,
-            idx_s: usize,
-        ) -> Result<()>;
-        fn set_q_3rd(
-            self: &mut RobotHandle,
-            q_data: &[f64],
-            q_desc: MatrixDescriptor,
-            dq_data: &[f64],
-            dq_desc: MatrixDescriptor,
-            ddq_data: &[f64],
-            ddq_desc: MatrixDescriptor,
+            has_dddq: bool,
             dddq_data: &[f64],
             dddq_desc: MatrixDescriptor,
-            idx_s: usize,
+            s: &[f64],
+        ) -> Result<Box<InstanceHandle>>;
+
+        // Limits are assembled one bound at a time. `field`: `0` component
+        // velocity, `1` component acceleration, `2` component jerk, `3`
+        // torque. `side`: `0` max, `1` min.
+        fn limits_new() -> Box<LimitsBridge>;
+        fn set_constant(self: &mut LimitsBridge, field: u8, side: u8, value: f64) -> Result<()>;
+        fn set_per_component(
+            self: &mut LimitsBridge,
+            field: u8,
+            side: u8,
+            values: &[f64],
         ) -> Result<()>;
-        fn set_q_from_path_2nd(
-            self: &mut RobotHandle,
-            path: &PathHandle,
-            idx_s_from: usize,
-            idx_s_to: usize,
+        fn set_per_station(
+            self: &mut LimitsBridge,
+            field: u8,
+            side: u8,
+            values: &[f64],
+            desc: MatrixDescriptor,
         ) -> Result<()>;
-        fn set_q_from_path_3rd(
-            self: &mut RobotHandle,
-            path: &PathHandle,
-            idx_s_from: usize,
-            idx_s_to: usize,
+        fn set_piecewise(
+            self: &mut LimitsBridge,
+            field: u8,
+            side: u8,
+            breaks: &[f64],
+            values: &[f64],
         ) -> Result<()>;
-        fn add_limits_broadcast(
-            self: &mut RobotHandle,
-            kind: u8,
-            upper: &[f64],
-            lower: &[f64],
-            start_idx_s: usize,
-            length: usize,
+        fn set_function(
+            self: &mut LimitsBridge,
+            field: u8,
+            side: u8,
+            function: UniquePtr<CppBoundFunction>,
         ) -> Result<()>;
-        fn add_limits_matrix(
-            self: &mut RobotHandle,
-            kind: u8,
-            upper_data: &[f64],
-            upper_desc: MatrixDescriptor,
-            lower_data: &[f64],
-            lower_desc: MatrixDescriptor,
-            start_idx_s: usize,
+
+        // Path instances. An instance never changes: `instance_with_*` take
+        // one and return it with other station ids or another tolerance.
+        // `instance_none` is the empty handle that stands for "no path
+        // instance" in a `ProblemInputBridge`; every other call fails on it.
+        fn instance_none() -> Box<InstanceHandle>;
+        fn instance_with_idx_s_start(
+            instance: Box<InstanceHandle>,
+            idx_s_start: usize,
+        ) -> Result<Box<InstanceHandle>>;
+        fn instance_with_path_regularity_tol(
+            instance: Box<InstanceHandle>,
+            tol: f64,
+        ) -> Result<Box<InstanceHandle>>;
+        fn dim(self: &InstanceHandle) -> Result<usize>;
+        fn source(self: &InstanceHandle) -> Result<SpaceBridge>;
+        fn s(self: &InstanceHandle) -> Result<&[f64]>;
+        fn idx_s_start(self: &InstanceHandle) -> Result<usize>;
+        fn path_regularity_tol(self: &InstanceHandle) -> Result<f64>;
+        fn torque_coefficients(
+            self: &InstanceHandle,
+            idx_s_start: usize,
+            len: usize,
+        ) -> Result<Box<TorqueHandle>>;
+        fn eval(
+            self: &InstanceHandle,
+            space: SpaceBridge,
+            s: &[f64],
+        ) -> Result<Box<DerivativesResult>>;
+        fn check_path_regularity(
+            self: &InstanceHandle,
+            idx_s_start: usize,
+            s_len: usize,
+            order: u8,
+            tol: f64,
         ) -> Result<()>;
-        fn amax_substitute(self: &mut RobotHandle, amax: &[f64], idx_s: usize) -> Result<()>;
-        fn clear_constraints(self: &mut RobotHandle, keep_idx_s: bool);
-        fn pop_front_n(self: &mut RobotHandle, n_cols: usize);
-        fn pop_back_n(self: &mut RobotHandle, n_cols: usize);
-        fn pop_front_until(self: &mut RobotHandle, idx_s_cut: usize);
-        fn pop_back_until(self: &mut RobotHandle, idx_s_cut: usize);
+        fn generate_constraints(
+            self: &InstanceHandle,
+            limits: &LimitSetHandle,
+        ) -> Result<Box<RowsHandle>>;
+
+        // Limit sets. A failed `add_*` leaves the set unchanged.
+        fn limit_set_new(robot: &RobotHandle) -> Box<LimitSetHandle>;
+        fn add_kinematic(
+            self: &LimitSetHandle,
+            space: SpaceBridge,
+            limits: Box<LimitsBridge>,
+        ) -> Result<()>;
+        fn add_dynamic(self: &LimitSetHandle, limits: Box<LimitsBridge>) -> Result<()>;
+        fn is_empty(self: &LimitSetHandle) -> Result<bool>;
+        fn duplicate(self: &LimitSetHandle) -> Result<Box<LimitSetHandle>>;
+
+        // Torque coefficients: flat column-major matrices of shape
+        // `(dim, len)`, one column per station. `torque_none` is the empty
+        // handle that stands for "no coefficients" in a `ProblemInputBridge`.
+        fn torque_none() -> Box<TorqueHandle>;
+        fn torque_coefficients_new(
+            idx_s_start: usize,
+            a_data: &[f64],
+            a_desc: MatrixDescriptor,
+            b_data: &[f64],
+            b_desc: MatrixDescriptor,
+            g_data: &[f64],
+            g_desc: MatrixDescriptor,
+        ) -> Result<Box<TorqueHandle>>;
+        fn idx_s_start(self: &TorqueHandle) -> usize;
+        fn len(self: &TorqueHandle) -> usize;
+        fn dim(self: &TorqueHandle) -> usize;
+        fn a(self: &TorqueHandle) -> &[f64];
+        fn b(self: &TorqueHandle) -> &[f64];
+        fn g(self: &TorqueHandle) -> &[f64];
+        fn duplicate(self: &TorqueHandle) -> Box<TorqueHandle>;
+
+        // Constraint rows: created empty or by `generate_constraints`, grown by
+        // `add_limits`, and written by hand.
+        fn constraints_new(capacity: usize) -> Result<Box<RowsHandle>>;
+        fn add_limits(
+            self: &RowsHandle,
+            limits: &LimitSetHandle,
+            instance: &InstanceHandle,
+        ) -> Result<()>;
+        fn append_s(self: &RowsHandle, s: &[f64]) -> Result<()>;
+        fn clear_constraints(self: &RowsHandle, keep_idx_s: bool) -> Result<()>;
+        fn pop_front_n(self: &RowsHandle, n_cols: usize) -> Result<()>;
+        fn pop_back_n(self: &RowsHandle, n_cols: usize) -> Result<()>;
+        fn pop_front_until(self: &RowsHandle, idx_s_cut: usize) -> Result<()>;
+        fn pop_back_until(self: &RowsHandle, idx_s_cut: usize) -> Result<()>;
         fn add_constraint_1st_vector(
-            self: &mut RobotHandle,
+            self: &RowsHandle,
             amax: &[f64],
             idx_s: usize,
         ) -> Result<()>;
         fn add_constraint_1st_matrix(
-            self: &mut RobotHandle,
+            self: &RowsHandle,
             amax_data: &[f64],
             amax_desc: MatrixDescriptor,
             idx_s: usize,
         ) -> Result<()>;
         fn add_constraint_2nd(
-            self: &mut RobotHandle,
+            self: &RowsHandle,
             acc_a_data: &[f64],
             acc_a_desc: MatrixDescriptor,
             acc_b_data: &[f64],
@@ -759,7 +729,7 @@ pub mod ffi {
             is_negative: bool,
         ) -> Result<()>;
         fn add_constraint_3rd(
-            self: &mut RobotHandle,
+            self: &RowsHandle,
             jerk_a_data: &[f64],
             jerk_a_desc: MatrixDescriptor,
             jerk_b_data: &[f64],
@@ -773,6 +743,319 @@ pub mod ffi {
             idx_s: usize,
             is_negative: bool,
         ) -> Result<()>;
+
+        // Read-only queries of constraint rows.
+        fn len(self: &RowsHandle) -> Result<usize>;
+        fn capacity(self: &RowsHandle) -> Result<usize>;
+        fn is_empty(self: &RowsHandle) -> Result<bool>;
+        fn idx_s_start(self: &RowsHandle) -> Result<usize>;
+        fn idx_s_end(self: &RowsHandle) -> Result<usize>;
+        fn s_values(
+            self: &RowsHandle,
+            idx_s_from: usize,
+            idx_s_to: usize,
+        ) -> Result<Box<VecF64Result>>;
+        fn amax_values(
+            self: &RowsHandle,
+            idx_s_from: usize,
+            idx_s_to: usize,
+        ) -> Result<Box<VecF64Result>>;
+        fn s_value(self: &RowsHandle, idx_s: usize) -> Result<f64>;
+        fn amax_value(self: &RowsHandle, idx_s: usize) -> Result<f64>;
+        fn topp2_problem_s_len(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_start: f64,
+            a_final: f64,
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+        ) -> Result<usize>;
+        fn copp2_problem_s_len(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_start: f64,
+            a_final: f64,
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+        ) -> Result<usize>;
+        // Maximum TOPP2/TOPP3 violation magnitudes; NaNs when unavailable.
+        fn exceed_topp2(
+            self: &RowsHandle,
+            idx_s_start: usize,
+            a: &[f64],
+        ) -> Result<ExceedTopp2Bridge>;
+        fn exceed_topp3(
+            self: &RowsHandle,
+            idx_s_start: usize,
+            a: &[f64],
+            b: &[f64],
+            num_stationary_start: usize,
+            num_stationary_end: usize,
+        ) -> Result<ExceedTopp3Bridge>;
+
+        // Borrow path-instance evaluation output as flat column-major slices
+        // of shape `(rows, cols)`; `dddq` is empty when `has_dddq` is false.
+        fn rows(self: &DerivativesResult) -> usize;
+        fn cols(self: &DerivativesResult) -> usize;
+        fn q(self: &DerivativesResult) -> &[f64];
+        fn dq(self: &DerivativesResult) -> &[f64];
+        fn ddq(self: &DerivativesResult) -> &[f64];
+        fn has_dddq(self: &DerivativesResult) -> bool;
+        fn dddq(self: &DerivativesResult) -> &[f64];
+
+        // -----------------------------------------------------------------
+        // TOPP2 / COPP2 solver entry points.
+        //
+        // Public C++ `Problem` constructors validate interval length first via
+        // `*_problem_s_len`. Solver functions then borrow the same input and
+        // return either an accepted `a` profile or an expert result.
+        // -----------------------------------------------------------------
+        fn reach_set2_backward(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_start: f64,
+            a_final: f64,
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            lp_feas_tol: f64,
+            a_cmp_abs_tol: f64,
+            a_cmp_rel_tol: f64,
+            verbosity: u8,
+        ) -> Result<Box<ReachSet2Result>>;
+        fn reach_set2_bidirectional(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_start: f64,
+            a_final: f64,
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            lp_feas_tol: f64,
+            a_cmp_abs_tol: f64,
+            a_cmp_rel_tol: f64,
+            verbosity: u8,
+        ) -> Result<Box<ReachSet2Result>>;
+        fn topp2_ra_solve(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_start: f64,
+            a_final: f64,
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            lp_feas_tol: f64,
+            a_cmp_abs_tol: f64,
+            a_cmp_rel_tol: f64,
+            verbosity: u8,
+        ) -> Result<Box<VecF64Result>>;
+        fn copp2_socp_solve(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_start: f64,
+            a_final: f64,
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<VecF64Result>>;
+        fn copp2_socp_solve_expert(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_start: f64,
+            a_final: f64,
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Copp2SocpResult>>;
+
+        // -----------------------------------------------------------------
+        // TOPP3 / COPP3 solver entry points.
+        //
+        // Preparation linearizes the third-order constraints and returns the
+        // stationary interval counts. Each solve linearizes the constraints
+        // again using the reference profiles stored in the C++ problem. An
+        // empty `amax_substitute` keeps the first-order bounds of the rows.
+        // -----------------------------------------------------------------
+        fn topp3_problem_prepare(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+        ) -> Result<Topp3ProblemInfoBridge>;
+        fn topp3_lp_solve(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Profile3rdResult>>;
+        fn topp3_lp_solve_expert(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Topp3SolverResult>>;
+        fn topp3_socp_solve(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Profile3rdResult>>;
+        fn topp3_socp_solve_expert(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Topp3SolverResult>>;
+        fn copp3_problem_prepare(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+        ) -> Result<Topp3ProblemInfoBridge>;
+        fn copp3_socp_solve(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Profile3rdResult>>;
+        fn copp3_socp_solve_expert(
+            self: &ProblemInputBridge,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            amax_substitute: &[f64],
+            has_path_regularity_tol: bool,
+            path_regularity_tol: f64,
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Topp3SolverResult>>;
+
+
+        // -----------------------------------------------------------------
+        // Whole-path SCP solver. The C++ object keeps its settings, its
+        // reference and its last result; each call builds the Rust solver
+        // over them again and returns what the C++ object must keep.
+        fn scp_solver_check(
+            self: &ProblemInputBridge,
+            settings: ScpSolverSettingsBridge,
+            a_ref: &[f64],
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+        ) -> Result<()>;
+        fn scp_solver_run_clarabel(
+            self: &ProblemInputBridge,
+            settings: ScpSolverSettingsBridge,
+            a_ref: &[f64],
+            objectives: &[ObjectiveDescriptor],
+            objective_data: &[f64],
+            step: ScpSolverStepBridge,
+            call_objectives: &[ObjectiveDescriptor],
+            call_objective_data: &[f64],
+            options: ClarabelOptionsBridge,
+            options_scp: ScpOptionsBridge,
+        ) -> Result<Box<ScpSolverRun>>;
+        fn solved(self: &ScpSolverRun) -> bool;
+        fn result(self: &ScpSolverRun) -> &ScpRunResult;
+        fn has_a_ref(self: &ScpSolverRun) -> bool;
+        fn a_ref(self: &ScpSolverRun) -> &[f64];
+        fn error(self: &ScpSolverRun) -> &str;
 
         // Borrow a generic vector result.
         fn values(self: &VecF64Result) -> &[f64];
@@ -821,21 +1104,59 @@ pub mod ffi {
     }
 }
 
-use crate::copp::constraints::ModePopConstraints;
+use crate::copp::constraints::{Constraints, ModePopConstraints};
 use crate::copp::copp2::opt2::copp2_socp::objective_value_copp2_opt;
 use crate::copp::copp3::opt3::copp3_socp::objective_value_copp3_opt;
-use crate::copp::{ClarabelOptionsBuilder, CoppObjective, InterpolationMode};
+use crate::copp::{
+    ClarabelOptionsBuilder, CoppObjective, InterpolationMode, ProblemInput, TorqueCoefficients,
+};
 use crate::path::{
-    OutOfRangeMode, Path, SmoothingConfig, SmoothingReport, SmoothingTolerance, SplineConfig,
+    OutOfRangeMode, Parametrization, Path, PathDerivatives, SmoothingConfig, SmoothingReport,
+    SmoothingTolerance, SplineConfig,
 };
 use crate::{
     diag::{PathError, RobotDynamicsError, Verbosity},
     path::{PathEvaluator2nd, PathEvaluator3rd},
-    robot::{Robot as RustRobot, RobotBasic, RobotTorque},
+    robot::{
+        Bound, Dynamics, KinematicLimits, LimitSet, PathInstance, PathSource, PointMass, Robot,
+        SignedBound, Space, TorqueLimits,
+    },
 };
+use scp::ScpSolverRun;
 use clarabel::solver::{DefaultSettings, DefaultSolution, LinearSolverInfo, SolverStatus};
 use cxx::UniquePtr;
 use nalgebra::{Const, DMatrix, DMatrixView, Dyn};
+use std::cell::{RefCell, UnsafeCell};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Run the body of one bridge function and turn a panic into an error.
+///
+/// A panic that reached the C++ side would abort the process; as an error it
+/// becomes a C++ exception.
+fn catch_bridge_panic<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => {
+            if let Some(msg) = payload.downcast_ref::<&'static str>() {
+                Err(format!("internal panic in solver bridge: {msg}"))
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                Err(format!("internal panic in solver bridge: {msg}"))
+            } else {
+                Err("internal panic in solver bridge".to_string())
+            }
+        }
+    }
+}
+
+/// Copy a slice received from C++, reporting a failed allocation as an error.
+fn try_clone_slice<T: Copy>(slice: &[T], name: &str) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(slice.len())
+        .map_err(|_| format!("{name}: allocation failed"))?;
+    out.extend_from_slice(slice);
+    Ok(out)
+}
 
 /// Rust adapter that implements [`PathEvaluator2nd`] by calling a C++ callback.
 ///
@@ -931,10 +1252,14 @@ impl PathEvaluator3rd for CppEvaluator3rd {
 ///
 /// The C++ facade stores this as `rust::Box<bridge::PathHandle>` inside a PIMPL.
 /// It is opaque to public C++ headers, so changing the Rust path representation
-/// does not change the public C++ ABI surface.
+/// does not change the public C++ ABI surface. The path sits behind an `Arc`
+/// so path instances can share it without copying it.
 pub struct PathHandle {
-    inner: Path,
+    inner: Arc<Path>,
 }
+
+const MAX_BRIDGE_MATRIX_ELEMS: usize = 1usize << 29;
+const MAX_BRIDGE_ROBOT_DIM: usize = 1usize << 20;
 
 fn optional_column_major_matrix(
     data: &[f64],
@@ -956,6 +1281,10 @@ fn optional_column_major_matrix(
             "path_from_waypoints: `{name}` leading_dim must be at least rows"
         ));
     }
+    let total_elems = rows
+        .checked_mul(cols)
+        .filter(|&count| count <= MAX_BRIDGE_MATRIX_ELEMS)
+        .ok_or_else(|| format!("path_from_waypoints: `{name}` matrix dimensions overflow"))?;
     let required_len = leading_dim
         .checked_mul(cols.saturating_sub(1))
         .and_then(|prefix| prefix.checked_add(rows))
@@ -966,9 +1295,15 @@ fn optional_column_major_matrix(
         ));
     }
 
-    Ok(Some(DMatrix::from_fn(rows, cols, |row, col| {
-        data[row + col * leading_dim]
-    })))
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(total_elems)
+        .map_err(|_| format!("path_from_waypoints: `{name}` matrix allocation failed"))?;
+    for col in 0..cols {
+        let start = col * leading_dim;
+        values.extend_from_slice(&data[start..start + rows]);
+    }
+    Ok(Some(DMatrix::from_vec(rows, cols, values)))
 }
 
 /// Owned position-only path-evaluation result.
@@ -1053,81 +1388,29 @@ pub struct Topp3SolverResult {
     objective_terms: Vec<f64>,
 }
 
-/// C++-backed robot model used by the C++ facade.
+/// Rust adapter that implements [`Dynamics`] by calling a C++ callback.
 ///
-/// When `inverse_dynamics` is `None`, this model behaves like Rust's `usize`
-/// point-mass model (`tau = ddq`). When a C++ callback is installed, torque
-/// constraints and objectives delegate each inverse-dynamics evaluation through
-/// the private `cxx` bridge.
-pub struct CppRobotModel {
+/// The C++ facade owns the user callback inside the bridge object, and the
+/// robot model owns this adapter for its whole life: the dynamics of a robot
+/// are fixed at construction. The dimension is cached so the model can read it
+/// without crossing the bridge.
+struct CppDynamics {
+    inner: UniquePtr<ffi::CppInverseDynamics>,
     dim: usize,
-    inverse_dynamics: Option<UniquePtr<ffi::CppInverseDynamics>>,
 }
 
-// SAFETY: Calls into the C++ inverse-dynamics callback are serialized by the
-// C++ bridge object. The public C++ contract also requires captured state to
-// remain valid for the callback lifetime.
-unsafe impl Send for CppRobotModel {}
-unsafe impl Sync for CppRobotModel {}
+// SAFETY: The C++ bridge object serializes calls into the user callback with a
+// mutex, and the public C++ contract requires captured state to stay valid for
+// the life of the robot and of every path instance of it.
+unsafe impl Send for CppDynamics {}
+// SAFETY: Same reasoning as `Send`.
+unsafe impl Sync for CppDynamics {}
 
-impl CppRobotModel {
-    fn new(dim: usize) -> Self {
-        Self {
-            dim,
-            inverse_dynamics: None,
-        }
-    }
-
-    fn with_inverse_dynamics(
-        inverse_dynamics: UniquePtr<ffi::CppInverseDynamics>,
-    ) -> Result<Self, String> {
-        if inverse_dynamics.is_null() {
-            return Err("Robot inverse_dynamics callback is null".into());
-        }
-        let dim = inverse_dynamics.dim();
-        if dim == 0 {
-            return Err("Robot inverse_dynamics dimension must be positive".into());
-        }
-        Ok(Self {
-            dim,
-            inverse_dynamics: Some(inverse_dynamics),
-        })
-    }
-
-    fn set_inverse_dynamics(
-        &mut self,
-        inverse_dynamics: UniquePtr<ffi::CppInverseDynamics>,
-    ) -> Result<(), String> {
-        if inverse_dynamics.is_null() {
-            return Err("Robot inverse_dynamics callback is null".into());
-        }
-        let dim = inverse_dynamics.dim();
-        if dim != self.dim {
-            return Err(format!(
-                "Robot inverse_dynamics dimension {dim} does not match robot dim {}",
-                self.dim
-            ));
-        }
-        self.inverse_dynamics = Some(inverse_dynamics);
-        Ok(())
-    }
-
-    fn clear_inverse_dynamics(&mut self) {
-        self.inverse_dynamics = None;
-    }
-
-    fn has_inverse_dynamics(&self) -> bool {
-        self.inverse_dynamics.is_some()
-    }
-}
-
-impl RobotBasic for CppRobotModel {
+impl Dynamics for CppDynamics {
     fn dim(&self) -> usize {
         self.dim
     }
-}
 
-impl RobotTorque for CppRobotModel {
     fn inverse_dynamics(
         &self,
         q: &[f64],
@@ -1135,10 +1418,9 @@ impl RobotTorque for CppRobotModel {
         ddq: &[f64],
         tau: &mut [f64],
     ) -> Result<(), RobotDynamicsError> {
-        if q.len() != self.dim
-            || dq.len() != self.dim
-            || ddq.len() != self.dim
-            || tau.len() != self.dim
+        if [q.len(), dq.len(), ddq.len(), tau.len()]
+            .iter()
+            .any(|&len| len != self.dim)
         {
             return Err(RobotDynamicsError::new(format!(
                 "inverse_dynamics received inconsistent dimensions: expected {}, got q={}, dq={}, ddq={}, tau={}",
@@ -1149,22 +1431,288 @@ impl RobotTorque for CppRobotModel {
                 tau.len()
             )));
         }
-
-        let Some(inverse_dynamics) = &self.inverse_dynamics else {
-            tau.copy_from_slice(ddq);
-            return Ok(());
-        };
-
-        inverse_dynamics
+        self.inner
             .inverse_dynamics(q, dq, ddq, tau)
             .map_err(|error| RobotDynamicsError::new(error.to_string()))
     }
 }
 
-/// Rust-side robot handle owned by the C++ facade.
-pub struct RobotHandle {
-    inner: RustRobot<CppRobotModel>,
+thread_local! {
+    // Message of the C++ bound function that failed during the current bridge
+    // call; see `with_callback_scope`.
+    static CALLBACK_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
+
+fn record_callback_failure(message: String) {
+    let _ = CALLBACK_FAILURE.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(message);
+        }
+    });
+}
+
+fn take_callback_failure() -> Option<String> {
+    CALLBACK_FAILURE
+        .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+fn restore_callback_failure(previous: Option<String>) {
+    let _ = CALLBACK_FAILURE.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = previous;
+        }
+    });
+}
+
+/// Run `run`, which may call C++ bound functions, and convert its error.
+///
+/// A bound function cannot return an error through the Rust core. A failing
+/// C++ function therefore records its message and reports `NaN`, which the
+/// core rejects with a generic message; that message is replaced here by the
+/// recorded one, so the C++ caller sees the text of the original exception.
+fn with_callback_scope<T>(
+    run: impl FnOnce() -> Result<T, crate::diag::CoppError>,
+) -> Result<T, String> {
+    let previous = take_callback_failure();
+    let outcome = run();
+    let failure = take_callback_failure();
+    restore_callback_failure(previous);
+    outcome.map_err(|error| failure.unwrap_or_else(|| copp_error_to_bridge_message(error)))
+}
+
+/// Rust adapter that evaluates a C++ function bound for [`Bound::from_fn`].
+struct CppBound {
+    inner: UniquePtr<ffi::CppBoundFunction>,
+    name: &'static str,
+    side: &'static str,
+}
+
+// SAFETY: The C++ bridge object serializes calls into the user function with a
+// mutex, and the public C++ contract requires captured state to stay valid
+// while a limit set holds the bound.
+unsafe impl Send for CppBound {}
+// SAFETY: Same reasoning as `Send`.
+unsafe impl Sync for CppBound {}
+
+impl CppBound {
+    fn call(&self, s: f64, out: &mut [f64]) {
+        if let Err(error) = self.inner.evaluate(s, out) {
+            record_callback_failure(
+                crate::diag::CoppError::InvalidInput(
+                    self.name.into(),
+                    format!(
+                        "the {} bound function failed at s = {s}: {error}",
+                        self.side
+                    ),
+                )
+                .to_string(),
+            );
+            out.fill(f64::NAN);
+        }
+    }
+}
+
+/// Names of the `LimitsBridge` fields, by bridge id.
+const LIMIT_FIELDS: &[&str] = &[
+    "component_velocity",
+    "component_acceleration",
+    "component_jerk",
+    "torque",
+];
+
+/// Names of the sides of a signed bound, by bridge id.
+const LIMIT_SIDES: [&str; 2] = ["max", "min"];
+
+/// Kinematic or torque limits sent from C++, one bound at a time.
+///
+/// `bounds[field][side]` uses the ids of `LIMIT_FIELDS` and `LIMIT_SIDES`. The
+/// C++ facade fills the fields of one public `KinematicLimits` value (fields
+/// `0..=2`) or one `TorqueLimits` value (field `3`).
+pub struct LimitsBridge {
+    bounds: [[Option<Bound>; 2]; LIMIT_FIELDS.len()],
+}
+
+/// Path derivatives copied from [`PathInstance::eval`].
+///
+/// Every matrix is flat column-major with shape `(rows, cols)`: one column per
+/// value of `s`.
+pub struct DerivativesResult {
+    rows: usize,
+    cols: usize,
+    q: Vec<f64>,
+    dq: Vec<f64>,
+    ddq: Vec<f64>,
+    dddq: Option<Vec<f64>>,
+}
+
+const BORROW_EXCLUSIVE: usize = usize::MAX;
+const BORROW_MAX_SHARED: usize = usize::MAX - 1;
+
+/// Value shared with C++ behind an atomic borrow flag.
+///
+/// Bridge methods take `&self`, and a C++ callback may re-enter the same
+/// handle while a method runs. Every access therefore takes a shared
+/// (`1..usize::MAX - 1`) or exclusive (`usize::MAX`) RAII guard first; a
+/// conflicting access fails with an error instead of aliasing `&mut`
+/// references across the FFI boundary.
+struct BorrowCell<T> {
+    name: &'static str,
+    borrows: AtomicUsize,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: Moving the cell moves the `T` inside it.
+unsafe impl<T: Send> Send for BorrowCell<T> {}
+// SAFETY: A shared guard hands out `&T`, which needs `T: Sync`. The exclusive
+// guard hands out `&mut T` only after the `0 -> usize::MAX` transition, so no
+// other guard exists; it may run on any thread holding a reference, which
+// needs `T: Send`.
+unsafe impl<T: Send + Sync> Sync for BorrowCell<T> {}
+
+struct ReadGuard<'a, T> {
+    cell: &'a BorrowCell<T>,
+}
+
+impl<T> std::ops::Deref for ReadGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: `self` holds a shared borrow (`1..usize::MAX - 1`), so no
+        // `WriteGuard` exists concurrently.
+        unsafe { &*self.cell.value.get() }
+    }
+}
+
+impl<T> Drop for ReadGuard<'_, T> {
+    fn drop(&mut self) {
+        let prev = self.cell.borrows.fetch_sub(1, Ordering::Release);
+        debug_assert!((1..BORROW_EXCLUSIVE).contains(&prev));
+    }
+}
+
+struct WriteGuard<'a, T> {
+    cell: &'a BorrowCell<T>,
+}
+
+impl<T> std::ops::Deref for WriteGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: `self` holds the exclusive borrow (`usize::MAX`).
+        unsafe { &*self.cell.value.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for WriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `self` holds the exclusive borrow (`usize::MAX`), so no other
+        // `ReadGuard` or `WriteGuard` exists.
+        unsafe { &mut *self.cell.value.get() }
+    }
+}
+
+impl<T> Drop for WriteGuard<'_, T> {
+    fn drop(&mut self) {
+        let prev = self.cell.borrows.swap(0, Ordering::Release);
+        debug_assert_eq!(prev, BORROW_EXCLUSIVE);
+    }
+}
+
+impl<T> BorrowCell<T> {
+    fn new(name: &'static str, value: T) -> Self {
+        Self {
+            name,
+            borrows: AtomicUsize::new(0),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    fn read(&self) -> Result<ReadGuard<'_, T>, String> {
+        let mut cur = self.borrows.load(Ordering::Relaxed);
+        loop {
+            if cur >= BORROW_MAX_SHARED {
+                return Err(format!(
+                    "{} is currently mutably borrowed (reentrant or concurrent access is not allowed)",
+                    self.name
+                ));
+            }
+            match self.borrows.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(ReadGuard { cell: self }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn write(&self) -> Result<WriteGuard<'_, T>, String> {
+        self.borrows
+            .compare_exchange(0, BORROW_EXCLUSIVE, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| WriteGuard { cell: self })
+            .map_err(|_| {
+                format!(
+                    "{} is currently borrowed (reentrant or concurrent mutation is not allowed)",
+                    self.name
+                )
+            })
+    }
+}
+
+/// Rust-side robot handle owned by C++ `copp::Robot`.
+///
+/// The robot model sits behind an `Arc` shared with every path instance of the
+/// robot, so an instance may outlive the C++ `Robot`.
+pub struct RobotHandle {
+    dim: usize,
+    has_dynamics: bool,
+    model: Arc<Robot>,
+}
+
+/// Rust-side path instance owned by C++ `copp::PathInstance`.
+///
+/// The instance shares the robot model, so it has no lifetime. `None` is the
+/// empty handle of `instance_none`: it stands for "no path instance" where a
+/// `ProblemInputBridge` needs a reference.
+pub struct InstanceHandle {
+    instance: Option<PathInstance<'static>>,
+}
+
+/// Rust-side limit set owned by C++ `copp::LimitSet`.
+pub struct LimitSetHandle {
+    /// The configuration space of the robot of the set.
+    config: Space,
+    limits: BorrowCell<LimitSet>,
+}
+
+/// Rust-side constraint rows owned by C++ `copp::Constraints`.
+///
+/// Solver problems borrow it through C++ `copp::ProblemInput`.
+pub struct RowsHandle {
+    rows: BorrowCell<Constraints>,
+}
+
+/// Rust-side torque coefficients owned by C++ `copp::TorqueCoefficients`.
+///
+/// `None` is the empty handle of `torque_none`, like the empty
+/// `InstanceHandle`.
+pub struct TorqueHandle {
+    coefficients: Option<TorqueCoefficients>,
+}
+
+// C++ holds the handles by reference and may read one from several threads.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<RobotHandle>();
+    shared::<InstanceHandle>();
+    shared::<LimitSetHandle>();
+    shared::<RowsHandle>();
+    shared::<TorqueHandle>();
+};
 
 /// Owned vector result returned across the private C++ bridge.
 ///
@@ -1216,6 +1764,7 @@ pub struct Copp2SocpResult {
 /// - `order`: spline order forwarded to Rust [`SplineConfig`].
 /// - `s_min`, `s_max`: path-parameter range.
 /// - `out_of_range_mode`: private bridge enum (`0 = Error`, `1 = Clamp`).
+/// - `parametrization`: private bridge enum (`0 = Uniform`).
 ///
 /// # Output
 /// Returns an opaque [`PathHandle`] that owns the Rust path. The C++ facade
@@ -1229,6 +1778,7 @@ fn path_from_waypoints(
     s_min: f64,
     s_max: f64,
     out_of_range_mode: u8,
+    parametrization: u8,
     start_state_data: &[f64],
     start_state_rows: usize,
     start_state_cols: usize,
@@ -1238,67 +1788,79 @@ fn path_from_waypoints(
     end_state_cols: usize,
     end_state_leading_dim: usize,
 ) -> Result<Box<PathHandle>, String> {
-    if rows == 0 {
-        return Err("path_from_waypoints: `rows` must be positive".into());
-    }
-    if cols < 2 {
-        return Err("path_from_waypoints: `cols` must be at least 2".into());
-    }
-    if leading_dim < rows {
-        return Err("path_from_waypoints: `leading_dim` must be at least `rows`".into());
-    }
-    let required_len = leading_dim
-        .checked_mul(cols - 1)
-        .and_then(|prefix| prefix.checked_add(rows))
-        .ok_or_else(|| "path_from_waypoints: matrix view size overflow".to_string())?;
-    if data.len() < required_len {
-        return Err("path_from_waypoints: matrix view data is shorter than shape".into());
-    }
-
-    let out_of_range_mode = match out_of_range_mode {
-        0 => OutOfRangeMode::Error,
-        1 => OutOfRangeMode::Clamp,
-        other => {
-            return Err(format!(
-                "path_from_waypoints: unsupported out_of_range_mode {other}"
-            ));
+    catch_bridge_panic(|| {
+        if rows == 0 {
+            return Err("path_from_waypoints: `rows` must be positive".into());
         }
-    };
+        if cols < 2 {
+            return Err("path_from_waypoints: `cols` must be at least 2".into());
+        }
+        if leading_dim < rows {
+            return Err("path_from_waypoints: `leading_dim` must be at least `rows`".into());
+        }
+        let required_len = leading_dim
+            .checked_mul(cols - 1)
+            .and_then(|prefix| prefix.checked_add(rows))
+            .ok_or_else(|| "path_from_waypoints: matrix view size overflow".to_string())?;
+        if data.len() < required_len {
+            return Err("path_from_waypoints: matrix view data is shorter than shape".into());
+        }
 
-    let waypoints = DMatrixView::from_slice_with_strides_generic(
-        data,
-        Dyn(rows),
-        Dyn(cols),
-        Const::<1>,
-        Dyn(leading_dim),
-    );
-    let start_state = optional_column_major_matrix(
-        start_state_data,
-        start_state_rows,
-        start_state_cols,
-        start_state_leading_dim,
-        "start_state",
-    )?;
-    let end_state = optional_column_major_matrix(
-        end_state_data,
-        end_state_rows,
-        end_state_cols,
-        end_state_leading_dim,
-        "end_state",
-    )?;
-    let config = SplineConfig {
-        order,
-        s_min,
-        s_max,
-        out_of_range_mode,
-        start_state,
-        end_state,
-        ..SplineConfig::default()
-    };
-    let inner = Path::from_waypoints_interpolating_view(waypoints, config)
-        .map_err(|error| error.to_string())?;
+        let out_of_range_mode = match out_of_range_mode {
+            0 => OutOfRangeMode::Error,
+            1 => OutOfRangeMode::Clamp,
+            other => {
+                return Err(format!(
+                    "path_from_waypoints: unsupported out_of_range_mode {other}"
+                ));
+            }
+        };
+        let parametrization = match parametrization {
+            0 => Parametrization::Uniform,
+            other => {
+                return Err(format!(
+                    "path_from_waypoints: unsupported parametrization {other}"
+                ));
+            }
+        };
 
-    Ok(Box::new(PathHandle { inner }))
+        let waypoints = DMatrixView::from_slice_with_strides_generic(
+            data,
+            Dyn(rows),
+            Dyn(cols),
+            Const::<1>,
+            Dyn(leading_dim),
+        );
+        let start_state = optional_column_major_matrix(
+            start_state_data,
+            start_state_rows,
+            start_state_cols,
+            start_state_leading_dim,
+            "start_state",
+        )?;
+        let end_state = optional_column_major_matrix(
+            end_state_data,
+            end_state_rows,
+            end_state_cols,
+            end_state_leading_dim,
+            "end_state",
+        )?;
+        let config = SplineConfig {
+            order,
+            parametrization,
+            s_min,
+            s_max,
+            out_of_range_mode,
+            start_state,
+            end_state,
+        };
+        let inner = Path::from_waypoints_interpolating_view(waypoints, config)
+            .map_err(|error| error.to_string())?;
+
+        Ok(Box::new(PathHandle {
+            inner: Arc::new(inner),
+        }))
+    })
 }
 
 /// Build a tolerance-fitted Rust path from a C++ waypoint matrix.
@@ -1322,41 +1884,54 @@ fn path_from_waypoints_fitting(
     axes: &[usize],
     parameters: &[f64],
 ) -> Result<Box<PathHandle>, String> {
-    let waypoints = matrix_from_bridge("path_from_waypoints_fitting: waypoints", data, desc)?;
-    if waypoints.nrows() == 0 {
-        return Err("path_from_waypoints_fitting: `rows` must be positive".into());
-    }
-    if waypoints.ncols() < 2 {
-        return Err("path_from_waypoints_fitting: `cols` must be at least 2".into());
-    }
-
-    let out_of_range_mode = match config.out_of_range_mode {
-        0 => OutOfRangeMode::Error,
-        1 => OutOfRangeMode::Clamp,
-        other => {
-            return Err(format!(
-                "path_from_waypoints_fitting: unsupported out_of_range_mode {other}"
-            ));
+    catch_bridge_panic(|| {
+        let waypoints = matrix_from_bridge("path_from_waypoints_fitting: waypoints", data, desc)?;
+        if waypoints.nrows() == 0 {
+            return Err("path_from_waypoints_fitting: `rows` must be positive".into());
         }
-    };
-    let tolerance = if tolerance_per_axis.is_empty() {
-        SmoothingTolerance::Uniform(config.tolerance)
-    } else {
-        SmoothingTolerance::PerAxis(tolerance_per_axis.to_vec())
-    };
+        if waypoints.ncols() < 2 {
+            return Err("path_from_waypoints_fitting: `cols` must be at least 2".into());
+        }
 
-    let smoothing = SmoothingConfig {
-        tolerance,
-        axes: config.has_axes.then(|| axes.to_vec()),
-        parameters: config.has_parameters.then(|| parameters.to_vec()),
-        max_refinements: config.max_refinements,
-        max_segments: config.max_segments,
-        out_of_range_mode,
-    };
-    let inner = Path::from_waypoints_fitting_view(waypoints.as_view(), smoothing)
-        .map_err(|error| error.to_string())?;
+        let out_of_range_mode = match config.out_of_range_mode {
+            0 => OutOfRangeMode::Error,
+            1 => OutOfRangeMode::Clamp,
+            other => {
+                return Err(format!(
+                    "path_from_waypoints_fitting: unsupported out_of_range_mode {other}"
+                ));
+            }
+        };
+        let tolerance = if tolerance_per_axis.is_empty() {
+            SmoothingTolerance::Uniform(config.tolerance)
+        } else {
+            SmoothingTolerance::PerAxis(try_clone_slice(
+                tolerance_per_axis,
+                "path_from_waypoints_fitting: tolerance_per_axis",
+            )?)
+        };
 
-    Ok(Box::new(PathHandle { inner }))
+        let smoothing = SmoothingConfig {
+            tolerance,
+            axes: config
+                .has_axes
+                .then(|| try_clone_slice(axes, "path_from_waypoints_fitting: axes"))
+                .transpose()?,
+            parameters: config
+                .has_parameters
+                .then(|| try_clone_slice(parameters, "path_from_waypoints_fitting: parameters"))
+                .transpose()?,
+            max_refinements: config.max_refinements,
+            max_segments: config.max_segments,
+            out_of_range_mode,
+        };
+        let inner = Path::from_waypoints_fitting_view(waypoints.as_view(), smoothing)
+            .map_err(|error| error.to_string())?;
+
+        Ok(Box::new(PathHandle {
+            inner: Arc::new(inner),
+        }))
+    })
 }
 
 /// Build a Rust path from a C++ batch evaluator up to second order.
@@ -1368,18 +1943,22 @@ fn path_from_evaluator_2nd(
     s_min: f64,
     s_max: f64,
 ) -> Result<Box<PathHandle>, String> {
-    if evaluator.is_null() {
-        return Err("path_from_evaluator_2nd: evaluator is null".into());
-    }
-    let dim = evaluator.dim();
-    let evaluator = CppEvaluator2nd {
-        inner: evaluator,
-        dim,
-    };
-    let inner =
-        Path::from_evaluator_2nd(evaluator, s_min, s_max).map_err(|error| error.to_string())?;
+    catch_bridge_panic(|| {
+        if evaluator.is_null() {
+            return Err("path_from_evaluator_2nd: evaluator is null".into());
+        }
+        let dim = evaluator.dim();
+        let evaluator = CppEvaluator2nd {
+            inner: evaluator,
+            dim,
+        };
+        let inner =
+            Path::from_evaluator_2nd(evaluator, s_min, s_max).map_err(|error| error.to_string())?;
 
-    Ok(Box::new(PathHandle { inner }))
+        Ok(Box::new(PathHandle {
+            inner: Arc::new(inner),
+        }))
+    })
 }
 
 /// Build a Rust path from a C++ batch evaluator up to third order.
@@ -1390,66 +1969,304 @@ fn path_from_evaluator_3rd(
     s_min: f64,
     s_max: f64,
 ) -> Result<Box<PathHandle>, String> {
-    if evaluator.is_null() {
-        return Err("path_from_evaluator_3rd: evaluator is null".into());
-    }
-    let dim = evaluator.dim();
-    let evaluator = CppEvaluator3rd {
-        inner: evaluator,
-        dim,
-    };
-    let inner =
-        Path::from_evaluator_3rd(evaluator, s_min, s_max).map_err(|error| error.to_string())?;
+    catch_bridge_panic(|| {
+        if evaluator.is_null() {
+            return Err("path_from_evaluator_3rd: evaluator is null".into());
+        }
+        let dim = evaluator.dim();
+        let evaluator = CppEvaluator3rd {
+            inner: evaluator,
+            dim,
+        };
+        let inner =
+            Path::from_evaluator_3rd(evaluator, s_min, s_max).map_err(|error| error.to_string())?;
 
-    Ok(Box::new(PathHandle { inner }))
+        Ok(Box::new(PathHandle {
+            inner: Arc::new(inner),
+        }))
+    })
 }
 
-/// Construct the Rust point-mass robot used by the C++ `Robot` and `Constraints`.
-///
-/// `capacity == 0` means "use the Rust default", matching the public C++
-/// constructor default. Positive values become explicit circular-buffer column
-/// capacity.
-/// Construct a Rust robot handle with point-mass inverse dynamics.
-///
-/// `capacity` preallocates station/constraint storage but does not change the
-/// logical station count. The returned handle backs both C++ `Robot` and
-/// independent `Constraints` depending on which facade object owns it.
-fn robot_new(dim: usize, capacity: usize) -> Result<Box<RobotHandle>, String> {
+/// Build an exact straight-line path from `start` to `end` on
+/// `[s_min, s_max]`.
+fn path_from_line_segment(
+    start: &[f64],
+    end: &[f64],
+    s_min: f64,
+    s_max: f64,
+    out_of_range_mode: u8,
+) -> Result<Box<PathHandle>, String> {
+    catch_bridge_panic(|| {
+        let out_of_range_mode = match out_of_range_mode {
+            0 => OutOfRangeMode::Error,
+            1 => OutOfRangeMode::Clamp,
+            other => {
+                return Err(format!(
+                    "path_from_line_segment: unsupported out_of_range_mode {other}"
+                ));
+            }
+        };
+        let inner = Path::from_line_segment(start, end, s_min, s_max, out_of_range_mode)
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(PathHandle {
+            inner: Arc::new(inner),
+        }))
+    })
+}
+
+/// Split a polyline, one waypoint per column, into exact straight-line
+/// paths, one per leg.
+fn path_from_polyline_legs(
+    data: &[f64],
+    desc: ffi::MatrixDescriptor,
+) -> Result<Box<PathList>, String> {
+    catch_bridge_panic(|| {
+        let waypoints = matrix_from_bridge("path_from_polyline_legs: waypoints", data, desc)?;
+        let legs = Path::from_polyline_legs(&waypoints).map_err(|error| error.to_string())?;
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(legs.len())
+            .map_err(|_| "path_from_polyline_legs: cannot allocate the list of paths".to_string())?;
+        paths.extend(legs.into_iter().map(Arc::new));
+        Ok(Box::new(PathList { paths }))
+    })
+}
+
+/// Paths in order, shared with the `copp::Path` objects they come from.
+pub struct PathList {
+    paths: Vec<Arc<Path>>,
+}
+
+impl PathList {
+    /// Number of paths.
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// The path at `index`, shared.
+    fn get(&self, index: usize) -> Result<Box<PathHandle>, String> {
+        self.paths
+            .get(index)
+            .map(|path| {
+                Box::new(PathHandle {
+                    inner: Arc::clone(path),
+                })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "PathList: index {index} is out of range for {} paths",
+                    self.paths.len()
+                )
+            })
+    }
+}
+
+/// Check the dimension of a robot created from C++.
+fn check_robot_dim(dim: usize) -> Result<(), String> {
     if dim == 0 {
         return Err("Robot: `dim` must be positive".into());
     }
-    let model = CppRobotModel::new(dim);
-    let inner = if capacity == 0 {
-        RustRobot::new(model)
-    } else {
-        RustRobot::with_capacity(model, capacity)
-    };
-    Ok(Box::new(RobotHandle { inner }))
+    if dim > MAX_BRIDGE_ROBOT_DIM {
+        return Err(format!(
+            "Robot: `dim` ({dim}) exceeds maximum supported dimension ({MAX_BRIDGE_ROBOT_DIM})"
+        ));
+    }
+    Ok(())
 }
 
-/// Construct a Rust robot handle with a C++ inverse-dynamics callback.
-/// Construct a Rust robot handle backed by a C++ inverse-dynamics callback.
+/// Construct a robot handle with `dim` joints and no dynamics.
+fn robot_new(dim: usize) -> Result<Box<RobotHandle>, String> {
+    catch_bridge_panic(|| {
+        check_robot_dim(dim)?;
+        let robot = Robot::new(dim).map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(RobotHandle::new(robot, false)))
+    })
+}
+
+/// Construct a robot handle whose dynamics call a C++ inverse-dynamics
+/// callback.
 ///
-/// The callback dimension is read before construction and must be positive.
-/// Torque constraints and torque objectives will cross the bridge for each
-/// inverse-dynamics evaluation.
+/// The callback dimension is read once and becomes the robot dimension. The
+/// dynamics stay fixed for the life of the robot.
 fn robot_new_with_inverse_dynamics(
     inverse_dynamics: UniquePtr<ffi::CppInverseDynamics>,
-    capacity: usize,
 ) -> Result<Box<RobotHandle>, String> {
-    let model = CppRobotModel::with_inverse_dynamics(inverse_dynamics)?;
-    let inner = if capacity == 0 {
-        RustRobot::new(model)
+    catch_bridge_panic(|| {
+        if inverse_dynamics.is_null() {
+            return Err("Robot: inverse_dynamics callback is null".into());
+        }
+        let dim = inverse_dynamics.dim();
+        check_robot_dim(dim)?;
+        let dynamics = CppDynamics {
+            inner: inverse_dynamics,
+            dim,
+        };
+        let robot = Robot::new(dim)
+            .and_then(|robot| robot.with_dynamics(dynamics))
+            .map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(RobotHandle::new(robot, true)))
+    })
+}
+
+/// Error of `with_dynamics` on a robot whose model a path instance shares.
+const DYNAMICS_AFTER_INSTANCE: &str = "Robot::with_dynamics: a path instance of the robot exists; attach the dynamics of a robot before its first path instance";
+
+/// Give the robot of `robot` the dynamics of a C++ inverse-dynamics callback,
+/// in place of those it has.
+///
+/// The model moves into the new handle, so its id and its spaces stay, and
+/// the space handles and limit sets of the robot remain valid. The old handle
+/// is released also when the call fails.
+// The bridge passes an opaque handle by value only as a `Box`.
+#[allow(clippy::boxed_local)]
+fn robot_with_inverse_dynamics(
+    robot: Box<RobotHandle>,
+    inverse_dynamics: UniquePtr<ffi::CppInverseDynamics>,
+) -> Result<Box<RobotHandle>, String> {
+    catch_bridge_panic(|| {
+        let model = robot.model;
+        let model = Arc::try_unwrap(model).map_err(|_| DYNAMICS_AFTER_INSTANCE.to_string())?;
+        if inverse_dynamics.is_null() {
+            return Err("Robot: inverse_dynamics callback is null".into());
+        }
+        let dim = inverse_dynamics.dim();
+        let dynamics = CppDynamics {
+            inner: inverse_dynamics,
+            dim,
+        };
+        let robot = model
+            .with_dynamics(dynamics)
+            .map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(RobotHandle::new(robot, true)))
+    })
+}
+
+/// Give the robot of `robot` point masses of `dim` coordinates, `tau = ddq`,
+/// in place of the dynamics it has.
+///
+/// As in `robot_with_inverse_dynamics`, the model moves into the new handle,
+/// and the old handle is released also when the call fails.
+// The bridge passes an opaque handle by value only as a `Box`.
+#[allow(clippy::boxed_local)]
+fn robot_with_point_mass(
+    robot: Box<RobotHandle>,
+    dim: usize,
+) -> Result<Box<RobotHandle>, String> {
+    catch_bridge_panic(|| {
+        let model = robot.model;
+        let model = Arc::try_unwrap(model).map_err(|_| DYNAMICS_AFTER_INSTANCE.to_string())?;
+        let robot = model
+            .with_dynamics(PointMass::new(dim))
+            .map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(RobotHandle::new(robot, true)))
+    })
+}
+
+/// Construct an empty `LimitsBridge`: no field set.
+fn limits_new() -> Box<LimitsBridge> {
+    Box::new(LimitsBridge {
+        bounds: Default::default(),
+    })
+}
+
+/// Station capacity of bare constraint rows created with `capacity == 0`.
+const DEFAULT_CONSTRAINTS_CAPACITY: usize = 1000;
+
+/// Construct empty constraint rows with room for `capacity` stations.
+///
+/// `capacity == 0` selects the default; the rows grow as needed either way.
+fn constraints_new(capacity: usize) -> Result<Box<RowsHandle>, String> {
+    catch_bridge_panic(|| {
+        let capacity = if capacity == 0 {
+            DEFAULT_CONSTRAINTS_CAPACITY
+        } else {
+            capacity
+        };
+        let constraints =
+            Constraints::with_capacity(capacity).map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(RowsHandle::new(constraints)))
+    })
+}
+
+/// The handle of `space`, as C++ stores it.
+fn space_to_bridge(space: Space) -> ffi::SpaceBridge {
+    let (robot, index, components) = space.to_parts();
+    ffi::SpaceBridge {
+        robot,
+        index,
+        components,
+    }
+}
+
+/// The space that a C++ handle names. `config` is the configuration space of
+/// the robot at hand.
+///
+/// A handle of another robot converts as it is, and the core rejects it by the
+/// id of its robot. A handle of this robot must name one of its spaces. The
+/// handle that C++ constructs by default has the robot id `0` and names no
+/// space.
+fn space_from_bridge(config: Space, space: ffi::SpaceBridge) -> Result<Space, String> {
+    if space.robot == 0 {
+        return Err(
+            "the space handle names no space: get one from a robot, for example Robot::config"
+                .into(),
+        );
+    }
+    let handle = Space::from_parts(space.robot, space.index, space.components);
+    if config.check_same_robot(handle, "Space").is_ok() && handle != config {
+        return Err("the space handle does not name a space of this robot".into());
+    }
+    Ok(handle)
+}
+
+/// Path derivatives from bridged matrix views, one column per station.
+#[allow(clippy::too_many_arguments)]
+fn derivatives_from_bridge(
+    q_data: &[f64],
+    q_desc: ffi::MatrixDescriptor,
+    dq_data: &[f64],
+    dq_desc: ffi::MatrixDescriptor,
+    ddq_data: &[f64],
+    ddq_desc: ffi::MatrixDescriptor,
+    has_dddq: bool,
+    dddq_data: &[f64],
+    dddq_desc: ffi::MatrixDescriptor,
+) -> Result<PathDerivatives, String> {
+    let q = matrix_from_bridge("q", q_data, q_desc)?;
+    let dq = matrix_from_bridge("dq", dq_data, dq_desc)?;
+    let ddq = matrix_from_bridge("ddq", ddq_data, ddq_desc)?;
+    let dddq = if has_dddq {
+        Some(matrix_from_bridge("dddq", dddq_data, dddq_desc)?)
     } else {
-        RustRobot::with_capacity(model, capacity)
+        None
     };
-    Ok(Box::new(RobotHandle { inner }))
+    Ok(PathDerivatives {
+        q,
+        dq: Some(dq),
+        ddq: Some(ddq),
+        dddq,
+    })
+}
+
+/// Format a [`CoppError`](crate::diag::CoppError) for transport across `cxx` to C++.
+///
+/// `bindings/cpp/include/copp/core.hpp::detail::status_from_bridge_message`
+/// classifies the returned text into `copp::Status`:
+/// - `CoppError::Infeasible` (`"... reported an infeasibility: ..."`) -> `Status::infeasible`
+/// - `CoppError::Unbounded` (`"... reported an unboundedness: ..."`) -> `Status::unbounded`
+/// - `CoppError::ClarabelSolverError` / `ClarabelSolverStatus` / `Other` -> `Status::solver_error`
+/// - All other validation/model errors -> `Status::invalid_input`
+fn copp_error_to_bridge_message(error: crate::diag::CoppError) -> String {
+    error.to_string()
 }
 
 /// Compute second-order segment profile `b` from node profile `a`.
 fn a_to_b_topp2(s: &[f64], a: &[f64]) -> Result<Box<VecF64Result>, String> {
-    let values = crate::solver::topp2_ra::a_to_b_topp2(s, a).map_err(|error| error.to_string())?;
-    Ok(Box::new(VecF64Result { values }))
+    catch_bridge_panic(|| {
+        let values =
+            crate::solver::topp2_ra::a_to_b_topp2(s, a).map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(VecF64Result { values }))
+    })
 }
 
 /// Sample `s(t)` on a generated uniform time grid for a TOPP2 profile.
@@ -1461,14 +2278,16 @@ fn t_to_s_topp2_uniform(
     dt: f64,
     include_final: bool,
 ) -> Result<Box<VecF64Result>, String> {
-    let values = crate::solver::topp2_ra::t_to_s_topp2(
-        s,
-        a,
-        t_s,
-        InterpolationMode::UniformTimeGrid(t0, dt, include_final),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Box::new(VecF64Result { values }))
+    catch_bridge_panic(|| {
+        let values = crate::solver::topp2_ra::t_to_s_topp2(
+            s,
+            a,
+            t_s,
+            InterpolationMode::UniformTimeGrid(t0, dt, include_final),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Box::new(VecF64Result { values }))
+    })
 }
 
 /// Sample `s(t)` at explicit query times for a TOPP2 profile.
@@ -1478,14 +2297,16 @@ fn t_to_s_topp2_samples(
     t_s: &[f64],
     t_sample: &[f64],
 ) -> Result<Box<VecF64Result>, String> {
-    let values = crate::solver::topp2_ra::t_to_s_topp2(
-        s,
-        a,
-        t_s,
-        InterpolationMode::NonUniformTimeGrid(t_sample),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Box::new(VecF64Result { values }))
+    catch_bridge_panic(|| {
+        let values = crate::solver::topp2_ra::t_to_s_topp2(
+            s,
+            a,
+            t_s,
+            InterpolationMode::NonUniformTimeGrid(t_sample),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Box::new(VecF64Result { values }))
+    })
 }
 
 /// Compute cumulative time profile `t(s)` from a TOPP3/COPP3 profile.
@@ -1497,30 +2318,33 @@ fn s_to_t_topp3(
     num_stationary_end: usize,
     t0: f64,
 ) -> Box<TimeProfile2Result> {
-    match crate::copp::copp3::stable::basic::s_to_t_topp3(
-        s,
-        (a, b, (num_stationary_start, num_stationary_end)),
-        t0,
-    ) {
+    match catch_bridge_panic(|| {
+        crate::copp::copp3::stable::basic::s_to_t_topp3(
+            s,
+            (a, b, (num_stationary_start, num_stationary_end)),
+            t0,
+        )
+        .map_err(|error| error.to_string())
+    }) {
         Ok((t_final, t_s)) => Box::new(TimeProfile2Result {
             ok: true,
             message: String::new(),
             t_final,
             t_s,
         }),
-        Err(error) => Box::new(TimeProfile2Result {
+        Err(message) => Box::new(TimeProfile2Result {
             ok: false,
-            message: error.to_string(),
+            message,
             t_final: f64::NAN,
             t_s: Vec::new(),
         }),
     }
 }
 
-/// Adjust a TOPP3/COPP3 profile in place so interpolated `a(s)` stays positive.
+/// Attempt local repairs of interpolated `a(s)` in place.
 ///
-/// Returns `Ok(false)` when the Rust post-processing could not repair every
-/// interval; invalid input (lengths, finiteness, ordering) is an error.
+/// Returns `Ok(false)` if any attempted repair reported a failure.
+/// Invalid input (lengths, finiteness, ordering) is an error.
 fn force_positive_a_3rd(
     s: &[f64],
     a: &mut [f64],
@@ -1529,12 +2353,14 @@ fn force_positive_a_3rd(
     num_stationary_end: usize,
     a_min: f64,
 ) -> Result<bool, String> {
-    crate::solver::topp3_socp::force_positive_a(
-        (a, b, (num_stationary_start, num_stationary_end)),
-        s,
-        a_min,
-    )
-    .map_err(|error| error.to_string())
+    catch_bridge_panic(|| {
+        crate::solver::topp3_socp::force_positive_a(
+            (a, b, (num_stationary_start, num_stationary_end)),
+            s,
+            a_min,
+        )
+        .map_err(|error| error.to_string())
+    })
 }
 
 /// Sample `s(t)` on a generated uniform time grid for a TOPP3/COPP3 profile.
@@ -1549,14 +2375,16 @@ fn t_to_s_topp3_uniform(
     dt: f64,
     include_final: bool,
 ) -> Result<Box<VecF64Result>, String> {
-    let values = crate::copp::copp3::stable::basic::t_to_s_topp3(
-        s,
-        (a, b, (num_stationary_start, num_stationary_end)),
-        t_s,
-        InterpolationMode::UniformTimeGrid(t0, dt, include_final),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Box::new(VecF64Result { values }))
+    catch_bridge_panic(|| {
+        let values = crate::copp::copp3::stable::basic::t_to_s_topp3(
+            s,
+            (a, b, (num_stationary_start, num_stationary_end)),
+            t_s,
+            InterpolationMode::UniformTimeGrid(t0, dt, include_final),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Box::new(VecF64Result { values }))
+    })
 }
 
 /// Sample `s(t)` at explicit query times for a TOPP3/COPP3 profile.
@@ -1569,14 +2397,16 @@ fn t_to_s_topp3_samples(
     t_s: &[f64],
     t_sample: &[f64],
 ) -> Result<Box<VecF64Result>, String> {
-    let values = crate::copp::copp3::stable::basic::t_to_s_topp3(
-        s,
-        (a, b, (num_stationary_start, num_stationary_end)),
-        t_s,
-        InterpolationMode::NonUniformTimeGrid(t_sample),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Box::new(VecF64Result { values }))
+    catch_bridge_panic(|| {
+        let values = crate::copp::copp3::stable::basic::t_to_s_topp3(
+            s,
+            (a, b, (num_stationary_start, num_stationary_end)),
+            t_s,
+            InterpolationMode::NonUniformTimeGrid(t_sample),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Box::new(VecF64Result { values }))
+    })
 }
 
 /// Convert an internal C++ matrix descriptor plus data slice into an owned
@@ -1623,6 +2453,11 @@ fn matrix_from_bridge(
         ));
     }
 
+    let total_elems = desc
+        .rows
+        .checked_mul(desc.cols)
+        .filter(|&count| count <= MAX_BRIDGE_MATRIX_ELEMS)
+        .ok_or_else(|| format!("{name}: matrix dimensions overflow"))?;
     let required_len = match desc.layout {
         0 => desc
             .leading_dim
@@ -1643,30 +2478,23 @@ fn matrix_from_bridge(
         ));
     }
 
-    Ok(DMatrix::from_fn(desc.rows, desc.cols, |row, col| {
-        if desc.layout == 0 {
-            data[row + col * desc.leading_dim]
-        } else {
-            data[col + row * desc.leading_dim]
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(total_elems)
+        .map_err(|_| format!("{name}: matrix allocation failed"))?;
+    if desc.layout == 0 {
+        for col in 0..desc.cols {
+            let start = col * desc.leading_dim;
+            values.extend_from_slice(&data[start..start + desc.rows]);
         }
-    }))
-}
-
-/// Return the number of station columns requested by a broadcast limit.
-///
-/// A zero `length` is the C++ sentinel for "infer from the current stored
-/// station window". The Rust robot APIs require an explicit `ncols`, so the
-/// bridge translates the sentinel here.
-fn inferred_limit_length(
-    robot: &RustRobot<CppRobotModel>,
-    start_idx_s: usize,
-    length: usize,
-) -> usize {
-    if length != 0 {
-        length
     } else {
-        robot.constraints.idx_s_end().saturating_sub(start_idx_s)
+        for col in 0..desc.cols {
+            for row in 0..desc.rows {
+                values.push(data[col + row * desc.leading_dim]);
+            }
+        }
     }
+    Ok(DMatrix::from_vec(desc.rows, desc.cols, values))
 }
 
 /// Convert the private bridge verbosity id into Rust diagnostics verbosity.
@@ -2092,55 +2920,19 @@ fn clarabel_default_options() -> ffi::ClarabelOptionsBridge {
     clarabel_options_to_bridge(&options)
 }
 
-/// Dispatch one physical limit family to the corresponding Rust robot method.
-///
-/// `kind` is a private bridge enum:
-/// - `0`: velocity
-/// - `1`: acceleration
-/// - `2`: jerk
-/// - `3`: torque, using point-mass dynamics or a C++ inverse-dynamics callback
-fn add_limits_from_matrices(
-    robot: &mut RustRobot<CppRobotModel>,
-    kind: u8,
-    upper: &DMatrix<f64>,
-    lower: &DMatrix<f64>,
-    start_idx_s: usize,
-) -> Result<(), String> {
-    if upper.ncols() == 0 {
-        return Ok(());
-    }
-    match kind {
-        0 => robot
-            .with_axial_velocity(&upper.as_view(), &lower.as_view(), start_idx_s)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-        1 => robot
-            .with_axial_acceleration(&upper.as_view(), &lower.as_view(), start_idx_s)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-        2 => robot
-            .with_axial_jerk(&upper.as_view(), &lower.as_view(), start_idx_s)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-        3 => robot
-            .with_axial_torque(&upper.as_view(), &lower.as_view(), start_idx_s)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-        other => Err(format!("unsupported axial limit kind {other}")),
-    }
-}
-
 fn s_to_t_topp2(s: &[f64], a: &[f64], t0: f64) -> Box<TimeProfile2Result> {
-    match crate::solver::topp2_ra::s_to_t_topp2(s, a, t0) {
+    match catch_bridge_panic(|| {
+        crate::solver::topp2_ra::s_to_t_topp2(s, a, t0).map_err(|error| error.to_string())
+    }) {
         Ok((t_final, t_s)) => Box::new(TimeProfile2Result {
             ok: true,
             message: String::new(),
             t_final,
             t_s,
         }),
-        Err(error) => Box::new(TimeProfile2Result {
+        Err(message) => Box::new(TimeProfile2Result {
             ok: false,
-            message: error.to_string(),
+            message,
             t_final: f64::NAN,
             t_s: Vec::new(),
         }),
@@ -2161,53 +2953,59 @@ impl PathHandle {
     }
 
     fn evaluate_q(&self, s: &[f64]) -> Result<Box<PathEvalQResult>, String> {
-        let out = self
-            .inner
-            .evaluate_q(s)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(PathEvalQResult {
-            q: out.q.as_slice().to_vec(),
-        }))
+        catch_bridge_panic(|| {
+            let out = self
+                .inner
+                .evaluate_q(s)
+                .map_err(|error| error.to_string())?;
+            Ok(Box::new(PathEvalQResult {
+                q: out.q.data.into(),
+            }))
+        })
     }
 
     fn evaluate_up_to_2nd(&self, s: &[f64]) -> Result<Box<PathEval2Result>, String> {
-        let out = self
-            .inner
-            .evaluate_up_to_2nd(s)
-            .map_err(|error| error.to_string())?;
-        let dq = out
-            .dq
-            .ok_or_else(|| "evaluate_up_to_2nd: Rust path did not return dq".to_string())?;
-        let ddq = out
-            .ddq
-            .ok_or_else(|| "evaluate_up_to_2nd: Rust path did not return ddq".to_string())?;
-        Ok(Box::new(PathEval2Result {
-            q: out.q.as_slice().to_vec(),
-            dq: dq.as_slice().to_vec(),
-            ddq: ddq.as_slice().to_vec(),
-        }))
+        catch_bridge_panic(|| {
+            let out = self
+                .inner
+                .evaluate_up_to_2nd(s)
+                .map_err(|error| error.to_string())?;
+            let dq = out
+                .dq
+                .ok_or_else(|| "evaluate_up_to_2nd: Rust path did not return dq".to_string())?;
+            let ddq = out
+                .ddq
+                .ok_or_else(|| "evaluate_up_to_2nd: Rust path did not return ddq".to_string())?;
+            Ok(Box::new(PathEval2Result {
+                q: out.q.data.into(),
+                dq: dq.data.into(),
+                ddq: ddq.data.into(),
+            }))
+        })
     }
 
     fn evaluate_up_to_3rd(&self, s: &[f64]) -> Result<Box<PathEval3Result>, String> {
-        let out = self
-            .inner
-            .evaluate_up_to_3rd(s)
-            .map_err(|error| error.to_string())?;
-        let dq = out
-            .dq
-            .ok_or_else(|| "evaluate_up_to_3rd: Rust path did not return dq".to_string())?;
-        let ddq = out
-            .ddq
-            .ok_or_else(|| "evaluate_up_to_3rd: Rust path did not return ddq".to_string())?;
-        let dddq = out
-            .dddq
-            .ok_or_else(|| "evaluate_up_to_3rd: Rust path did not return dddq".to_string())?;
-        Ok(Box::new(PathEval3Result {
-            q: out.q.as_slice().to_vec(),
-            dq: dq.as_slice().to_vec(),
-            ddq: ddq.as_slice().to_vec(),
-            dddq: dddq.as_slice().to_vec(),
-        }))
+        catch_bridge_panic(|| {
+            let out = self
+                .inner
+                .evaluate_up_to_3rd(s)
+                .map_err(|error| error.to_string())?;
+            let dq = out
+                .dq
+                .ok_or_else(|| "evaluate_up_to_3rd: Rust path did not return dq".to_string())?;
+            let ddq = out
+                .ddq
+                .ok_or_else(|| "evaluate_up_to_3rd: Rust path did not return ddq".to_string())?;
+            let dddq = out
+                .dddq
+                .ok_or_else(|| "evaluate_up_to_3rd: Rust path did not return dddq".to_string())?;
+            Ok(Box::new(PathEval3Result {
+                q: out.q.data.into(),
+                dq: dq.data.into(),
+                ddq: ddq.data.into(),
+                dddq: dddq.data.into(),
+            }))
+        })
     }
 
     fn smoothing_report(&self) -> Box<SmoothingReportResult> {
@@ -2218,941 +3016,634 @@ impl PathHandle {
 }
 
 impl RobotHandle {
-    /// Return robot/path dimension.
+    fn new(robot: Robot, has_dynamics: bool) -> Self {
+        Self {
+            dim: robot.dim(),
+            has_dynamics,
+            model: Arc::new(robot),
+        }
+    }
+
+    /// Return the number of joints.
     fn dim(&self) -> usize {
-        self.inner.dim()
+        self.dim
     }
 
-    /// Return the number of stored station samples.
-    fn len(&self) -> usize {
-        self.inner.constraints.len()
-    }
-
-    /// Return allocated station-buffer capacity.
-    fn capacity(&self) -> usize {
-        self.inner.constraints.capacity()
-    }
-
-    /// Return whether the constraint buffer is empty.
-    fn is_empty(&self) -> bool {
-        self.inner.constraints.is_empty()
-    }
-
-    /// Return the first global station id in the active logical window.
-    fn idx_s_start(&self) -> usize {
-        self.inner.constraints.idx_s_start()
-    }
-
-    /// Return the exclusive end global station id in the active logical window.
-    fn idx_s_end(&self) -> usize {
-        self.inner.constraints.idx_s_end()
-    }
-
-    /// Export station samples over `[idx_s_from, idx_s_to)`.
-    fn s_values(&self, idx_s_from: usize, idx_s_to: usize) -> Result<Box<VecF64Result>, String> {
-        let values = self
-            .inner
-            .constraints
-            .s_vec(idx_s_from, idx_s_to)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(VecF64Result { values }))
-    }
-
-    /// Export first-order upper bounds over `[idx_s_from, idx_s_to)`.
-    fn amax_values(&self, idx_s_from: usize, idx_s_to: usize) -> Result<Box<VecF64Result>, String> {
-        let values = self
-            .inner
-            .constraints
-            .amax_vec(idx_s_from, idx_s_to)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(VecF64Result { values }))
-    }
-
-    /// Read one station value by global station id.
-    fn s_value(&self, idx_s: usize) -> Result<f64, String> {
-        self.inner
-            .constraints
-            .get_s(idx_s)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Read one first-order upper bound by global station id.
-    fn amax_value(&self, idx_s: usize) -> Result<f64, String> {
-        self.inner
-            .constraints
-            .get_amax(idx_s)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Return whether a C++ inverse-dynamics callback is installed.
+    /// Return whether the robot calls C++ inverse dynamics.
     fn has_inverse_dynamics(&self) -> bool {
-        self.inner.model().has_inverse_dynamics()
+        self.has_dynamics
     }
 
-    /// Replace the C++ inverse-dynamics callback.
-    fn set_inverse_dynamics(
-        &mut self,
-        inverse_dynamics: UniquePtr<ffi::CppInverseDynamics>,
-    ) -> Result<(), String> {
-        self.inner
-            .model_mut()
-            .set_inverse_dynamics(inverse_dynamics)
+    /// Return the configuration space.
+    fn config(&self) -> ffi::SpaceBridge {
+        space_to_bridge(self.model.config())
     }
 
-    /// Restore point-mass torque evaluation.
-    fn clear_inverse_dynamics(&mut self) {
-        self.inner.model_mut().clear_inverse_dynamics();
-    }
-
-    /// Append strictly increasing station samples to the robot.
-    fn append_s(&mut self, s: &[f64]) -> Result<(), String> {
-        self.inner
-            .with_s(s)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    /// Build a validated Rust TOPP2 problem over this handle's constraint buffer.
-    fn with_topp2_problem<R>(
+    /// Put a path given in `space` on the stations `s`; the instance shares
+    /// the robot model.
+    fn track(
         &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-        f: impl FnOnce(&crate::solver::topp2_ra::Topp2Problem<'_>) -> Result<R, crate::diag::CoppError>,
-    ) -> Result<R, String> {
-        let problem = crate::solver::topp2_ra::Topp2ProblemBuilder::with_constraint(
-            &self.inner.constraints,
-            (idx_s_start, idx_s_final),
-            (a_start, a_final),
-        )
-        .build()
-        .map_err(|error| error.to_string())?;
-        f(&problem).map_err(|error| error.to_string())
+        space: ffi::SpaceBridge,
+        source: PathSource,
+        s: &[f64],
+    ) -> Result<Box<InstanceHandle>, String> {
+        let model = &self.model;
+        let space = space_from_bridge(model.config(), space)?;
+        let instance = with_callback_scope(|| model.track_shared(space, source, s))?;
+        Ok(Box::new(InstanceHandle {
+            instance: Some(instance),
+        }))
     }
 
-    /// Validate a TOPP2 problem descriptor and return its closed interval length.
-    fn topp2_problem_s_len(
+    /// Put a continuous path on the stations `s`; the instance shares the
+    /// robot model and the path.
+    fn track_path(
         &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-    ) -> Result<usize, String> {
-        self.with_topp2_problem(idx_s_start, idx_s_final, a_start, a_final, |problem| {
-            Ok(problem.s_len())
+        space: ffi::SpaceBridge,
+        path: &PathHandle,
+        s: &[f64],
+    ) -> Result<Box<InstanceHandle>, String> {
+        catch_bridge_panic(|| {
+            self.track(space, PathSource::Path(Arc::clone(&path.inner)), s)
         })
     }
 
-    /// Validate a COPP2 problem descriptor and return its closed interval length.
+    /// Put derivatives sampled at the stations `s` on a new path instance.
     #[allow(clippy::too_many_arguments)]
-    fn copp2_problem_s_len(
+    fn track_derivatives(
         &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-        objectives: &[ffi::ObjectiveDescriptor],
-        objective_data: &[f64],
-    ) -> Result<usize, String> {
-        let objectives = objectives_from_bridge(objectives, objective_data)?;
-        let problem = crate::solver::copp2_socp::Copp2ProblemBuilder::new(
-            &self.inner,
-            (idx_s_start, idx_s_final),
-            (a_start, a_final),
-            &objectives,
-        )
-        .build()
-        .map_err(|error| error.to_string())?;
-        Ok(problem.s_len())
-    }
-
-    /// Evaluate maximum TOPP2 violation magnitudes for node profile `a`.
-    fn exceed_topp2(&self, idx_s_start: usize, a: &[f64]) -> ffi::ExceedTopp2Bridge {
-        let (exceed_1order, exceed_2order) = self.inner.constraints.exceed_topp2(idx_s_start, a);
-        ffi::ExceedTopp2Bridge {
-            exceed_1order,
-            exceed_2order,
-        }
-    }
-
-    /// Evaluate maximum TOPP3 violation magnitudes for node profile `(a, b)`.
-    fn exceed_topp3(
-        &self,
-        idx_s_start: usize,
-        a: &[f64],
-        b: &[f64],
-        num_stationary_start: usize,
-        num_stationary_end: usize,
-    ) -> ffi::ExceedTopp3Bridge {
-        let (exceed_1order, exceed_2order, exceed_3order) = self.inner.constraints.exceed_topp3(
-            idx_s_start,
-            a,
-            b,
-            (num_stationary_start, num_stationary_end),
-        );
-        ffi::ExceedTopp3Bridge {
-            exceed_1order,
-            exceed_2order,
-            exceed_3order,
-        }
-    }
-
-    /// Compute backward-only TOPP2 reachable intervals.
-    #[allow(clippy::too_many_arguments)]
-    fn reach_set2_backward(
-        &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-        lp_feas_tol: f64,
-        a_cmp_abs_tol: f64,
-        a_cmp_rel_tol: f64,
-        verbosity: u8,
-    ) -> Result<Box<ReachSet2Result>, String> {
-        let options =
-            reach_set2_options_from_bridge(lp_feas_tol, a_cmp_abs_tol, a_cmp_rel_tol, verbosity)?;
-        self.with_topp2_problem(idx_s_start, idx_s_final, a_start, a_final, |problem| {
-            crate::solver::reach_set2::reach_set2_backward(problem, &options)
-        })
-        .map(|reach| {
-            Box::new(ReachSet2Result {
-                a_max: reach.a_max,
-                a_min: reach.a_min,
-            })
-        })
-    }
-
-    /// Compute bidirectional TOPP2 reachable intervals.
-    #[allow(clippy::too_many_arguments)]
-    fn reach_set2_bidirectional(
-        &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-        lp_feas_tol: f64,
-        a_cmp_abs_tol: f64,
-        a_cmp_rel_tol: f64,
-        verbosity: u8,
-    ) -> Result<Box<ReachSet2Result>, String> {
-        let options =
-            reach_set2_options_from_bridge(lp_feas_tol, a_cmp_abs_tol, a_cmp_rel_tol, verbosity)?;
-        self.with_topp2_problem(idx_s_start, idx_s_final, a_start, a_final, |problem| {
-            crate::solver::reach_set2::reach_set2_bidirectional(problem, &options)
-        })
-        .map(|reach| {
-            Box::new(ReachSet2Result {
-                a_max: reach.a_max,
-                a_min: reach.a_min,
-            })
-        })
-    }
-
-    /// Solve TOPP2-RA and return the node profile `a(s)`.
-    #[allow(clippy::too_many_arguments)]
-    fn topp2_ra_solve(
-        &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-        lp_feas_tol: f64,
-        a_cmp_abs_tol: f64,
-        a_cmp_rel_tol: f64,
-        verbosity: u8,
-    ) -> Result<Box<VecF64Result>, String> {
-        let options =
-            reach_set2_options_from_bridge(lp_feas_tol, a_cmp_abs_tol, a_cmp_rel_tol, verbosity)?;
-        let values =
-            self.with_topp2_problem(idx_s_start, idx_s_final, a_start, a_final, |problem| {
-                crate::solver::topp2_ra::topp2_ra(problem, &options)
-            })?;
-        Ok(Box::new(VecF64Result { values }))
-    }
-
-    /// Solve COPP2-SOCP and return only the accepted `a(s)` profile.
-    #[allow(clippy::too_many_arguments)]
-    fn copp2_socp_solve(
-        &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-        objectives: &[ffi::ObjectiveDescriptor],
-        objective_data: &[f64],
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<VecF64Result>, String> {
-        let objectives = objectives_from_bridge(objectives, objective_data)?;
-        let options = clarabel_options_from_bridge(options)?;
-        let problem = crate::solver::copp2_socp::Copp2ProblemBuilder::new(
-            &self.inner,
-            (idx_s_start, idx_s_final),
-            (a_start, a_final),
-            &objectives,
-        )
-        .build()
-        .map_err(|error| error.to_string())?;
-        let values = crate::solver::copp2_socp::copp2_socp(&problem, &options)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(VecF64Result { values }))
-    }
-
-    /// Solve COPP2-SOCP and return full Clarabel diagnostics.
-    #[allow(clippy::too_many_arguments)]
-    fn copp2_socp_solve_expert(
-        &self,
-        idx_s_start: usize,
-        idx_s_final: usize,
-        a_start: f64,
-        a_final: f64,
-        objectives: &[ffi::ObjectiveDescriptor],
-        objective_data: &[f64],
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<Copp2SocpResult>, String> {
-        let objectives = objectives_from_bridge(objectives, objective_data)?;
-        let options = clarabel_options_from_bridge(options)?;
-        let problem = crate::solver::copp2_socp::Copp2ProblemBuilder::new(
-            &self.inner,
-            (idx_s_start, idx_s_final),
-            (a_start, a_final),
-            &objectives,
-        )
-        .build()
-        .map_err(|error| error.to_string())?;
-        let expert = crate::solver::copp2_socp::copp2_socp_expert_with_info(&problem, &options)
-            .map_err(|error| error.to_string())?;
-        let objective_breakdown = expert.result.as_ref().map(|a| {
-            objective_value_copp2_opt(&self.inner, problem.idx_s_interval.0, &objectives, a)
-        });
-        Ok(Box::new(copp2_result_from_solution(
-            expert.result,
-            expert.solution,
-            expert.linsolver,
-            objective_breakdown,
-        )))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_topp3_problem<R>(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        f: impl FnOnce(
-            &crate::copp::copp3::stable::basic::Topp3Problem<'_>,
-        ) -> Result<R, crate::diag::CoppError>,
-    ) -> Result<R, String> {
-        let linearization_mode = linearization_mode_from_bridge(b_linearization);
-        let problem = crate::solver::topp3_lp::Topp3ProblemBuilder::with_constraint(
-            &mut self.inner.constraints,
-            idx_s_start,
-            a_linearization,
-            (a_start, a_final),
-            (b_start, b_final),
-        )
-        .with_num_stationary_max_pair((num_stationary_max_start, num_stationary_max_end))
-        .with_a_linearization_floor(a_linearization_floor)
-        .with_linearization_mode(linearization_mode)
-        .build_with_linearization()
-        .map_err(|error| error.to_string())?;
-        f(&problem).map_err(|error| error.to_string())
-    }
-
-    /// Validate and immediately linearize a TOPP3 problem descriptor.
-    #[allow(clippy::too_many_arguments)]
-    fn topp3_problem_prepare(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-    ) -> Result<ffi::Topp3ProblemInfoBridge, String> {
-        self.with_topp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            |problem| {
-                topp3_problem_info_from_parts(
-                    problem.idx_s_start,
-                    problem.a_linearization.len(),
-                    problem.num_stationary,
-                )
-                .map_err(|error| {
-                    crate::diag::CoppError::InvalidInput("topp3_problem".into(), error)
-                })
-            },
-        )
-    }
-
-    /// Solve TOPP3-LP and return only the accepted profile.
-    #[allow(clippy::too_many_arguments)]
-    fn topp3_lp_solve(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<Profile3rdResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
-        self.with_topp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            |problem| crate::solver::topp3_lp::topp3_lp(problem, &options),
-        )
-        .map(|profile| Box::new(Profile3rdResult::from(profile)))
-    }
-
-    /// Solve TOPP3-LP and return full Clarabel diagnostics.
-    #[allow(clippy::too_many_arguments)]
-    fn topp3_lp_solve_expert(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<Topp3SolverResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
-        self.with_topp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            |problem| crate::solver::topp3_lp::topp3_lp_expert_with_info(problem, &options),
-        )
-        .map(|expert| {
-            Box::new(topp3_result_from_solution(
-                expert.result,
-                expert.solution,
-                expert.linsolver,
-                None,
-            ))
-        })
-    }
-
-    /// Solve TOPP3-SOCP and return only the accepted profile.
-    #[allow(clippy::too_many_arguments)]
-    fn topp3_socp_solve(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<Profile3rdResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
-        self.with_topp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            |problem| crate::solver::topp3_socp::topp3_socp(problem, &options),
-        )
-        .map(|profile| Box::new(Profile3rdResult::from(profile)))
-    }
-
-    /// Solve TOPP3-SOCP and return full Clarabel diagnostics.
-    #[allow(clippy::too_many_arguments)]
-    fn topp3_socp_solve_expert(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<Topp3SolverResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
-        self.with_topp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            |problem| crate::solver::topp3_socp::topp3_socp_expert_with_info(problem, &options),
-        )
-        .map(|expert| {
-            Box::new(topp3_result_from_solution(
-                expert.result,
-                expert.solution,
-                expert.linsolver,
-                None,
-            ))
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_copp3_problem<R>(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        objectives: &[ffi::ObjectiveDescriptor],
-        objective_data: &[f64],
-        f: impl FnOnce(
-            &crate::copp::copp3::stable::basic::Copp3Problem<'_, CppRobotModel>,
-            &[CoppObjective<'_>],
-        ) -> Result<R, crate::diag::CoppError>,
-    ) -> Result<R, String> {
-        let objectives = objectives_from_bridge(objectives, objective_data)?;
-        crate::copp::validate_copp3_objectives(
-            "copp3_problem",
-            &objectives,
-            self.inner.dim(),
-            a_linearization.len(),
-        )
-        .map_err(|error| error.to_string())?;
-        let linearization_mode = linearization_mode_from_bridge(b_linearization);
-        let problem = crate::solver::copp3_socp::Copp3ProblemBuilder::new(
-            &mut self.inner,
-            &objectives,
-            idx_s_start,
-            a_linearization,
-            (a_start, a_final),
-            (b_start, b_final),
-        )
-        .with_num_stationary_max_pair((num_stationary_max_start, num_stationary_max_end))
-        .with_a_linearization_floor(a_linearization_floor)
-        .with_linearization_mode(linearization_mode)
-        .build_with_linearization()
-        .map_err(|error| error.to_string())?;
-        f(&problem, &objectives).map_err(|error| error.to_string())
-    }
-
-    /// Validate and immediately linearize a COPP3 problem descriptor.
-    #[allow(clippy::too_many_arguments)]
-    fn copp3_problem_prepare(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        objectives: &[ffi::ObjectiveDescriptor],
-        objective_data: &[f64],
-    ) -> Result<ffi::Topp3ProblemInfoBridge, String> {
-        self.with_copp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            objectives,
-            objective_data,
-            |problem, _| {
-                topp3_problem_info_from_parts(
-                    problem.idx_s_start,
-                    problem.a_linearization.len(),
-                    problem.num_stationary,
-                )
-                .map_err(|error| {
-                    crate::diag::CoppError::InvalidInput("copp3_problem".into(), error)
-                })
-            },
-        )
-    }
-
-    /// Solve COPP3-SOCP and return only the accepted profile.
-    #[allow(clippy::too_many_arguments)]
-    fn copp3_socp_solve(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        objectives: &[ffi::ObjectiveDescriptor],
-        objective_data: &[f64],
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<Profile3rdResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
-        self.with_copp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            objectives,
-            objective_data,
-            |problem, _| crate::solver::copp3_socp::copp3_socp(problem, &options),
-        )
-        .map(|profile| Box::new(Profile3rdResult::from(profile)))
-    }
-
-    /// Solve COPP3-SOCP and return full Clarabel diagnostics.
-    #[allow(clippy::too_many_arguments)]
-    fn copp3_socp_solve_expert(
-        &mut self,
-        idx_s_start: usize,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-        a_start: f64,
-        a_final: f64,
-        b_start: f64,
-        b_final: f64,
-        num_stationary_max_start: usize,
-        num_stationary_max_end: usize,
-        a_linearization_floor: f64,
-        objectives: &[ffi::ObjectiveDescriptor],
-        objective_data: &[f64],
-        options: ffi::ClarabelOptionsBridge,
-    ) -> Result<Box<Topp3SolverResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
-        self.with_copp3_problem(
-            idx_s_start,
-            a_linearization,
-            b_linearization,
-            a_start,
-            a_final,
-            b_start,
-            b_final,
-            num_stationary_max_start,
-            num_stationary_max_end,
-            a_linearization_floor,
-            objectives,
-            objective_data,
-            |problem, _| {
-                let expert =
-                    crate::solver::copp3_socp::copp3_socp_expert_with_info(problem, &options)?;
-                let objective_breakdown = expert
-                    .result
-                    .as_ref()
-                    .map(|profile| objective_value_copp3_opt(problem, profile.as_parts()));
-                Ok(topp3_result_from_solution(
-                    expert.result,
-                    expert.solution,
-                    expert.linsolver,
-                    objective_breakdown,
-                ))
-            },
-        )
-        .map(Box::new)
-    }
-
-    /// Store second-order path derivative data.
-    fn set_q_2nd(
-        &mut self,
+        space: ffi::SpaceBridge,
         q_data: &[f64],
         q_desc: ffi::MatrixDescriptor,
         dq_data: &[f64],
         dq_desc: ffi::MatrixDescriptor,
         ddq_data: &[f64],
         ddq_desc: ffi::MatrixDescriptor,
-        idx_s: usize,
-    ) -> Result<(), String> {
-        let q = matrix_from_bridge("q", q_data, q_desc)?;
-        let dq = matrix_from_bridge("dq", dq_data, dq_desc)?;
-        let ddq = matrix_from_bridge("ddq", ddq_data, ddq_desc)?;
-        self.inner
-            .with_q(&q.as_view(), &dq.as_view(), &ddq.as_view(), None, idx_s)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    /// Store third-order path derivative data.
-    fn set_q_3rd(
-        &mut self,
-        q_data: &[f64],
-        q_desc: ffi::MatrixDescriptor,
-        dq_data: &[f64],
-        dq_desc: ffi::MatrixDescriptor,
-        ddq_data: &[f64],
-        ddq_desc: ffi::MatrixDescriptor,
+        has_dddq: bool,
         dddq_data: &[f64],
         dddq_desc: ffi::MatrixDescriptor,
-        idx_s: usize,
-    ) -> Result<(), String> {
-        let q = matrix_from_bridge("q", q_data, q_desc)?;
-        let dq = matrix_from_bridge("dq", dq_data, dq_desc)?;
-        let ddq = matrix_from_bridge("ddq", ddq_data, ddq_desc)?;
-        let dddq = matrix_from_bridge("dddq", dddq_data, dddq_desc)?;
-        self.inner
-            .with_q(
-                &q.as_view(),
-                &dq.as_view(),
-                &ddq.as_view(),
-                Some(&dddq.as_view()),
-                idx_s,
-            )
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        s: &[f64],
+    ) -> Result<Box<InstanceHandle>, String> {
+        catch_bridge_panic(|| {
+            let source = derivatives_from_bridge(
+                q_data, q_desc, dq_data, dq_desc, ddq_data, ddq_desc, has_dddq, dddq_data,
+                dddq_desc,
+            )?;
+            self.track(space, source.into(), s)
+        })
+    }
+}
+
+/// Error of an operation on the empty instance handle.
+const NO_INSTANCE: &str = "this operation needs a path instance";
+
+/// Construct the empty instance handle: no path instance.
+fn instance_none() -> Box<InstanceHandle> {
+    Box::new(InstanceHandle { instance: None })
+}
+
+/// Number the stations of `instance` from `idx_s_start` on.
+fn instance_with_idx_s_start(
+    instance: Box<InstanceHandle>,
+    idx_s_start: usize,
+) -> Result<Box<InstanceHandle>, String> {
+    catch_bridge_panic(|| {
+        let instance = instance.instance.ok_or_else(|| NO_INSTANCE.to_string())?;
+        let instance = instance
+            .with_idx_s_start(idx_s_start)
+            .map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(InstanceHandle {
+            instance: Some(instance),
+        }))
+    })
+}
+
+/// Set the tolerance of the path regularity check of `instance` (`+inf`
+/// skips the check).
+fn instance_with_path_regularity_tol(
+    instance: Box<InstanceHandle>,
+    tol: f64,
+) -> Result<Box<InstanceHandle>, String> {
+    catch_bridge_panic(|| {
+        let instance = instance.instance.ok_or_else(|| NO_INSTANCE.to_string())?;
+        let instance = instance
+            .with_path_regularity_tol(tol)
+            .map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(InstanceHandle {
+            instance: Some(instance),
+        }))
+    })
+}
+
+impl InstanceHandle {
+    /// The path instance; an error on the empty handle.
+    fn get(&self) -> Result<&PathInstance<'static>, String> {
+        self.instance
+            .as_ref()
+            .ok_or_else(|| NO_INSTANCE.to_string())
     }
 
-    /// Sample a bridge path and store derivatives up to second order.
-    fn set_q_from_path_2nd(
-        &mut self,
-        path: &PathHandle,
-        idx_s_from: usize,
-        idx_s_to: usize,
-    ) -> Result<(), String> {
-        self.inner
-            .with_q_from_path_2nd(&path.inner, idx_s_from, idx_s_to)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+    /// Return the dimension of the robot.
+    fn dim(&self) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            Ok(self.get()?.robot().dim())
+        })
     }
 
-    /// Sample a bridge path and store derivatives up to third order.
-    fn set_q_from_path_3rd(
-        &mut self,
-        path: &PathHandle,
-        idx_s_from: usize,
-        idx_s_to: usize,
-    ) -> Result<(), String> {
-        self.inner
-            .with_q_from_path_3rd(&path.inner, idx_s_from, idx_s_to)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+    /// Return the space the path is given in.
+    fn source(&self) -> Result<ffi::SpaceBridge, String> {
+        catch_bridge_panic(|| {
+            Ok(space_to_bridge(self.get()?.source()))
+        })
     }
 
-    /// Add one physical limit family from broadcast upper/lower vectors.
-    fn add_limits_broadcast(
-        &mut self,
-        kind: u8,
-        upper: &[f64],
-        lower: &[f64],
-        start_idx_s: usize,
-        length: usize,
+    /// Borrow the path parameters of the stations.
+    fn s(&self) -> Result<&[f64], String> {
+        catch_bridge_panic(|| {
+            Ok(self.get()?.s())
+        })
+    }
+
+    /// Return the station id of the first station.
+    fn idx_s_start(&self) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            Ok(self.get()?.idx_s_start())
+        })
+    }
+
+    /// Return the tolerance of the path regularity check.
+    fn path_regularity_tol(&self) -> Result<f64, String> {
+        catch_bridge_panic(|| {
+            Ok(self.get()?.path_regularity_tol())
+        })
+    }
+
+    /// Torque coefficients on the stations `idx_s_start..idx_s_start + len`.
+    fn torque_coefficients(
+        &self,
+        idx_s_start: usize,
+        len: usize,
+    ) -> Result<Box<TorqueHandle>, String> {
+        catch_bridge_panic(|| {
+            let coefficients = self
+                .get()?
+                .torque_coefficients(idx_s_start, len)
+                .map_err(copp_error_to_bridge_message)?;
+            Ok(Box::new(TorqueHandle {
+                coefficients: Some(coefficients),
+            }))
+        })
+    }
+
+    /// Evaluate the path in `space` at the parameters `s`.
+    fn eval(&self, space: ffi::SpaceBridge, s: &[f64]) -> Result<Box<DerivativesResult>, String> {
+        catch_bridge_panic(|| {
+            let instance = self.get()?;
+            let space = space_from_bridge(instance.robot().config(), space)?;
+            let derivatives = with_callback_scope(|| instance.eval(space, s))?;
+            DerivativesResult::from_derivatives(derivatives).map(Box::new)
+        })
+    }
+
+    /// Check the path regularity on the stations
+    /// `[idx_s_start, idx_s_start + s_len)` for `order` (`2` or `3`).
+    fn check_path_regularity(
+        &self,
+        idx_s_start: usize,
+        s_len: usize,
+        order: u8,
+        tol: f64,
     ) -> Result<(), String> {
-        let dim = self.inner.dim();
-        if upper.len() != dim || lower.len() != dim {
-            return Err(format!(
-                "axial limits: expected upper/lower length {dim}, got {}/{}",
-                upper.len(),
-                lower.len()
-            ));
-        }
+        catch_bridge_panic(|| {
+            self.get()?
+                .check_path_regularity(idx_s_start, s_len, order, tol)
+                .map_err(copp_error_to_bridge_message)
+        })
+    }
 
-        let ncols = inferred_limit_length(&self.inner, start_idx_s, length);
-        if ncols == 0 {
-            return Ok(());
-        }
+    /// Turn `limits` into new constraint rows on every station.
+    fn generate_constraints(&self, limits: &LimitSetHandle) -> Result<Box<RowsHandle>, String> {
+        catch_bridge_panic(|| {
+            let instance = self.get()?;
+            let limits = limits.limits.read()?;
+            let constraints = with_callback_scope(|| instance.generate_constraints(&limits))?;
+            Ok(Box::new(RowsHandle::new(constraints)))
+        })
+    }
+}
 
-        match kind {
-            0 => self
-                .inner
-                .with_axial_velocity((upper, ncols), (lower, ncols), start_idx_s)
+/// Construct a limit set without limits, for the paths of `robot`.
+fn limit_set_new(robot: &RobotHandle) -> Box<LimitSetHandle> {
+    Box::new(LimitSetHandle {
+        config: robot.model.config(),
+        limits: BorrowCell::new("LimitSet", LimitSet::new(&robot.model)),
+    })
+}
+
+impl LimitSetHandle {
+    /// Add kinematic limits on `space`.
+    fn add_kinematic(
+        &self,
+        space: ffi::SpaceBridge,
+        limits: Box<LimitsBridge>,
+    ) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            let limits = limits.into_kinematic()?;
+            let space = space_from_bridge(self.config, space)?;
+            self.limits
+                .write()?
+                .add_kinematic(space, limits)
                 .map(|_| ())
-                .map_err(|error| error.to_string()),
-            1 => self
-                .inner
-                .with_axial_acceleration((upper, ncols), (lower, ncols), start_idx_s)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            2 => self
-                .inner
-                .with_axial_jerk((upper, ncols), (lower, ncols), start_idx_s)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            3 => self
-                .inner
-                .with_axial_torque((upper, ncols), (lower, ncols), start_idx_s)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            other => Err(format!("unsupported axial limit kind {other}")),
-        }
+                .map_err(copp_error_to_bridge_message)
+        })
     }
 
-    /// Add one physical limit family from explicit matrices.
-    fn add_limits_matrix(
+    /// Add torque limits.
+    fn add_dynamic(&self, limits: Box<LimitsBridge>) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            let limits = limits.into_torque()?;
+            self.limits
+                .write()?
+                .add_dynamic(limits)
+                .map(|_| ())
+                .map_err(copp_error_to_bridge_message)
+        })
+    }
+
+    /// Return whether the set has no limits.
+    fn is_empty(&self) -> Result<bool, String> {
+        catch_bridge_panic(|| {
+            Ok(self.limits.read()?.is_empty())
+        })
+    }
+
+    /// Copy the set. Function bounds are shared with the copy.
+    fn duplicate(&self) -> Result<Box<LimitSetHandle>, String> {
+        catch_bridge_panic(|| {
+            let limits = self.limits.read()?.clone();
+            Ok(Box::new(LimitSetHandle {
+                config: self.config,
+                limits: BorrowCell::new("LimitSet", limits),
+            }))
+        })
+    }
+}
+
+/// Construct the empty torque handle: no coefficients.
+fn torque_none() -> Box<TorqueHandle> {
+    Box::new(TorqueHandle { coefficients: None })
+}
+
+/// Torque coefficients from bridged matrix views, one column per station.
+fn torque_coefficients_new(
+    idx_s_start: usize,
+    a_data: &[f64],
+    a_desc: ffi::MatrixDescriptor,
+    b_data: &[f64],
+    b_desc: ffi::MatrixDescriptor,
+    g_data: &[f64],
+    g_desc: ffi::MatrixDescriptor,
+) -> Result<Box<TorqueHandle>, String> {
+    catch_bridge_panic(|| {
+        let a = matrix_from_bridge("a", a_data, a_desc)?;
+        let b = matrix_from_bridge("b", b_data, b_desc)?;
+        let g = matrix_from_bridge("g", g_data, g_desc)?;
+        let coefficients =
+            TorqueCoefficients::new(idx_s_start, a, b, g).map_err(copp_error_to_bridge_message)?;
+        Ok(Box::new(TorqueHandle {
+            coefficients: Some(coefficients),
+        }))
+    })
+}
+
+impl TorqueHandle {
+    /// Return the station id of the first column.
+    fn idx_s_start(&self) -> usize {
+        self.coefficients
+            .as_ref()
+            .map_or(0, TorqueCoefficients::idx_s_start)
+    }
+
+    /// Return the number of stations covered.
+    fn len(&self) -> usize {
+        self.coefficients.as_ref().map_or(0, TorqueCoefficients::len)
+    }
+
+    /// Return the number of joints.
+    fn dim(&self) -> usize {
+        self.coefficients.as_ref().map_or(0, TorqueCoefficients::dim)
+    }
+
+    /// Borrow the coefficients of `a` as a flat column-major matrix.
+    fn a(&self) -> &[f64] {
+        self.coefficients.as_ref().map_or(&[], |c| c.a().as_slice())
+    }
+
+    /// Borrow the coefficients of `b` as a flat column-major matrix.
+    fn b(&self) -> &[f64] {
+        self.coefficients.as_ref().map_or(&[], |c| c.b().as_slice())
+    }
+
+    /// Borrow the constant terms as a flat column-major matrix.
+    fn g(&self) -> &[f64] {
+        self.coefficients.as_ref().map_or(&[], |c| c.g().as_slice())
+    }
+
+    /// Copy the coefficients.
+    fn duplicate(&self) -> Box<TorqueHandle> {
+        Box::new(TorqueHandle {
+            coefficients: self.coefficients.clone(),
+        })
+    }
+}
+
+impl LimitsBridge {
+    /// The bound slot of `field` and `side`, with their names.
+    fn slot(
         &mut self,
-        kind: u8,
-        upper_data: &[f64],
-        upper_desc: ffi::MatrixDescriptor,
-        lower_data: &[f64],
-        lower_desc: ffi::MatrixDescriptor,
-        start_idx_s: usize,
+        field: u8,
+        side: u8,
+    ) -> Result<(&mut Option<Bound>, &'static str, &'static str), String> {
+        let (field, side) = (usize::from(field), usize::from(side));
+        let name = *LIMIT_FIELDS
+            .get(field)
+            .ok_or_else(|| format!("unsupported limit field id {field}"))?;
+        let side_name = *LIMIT_SIDES
+            .get(side)
+            .ok_or_else(|| format!("unsupported bound side id {side}"))?;
+        Ok((&mut self.bounds[field][side], name, side_name))
+    }
+
+    /// Set a constant bound: the same value for every component and station.
+    fn set_constant(&mut self, field: u8, side: u8, value: f64) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            *self.slot(field, side)?.0 = Some(Bound::Constant(value));
+            Ok(())
+        })
+    }
+
+    /// Set a per-component bound: one value per component.
+    fn set_per_component(&mut self, field: u8, side: u8, values: &[f64]) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            let (slot, name, _) = self.slot(field, side)?;
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(values.len())
+                .map_err(|_| format!("{name}: bound allocation failed"))?;
+            owned.extend_from_slice(values);
+            *slot = Some(Bound::PerComponent(owned));
+            Ok(())
+        })
+    }
+
+    /// Set a per-station bound: one row per component and one column per
+    /// station of a path instance.
+    fn set_per_station(
+        &mut self,
+        field: u8,
+        side: u8,
+        values: &[f64],
+        desc: ffi::MatrixDescriptor,
     ) -> Result<(), String> {
-        let upper = matrix_from_bridge("upper", upper_data, upper_desc)?;
-        let lower = matrix_from_bridge("lower", lower_data, lower_desc)?;
-        if upper.shape() != lower.shape() {
-            return Err(format!(
-                "axial limits: upper shape {:?} does not match lower shape {:?}",
-                upper.shape(),
-                lower.shape()
-            ));
-        }
-        if upper.nrows() != self.inner.dim() {
-            return Err(format!(
-                "axial limits: expected {} rows, got {}",
-                self.inner.dim(),
-                upper.nrows()
-            ));
-        }
-        add_limits_from_matrices(&mut self.inner, kind, &upper, &lower, start_idx_s)
+        catch_bridge_panic(|| {
+            let (slot, name, _) = self.slot(field, side)?;
+            *slot = Some(Bound::PerStation(matrix_from_bridge(name, values, desc)?));
+            Ok(())
+        })
     }
 
-    /// Replace stored first-order upper bounds.
-    fn amax_substitute(&mut self, amax: &[f64], idx_s: usize) -> Result<(), String> {
-        self.inner
-            .constraints
-            .amax_substitute(amax, idx_s)
-            .map_err(|error| error.to_string())
+    /// Set a piecewise-constant bound in the path parameter.
+    fn set_piecewise(
+        &mut self,
+        field: u8,
+        side: u8,
+        breaks: &[f64],
+        values: &[f64],
+    ) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            let (slot, _, _) = self.slot(field, side)?;
+            *slot = Some(Bound::piecewise(breaks, values).map_err(copp_error_to_bridge_message)?);
+            Ok(())
+        })
     }
 
-    /// Clear all stored station and constraint data.
-    fn clear_constraints(&mut self, keep_idx_s: bool) {
-        self.inner.constraints.clear(keep_idx_s);
+    /// Set a bound computed by a C++ function of the path parameter.
+    fn set_function(
+        &mut self,
+        field: u8,
+        side: u8,
+        function: UniquePtr<ffi::CppBoundFunction>,
+    ) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            let (slot, name, side_name) = self.slot(field, side)?;
+            if function.is_null() {
+                return Err(format!("{name}: the {side_name} bound function is null"));
+            }
+            let bound = CppBound {
+                inner: function,
+                name,
+                side: side_name,
+            };
+            *slot = Some(Bound::from_fn(move |s, out| bound.call(s, out)));
+            Ok(())
+        })
+    }
+
+    /// The signed bound of `field`, or `None` when neither side is set.
+    fn take_signed(&mut self, field: usize) -> Result<Option<SignedBound>, String> {
+        let [max, min] = std::mem::take(&mut self.bounds[field]);
+        match (max, min) {
+            (None, None) => Ok(None),
+            (Some(max), Some(min)) => Ok(Some(SignedBound::new(max, min))),
+            _ => Err(format!(
+                "{}: set both `max` and `min`, or neither",
+                LIMIT_FIELDS[field]
+            )),
+        }
+    }
+
+    fn into_kinematic(mut self: Box<Self>) -> Result<KinematicLimits, String> {
+        let mut limits = KinematicLimits::new();
+        limits.component_velocity = self.take_signed(0)?;
+        limits.component_acceleration = self.take_signed(1)?;
+        limits.component_jerk = self.take_signed(2)?;
+        Ok(limits)
+    }
+
+    fn into_torque(mut self: Box<Self>) -> Result<TorqueLimits, String> {
+        let mut limits = TorqueLimits::new();
+        limits.torque = self.take_signed(3)?;
+        Ok(limits)
+    }
+}
+
+impl DerivativesResult {
+    fn from_derivatives(derivatives: PathDerivatives) -> Result<Self, String> {
+        let missing = |name: &str| format!("PathInstance::eval returned no `{name}`");
+        let (rows, cols) = derivatives.q.shape();
+        let dq = derivatives.dq.ok_or_else(|| missing("dq"))?;
+        let ddq = derivatives.ddq.ok_or_else(|| missing("ddq"))?;
+        Ok(Self {
+            rows,
+            cols,
+            q: derivatives.q.data.into(),
+            dq: dq.data.into(),
+            ddq: ddq.data.into(),
+            dddq: derivatives.dddq.map(|dddq| dddq.data.into()),
+        })
+    }
+
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn cols(&self) -> usize {
+        self.cols
+    }
+
+    fn q(&self) -> &[f64] {
+        &self.q
+    }
+
+    fn dq(&self) -> &[f64] {
+        &self.dq
+    }
+
+    fn ddq(&self) -> &[f64] {
+        &self.ddq
+    }
+
+    fn has_dddq(&self) -> bool {
+        self.dddq.is_some()
+    }
+
+    fn dddq(&self) -> &[f64] {
+        self.dddq.as_deref().unwrap_or(&[])
+    }
+}
+
+impl RowsHandle {
+    fn new(constraints: Constraints) -> Self {
+        Self {
+            rows: BorrowCell::new("Constraints", constraints),
+        }
+    }
+
+    fn read(&self) -> Result<ReadGuard<'_, Constraints>, String> {
+        self.rows.read()
+    }
+
+    fn write(&self) -> Result<WriteGuard<'_, Constraints>, String> {
+        self.rows.write()
+    }
+
+    /// Add the rows of `limits` on the stations of `instance`: new stations
+    /// after the last one, or more rows on stations that exist.
+    fn add_limits(
+        &self,
+        limits: &LimitSetHandle,
+        instance: &InstanceHandle,
+    ) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            let instance = instance.get()?;
+            let limits = limits.limits.read()?;
+            let mut rows = self.write()?;
+            with_callback_scope(|| rows.add_limits(&limits, instance).map(|_| ()))
+        })
+    }
+
+    /// Append strictly increasing stations.
+    fn append_s(&self, s: &[f64]) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            self.write()?
+                .with_s(s)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Clear all stations and rows.
+    fn clear_constraints(&self, keep_idx_s: bool) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            self.write()?.clear(keep_idx_s);
+            Ok(())
+        })
     }
 
     /// Pop stations from the front by count.
-    fn pop_front_n(&mut self, n_cols: usize) {
-        self.inner
-            .constraints
-            .pop_front(ModePopConstraints::PopNCols(n_cols));
+    fn pop_front_n(&self, n_cols: usize) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            self.write()?
+                .pop_front(ModePopConstraints::PopNCols(n_cols));
+            Ok(())
+        })
     }
 
     /// Pop stations from the back by count.
-    fn pop_back_n(&mut self, n_cols: usize) {
-        self.inner
-            .constraints
-            .pop_back(ModePopConstraints::PopNCols(n_cols));
+    fn pop_back_n(&self, n_cols: usize) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            self.write()?
+                .pop_back(ModePopConstraints::PopNCols(n_cols));
+            Ok(())
+        })
     }
 
     /// Pop front stations until the logical window starts at `idx_s_cut`.
-    fn pop_front_until(&mut self, idx_s_cut: usize) {
-        self.inner
-            .constraints
-            .pop_front(ModePopConstraints::CutAtIdxS(idx_s_cut));
+    fn pop_front_until(&self, idx_s_cut: usize) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            self.write()?
+                .pop_front(ModePopConstraints::CutAtIdxS(idx_s_cut));
+            Ok(())
+        })
     }
 
     /// Pop back stations until the logical window ends at `idx_s_cut`.
-    fn pop_back_until(&mut self, idx_s_cut: usize) {
-        self.inner
-            .constraints
-            .pop_back(ModePopConstraints::CutAtIdxS(idx_s_cut));
+    fn pop_back_until(&self, idx_s_cut: usize) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            self.write()?
+                .pop_back(ModePopConstraints::CutAtIdxS(idx_s_cut));
+            Ok(())
+        })
     }
 
     /// Add or tighten first-order constraints from a vector.
-    fn add_constraint_1st_vector(&mut self, amax: &[f64], idx_s: usize) -> Result<(), String> {
-        if amax.is_empty() {
-            return Ok(());
-        }
-        self.inner
-            .constraints
-            .with_constraint_1order(amax, idx_s)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+    fn add_constraint_1st_vector(&self, amax: &[f64], idx_s: usize) -> Result<(), String> {
+        catch_bridge_panic(|| {
+            let mut constraints = self.write()?;
+            if amax.is_empty() {
+                return Ok(());
+            }
+            constraints
+                .with_constraint_1order(amax, idx_s)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
     }
 
     /// Add or tighten first-order constraints from a matrix.
     fn add_constraint_1st_matrix(
-        &mut self,
+        &self,
         amax_data: &[f64],
         amax_desc: ffi::MatrixDescriptor,
         idx_s: usize,
     ) -> Result<(), String> {
-        let amax = matrix_from_bridge("amax", amax_data, amax_desc)?;
-        if amax.ncols() == 0 || amax.nrows() == 0 {
-            return Ok(());
-        }
-        self.inner
-            .constraints
-            .with_constraint_1order(&amax.as_view(), idx_s)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        catch_bridge_panic(|| {
+            let mut constraints = self.write()?;
+            let amax = matrix_from_bridge("amax", amax_data, amax_desc)?;
+            if amax.ncols() == 0 || amax.nrows() == 0 {
+                return Ok(());
+            }
+            constraints
+                .with_constraint_1order(&amax.as_view(), idx_s)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
     }
 
     /// Add second-order raw constraint rows.
+    #[allow(clippy::too_many_arguments)]
     fn add_constraint_2nd(
-        &mut self,
+        &self,
         acc_a_data: &[f64],
         acc_a_desc: ffi::MatrixDescriptor,
         acc_b_data: &[f64],
@@ -3162,32 +3653,34 @@ impl RobotHandle {
         idx_s: usize,
         is_negative: bool,
     ) -> Result<(), String> {
-        let acc_a = matrix_from_bridge("acc_a", acc_a_data, acc_a_desc)?;
-        let acc_b = matrix_from_bridge("acc_b", acc_b_data, acc_b_desc)?;
-        let acc_max = matrix_from_bridge("acc_max", acc_max_data, acc_max_desc)?;
-        if acc_a.shape() != acc_b.shape() || acc_a.shape() != acc_max.shape() {
-            return Err("second-order constraints: matrix shapes do not match".into());
-        }
-        if acc_a.ncols() == 0 || acc_a.nrows() == 0 {
-            return Ok(());
-        }
-        self.inner
-            .constraints
-            .with_constraint_2order(
-                &acc_a.as_view(),
-                &acc_b.as_view(),
-                &acc_max.as_view(),
-                idx_s,
-                is_negative,
-            )
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        catch_bridge_panic(|| {
+            let mut constraints = self.write()?;
+            let acc_a = matrix_from_bridge("acc_a", acc_a_data, acc_a_desc)?;
+            let acc_b = matrix_from_bridge("acc_b", acc_b_data, acc_b_desc)?;
+            let acc_max = matrix_from_bridge("acc_max", acc_max_data, acc_max_desc)?;
+            if acc_a.shape() != acc_b.shape() || acc_a.shape() != acc_max.shape() {
+                return Err("second-order constraints: matrix shapes do not match".into());
+            }
+            if acc_a.ncols() == 0 || acc_a.nrows() == 0 {
+                return Ok(());
+            }
+            constraints
+                .with_constraint_2order(
+                    &acc_a.as_view(),
+                    &acc_b.as_view(),
+                    &acc_max.as_view(),
+                    idx_s,
+                    is_negative,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
     }
 
     /// Add third-order raw constraint rows.
     #[allow(clippy::too_many_arguments)]
     fn add_constraint_3rd(
-        &mut self,
+        &self,
         jerk_a_data: &[f64],
         jerk_a_desc: ffi::MatrixDescriptor,
         jerk_b_data: &[f64],
@@ -3201,40 +3694,971 @@ impl RobotHandle {
         idx_s: usize,
         is_negative: bool,
     ) -> Result<(), String> {
-        let jerk_a = matrix_from_bridge("jerk_a", jerk_a_data, jerk_a_desc)?;
-        let jerk_b = matrix_from_bridge("jerk_b", jerk_b_data, jerk_b_desc)?;
-        let jerk_c = matrix_from_bridge("jerk_c", jerk_c_data, jerk_c_desc)?;
-        let jerk_d = matrix_from_bridge("jerk_d", jerk_d_data, jerk_d_desc)?;
-        let jerk_max = matrix_from_bridge("jerk_max", jerk_max_data, jerk_max_desc)?;
-        let shape = jerk_a.shape();
-        if [
-            jerk_b.shape(),
-            jerk_c.shape(),
-            jerk_d.shape(),
-            jerk_max.shape(),
-        ]
-        .iter()
-        .any(|&other| other != shape)
-        {
-            return Err("third-order constraints: matrix shapes do not match".into());
-        }
-        if jerk_a.ncols() == 0 || jerk_a.nrows() == 0 {
-            return Ok(());
-        }
-        self.inner
-            .constraints
-            .with_constraint_3order(
-                &jerk_a.as_view(),
-                &jerk_b.as_view(),
-                &jerk_c.as_view(),
-                &jerk_d.as_view(),
-                &jerk_max.as_view(),
-                idx_s,
-                is_negative,
-            )
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        catch_bridge_panic(|| {
+            let mut constraints = self.write()?;
+            let jerk_a = matrix_from_bridge("jerk_a", jerk_a_data, jerk_a_desc)?;
+            let jerk_b = matrix_from_bridge("jerk_b", jerk_b_data, jerk_b_desc)?;
+            let jerk_c = matrix_from_bridge("jerk_c", jerk_c_data, jerk_c_desc)?;
+            let jerk_d = matrix_from_bridge("jerk_d", jerk_d_data, jerk_d_desc)?;
+            let jerk_max = matrix_from_bridge("jerk_max", jerk_max_data, jerk_max_desc)?;
+            let shape = jerk_a.shape();
+            if [
+                jerk_b.shape(),
+                jerk_c.shape(),
+                jerk_d.shape(),
+                jerk_max.shape(),
+            ]
+            .iter()
+            .any(|&other| other != shape)
+            {
+                return Err("third-order constraints: matrix shapes do not match".into());
+            }
+            if jerk_a.ncols() == 0 || jerk_a.nrows() == 0 {
+                return Ok(());
+            }
+            constraints
+                .with_constraint_3order(
+                    &jerk_a.as_view(),
+                    &jerk_b.as_view(),
+                    &jerk_c.as_view(),
+                    &jerk_d.as_view(),
+                    &jerk_max.as_view(),
+                    idx_s,
+                    is_negative,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
     }
+
+    /// Return the number of stations.
+    fn len(&self) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            Ok(self.read()?.len())
+        })
+    }
+
+    /// Return the allocated station capacity.
+    fn capacity(&self) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            Ok(self.read()?.capacity())
+        })
+    }
+
+    /// Return whether there are no stations.
+    fn is_empty(&self) -> Result<bool, String> {
+        catch_bridge_panic(|| {
+            Ok(self.read()?.is_empty())
+        })
+    }
+
+    /// Return the first global station id.
+    fn idx_s_start(&self) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            Ok(self.read()?.idx_s_start())
+        })
+    }
+
+    /// Return the global station id one past the last station.
+    fn idx_s_end(&self) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            Ok(self.read()?.idx_s_end())
+        })
+    }
+
+    /// Export station values over `[idx_s_from, idx_s_to)`.
+    fn s_values(&self, idx_s_from: usize, idx_s_to: usize) -> Result<Box<VecF64Result>, String> {
+        catch_bridge_panic(|| {
+            let rows = self.read()?;
+            let values = rows
+                .s_vec(idx_s_from, idx_s_to)
+                .map_err(|error| error.to_string())?;
+            Ok(Box::new(VecF64Result { values }))
+        })
+    }
+
+    /// Export first-order upper bounds over `[idx_s_from, idx_s_to)`.
+    fn amax_values(&self, idx_s_from: usize, idx_s_to: usize) -> Result<Box<VecF64Result>, String> {
+        catch_bridge_panic(|| {
+            let rows = self.read()?;
+            let values = rows
+                .amax_vec(idx_s_from, idx_s_to)
+                .map_err(|error| error.to_string())?;
+            Ok(Box::new(VecF64Result { values }))
+        })
+    }
+
+    /// Read one station value by global station id.
+    fn s_value(&self, idx_s: usize) -> Result<f64, String> {
+        catch_bridge_panic(|| {
+            self.read()?
+                .get_s(idx_s)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Read one first-order upper bound by global station id.
+    fn amax_value(&self, idx_s: usize) -> Result<f64, String> {
+        catch_bridge_panic(|| {
+            self.read()?
+                .get_amax(idx_s)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Evaluate maximum TOPP2 violation magnitudes for node profile `a`.
+    fn exceed_topp2(&self, idx_s_start: usize, a: &[f64]) -> Result<ffi::ExceedTopp2Bridge, String> {
+        catch_bridge_panic(|| {
+            let rows = self.read()?;
+            let (exceed_1order, exceed_2order) = rows.exceed_topp2(idx_s_start, a);
+            Ok(ffi::ExceedTopp2Bridge {
+                exceed_1order,
+                exceed_2order,
+            })
+        })
+    }
+
+    /// Evaluate maximum TOPP3 violation magnitudes for node profile `(a, b)`.
+    fn exceed_topp3(
+        &self,
+        idx_s_start: usize,
+        a: &[f64],
+        b: &[f64],
+        num_stationary_start: usize,
+        num_stationary_end: usize,
+    ) -> Result<ffi::ExceedTopp3Bridge, String> {
+        catch_bridge_panic(|| {
+            let rows = self.read()?;
+            let (exceed_1order, exceed_2order, exceed_3order) = rows.exceed_topp3(
+                idx_s_start,
+                a,
+                b,
+                (num_stationary_start, num_stationary_end),
+            );
+            Ok(ffi::ExceedTopp3Bridge {
+                exceed_1order,
+                exceed_2order,
+                exceed_3order,
+            })
+        })
+    }
+}
+
+impl ffi::ProblemInputBridge<'_> {
+    /// The rows as solver input, with the path instance behind them when the
+    /// C++ input has one.
+    fn input<'a>(&'a self, rows: &'a Constraints) -> ProblemInput<'a> {
+        match &self.instance.instance {
+            Some(instance) => ProblemInput::from((instance, rows)),
+            None => ProblemInput::from(rows),
+        }
+    }
+
+    /// A COPP2 problem builder over the rows, with the torque coefficients of
+    /// the C++ input when it has some; `None` keeps the path regularity
+    /// tolerance of the path instance.
+    fn copp2_builder<'a>(
+        &'a self,
+        rows: &'a Constraints,
+        idx_s_interval: (usize, usize),
+        a_boundary: (f64, f64),
+        objectives: &'a [CoppObjective<'a>],
+        path_regularity_tol: Option<f64>,
+    ) -> crate::solver::copp2_socp::Copp2ProblemBuilder<'a> {
+        let mut builder = crate::solver::copp2_socp::Copp2ProblemBuilder::new(
+            self.input(rows),
+            idx_s_interval,
+            a_boundary,
+            objectives,
+        );
+        if let Some(coefficients) = &self.torque.coefficients {
+            builder = builder.with_torque_coefficients(coefficients);
+        }
+        if let Some(tol) = path_regularity_tol {
+            builder = builder.with_path_regularity_tol(tol);
+        }
+        builder
+    }
+
+    /// Build a validated Rust TOPP2 problem over these rows; `None` keeps
+    /// the path regularity tolerance of the path instance.
+    fn with_topp2_problem<R>(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        path_regularity_tol: Option<f64>,
+        f: impl FnOnce(&crate::solver::topp2_ra::Topp2Problem<'_>) -> Result<R, crate::diag::CoppError>,
+    ) -> Result<R, String> {
+        let rows = self.rows.read()?;
+        let mut builder = crate::solver::topp2_ra::Topp2ProblemBuilder::new(
+            self.input(&rows),
+            (idx_s_start, idx_s_final),
+            (a_start, a_final),
+        );
+        if let Some(tol) = path_regularity_tol {
+            builder = builder.with_path_regularity_tol(tol);
+        }
+        let problem = builder.build().map_err(copp_error_to_bridge_message)?;
+        f(&problem).map_err(copp_error_to_bridge_message)
+    }
+
+    /// Validate a TOPP2 problem descriptor and return its closed interval length.
+    fn topp2_problem_s_len(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+    ) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            let tol = has_path_regularity_tol.then_some(path_regularity_tol);
+            self.with_topp2_problem(idx_s_start, idx_s_final, a_start, a_final, tol, |problem| {
+                Ok(problem.s_len())
+            })
+        })
+    }
+
+    /// Validate a COPP2 problem descriptor and return its closed interval length.
+    #[allow(clippy::too_many_arguments)]
+    fn copp2_problem_s_len(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        objectives: &[ffi::ObjectiveDescriptor],
+        objective_data: &[f64],
+    ) -> Result<usize, String> {
+        catch_bridge_panic(|| {
+            let rows = self.rows.read()?;
+            let objectives = objectives_from_bridge(objectives, objective_data)?;
+            let problem = self
+                .copp2_builder(
+                    &rows,
+                    (idx_s_start, idx_s_final),
+                    (a_start, a_final),
+                    &objectives,
+                    has_path_regularity_tol.then_some(path_regularity_tol),
+                )
+                .build()
+                .map_err(copp_error_to_bridge_message)?;
+            Ok(problem.s_len())
+        })
+    }
+
+    /// Compute backward-only TOPP2 reachable intervals.
+    #[allow(clippy::too_many_arguments)]
+    fn reach_set2_backward(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        lp_feas_tol: f64,
+        a_cmp_abs_tol: f64,
+        a_cmp_rel_tol: f64,
+        verbosity: u8,
+    ) -> Result<Box<ReachSet2Result>, String> {
+        catch_bridge_panic(|| {
+            let options = reach_set2_options_from_bridge(
+                lp_feas_tol,
+                a_cmp_abs_tol,
+                a_cmp_rel_tol,
+                verbosity,
+            )?;
+            let tol = has_path_regularity_tol.then_some(path_regularity_tol);
+            self.with_topp2_problem(idx_s_start, idx_s_final, a_start, a_final, tol, |problem| {
+                crate::solver::reach_set2::reach_set2_backward(problem, &options)
+            })
+            .map(|reach| {
+                Box::new(ReachSet2Result {
+                    a_max: reach.a_max,
+                    a_min: reach.a_min,
+                })
+            })
+        })
+    }
+
+    /// Compute bidirectional TOPP2 reachable intervals.
+    #[allow(clippy::too_many_arguments)]
+    fn reach_set2_bidirectional(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        lp_feas_tol: f64,
+        a_cmp_abs_tol: f64,
+        a_cmp_rel_tol: f64,
+        verbosity: u8,
+    ) -> Result<Box<ReachSet2Result>, String> {
+        catch_bridge_panic(|| {
+            let options = reach_set2_options_from_bridge(
+                lp_feas_tol,
+                a_cmp_abs_tol,
+                a_cmp_rel_tol,
+                verbosity,
+            )?;
+            let tol = has_path_regularity_tol.then_some(path_regularity_tol);
+            self.with_topp2_problem(idx_s_start, idx_s_final, a_start, a_final, tol, |problem| {
+                crate::solver::reach_set2::reach_set2_bidirectional(problem, &options)
+            })
+            .map(|reach| {
+                Box::new(ReachSet2Result {
+                    a_max: reach.a_max,
+                    a_min: reach.a_min,
+                })
+            })
+        })
+    }
+
+    /// Solve TOPP2-RA and return the node profile `a(s)`.
+    #[allow(clippy::too_many_arguments)]
+    fn topp2_ra_solve(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        lp_feas_tol: f64,
+        a_cmp_abs_tol: f64,
+        a_cmp_rel_tol: f64,
+        verbosity: u8,
+    ) -> Result<Box<VecF64Result>, String> {
+        catch_bridge_panic(|| {
+            let options = reach_set2_options_from_bridge(
+                lp_feas_tol,
+                a_cmp_abs_tol,
+                a_cmp_rel_tol,
+                verbosity,
+            )?;
+            let tol = has_path_regularity_tol.then_some(path_regularity_tol);
+            let values = self.with_topp2_problem(
+                idx_s_start,
+                idx_s_final,
+                a_start,
+                a_final,
+                tol,
+                |problem| crate::solver::topp2_ra::topp2_ra(problem, &options),
+            )?;
+            Ok(Box::new(VecF64Result { values }))
+        })
+    }
+
+    /// Solve COPP2-SOCP and return only the accepted `a(s)` profile.
+    #[allow(clippy::too_many_arguments)]
+    fn copp2_socp_solve(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        objectives: &[ffi::ObjectiveDescriptor],
+        objective_data: &[f64],
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<VecF64Result>, String> {
+        catch_bridge_panic(|| {
+            let rows = self.rows.read()?;
+            let objectives = objectives_from_bridge(objectives, objective_data)?;
+            let options = clarabel_options_from_bridge(options)?;
+            let problem = self
+                .copp2_builder(
+                    &rows,
+                    (idx_s_start, idx_s_final),
+                    (a_start, a_final),
+                    &objectives,
+                    has_path_regularity_tol.then_some(path_regularity_tol),
+                )
+                .build()
+                .map_err(copp_error_to_bridge_message)?;
+            let values = crate::solver::copp2_socp::copp2_socp(&problem, &options)
+                .map_err(copp_error_to_bridge_message)?;
+            Ok(Box::new(VecF64Result { values }))
+        })
+    }
+
+    /// Solve COPP2-SOCP and return full Clarabel diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    fn copp2_socp_solve_expert(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_start: f64,
+        a_final: f64,
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        objectives: &[ffi::ObjectiveDescriptor],
+        objective_data: &[f64],
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Copp2SocpResult>, String> {
+        catch_bridge_panic(|| {
+            let rows = self.rows.read()?;
+            let objectives = objectives_from_bridge(objectives, objective_data)?;
+            let options = clarabel_options_from_bridge(options)?;
+            let problem = self
+                .copp2_builder(
+                    &rows,
+                    (idx_s_start, idx_s_final),
+                    (a_start, a_final),
+                    &objectives,
+                    has_path_regularity_tol.then_some(path_regularity_tol),
+                )
+                .build()
+                .map_err(copp_error_to_bridge_message)?;
+            let expert = crate::solver::copp2_socp::copp2_socp_expert_with_info(&problem, &options)
+                .map_err(copp_error_to_bridge_message)?;
+            let objective_breakdown = expert
+                .result
+                .as_ref()
+                .map(|a| {
+                    objective_value_copp2_opt(&problem, problem.idx_s_interval.0, &objectives, a)
+                })
+                .transpose()
+                .map_err(copp_error_to_bridge_message)?;
+            Ok(Box::new(copp2_result_from_solution(
+                expert.result,
+                expert.solution,
+                expert.linsolver,
+                objective_breakdown,
+            )))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_topp3_problem<R>(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        path_regularity_tol: Option<f64>,
+        f: impl FnOnce(
+            &crate::copp::copp3::stable::basic::Topp3Problem<'_>,
+        ) -> Result<R, crate::diag::CoppError>,
+    ) -> Result<R, String> {
+        let rows = self.rows.read()?;
+        let linearization_mode = linearization_mode_from_bridge(b_linearization);
+        let mut builder = crate::solver::topp3_lp::Topp3ProblemBuilder::new(
+            self.input(&rows),
+            idx_s_start,
+            a_linearization,
+            (a_start, a_final),
+            (b_start, b_final),
+        )
+        .with_num_stationary_max_pair((num_stationary_max_start, num_stationary_max_end))
+        .with_a_linearization_floor(a_linearization_floor)
+        .with_linearization_mode(linearization_mode);
+        if !amax_substitute.is_empty() {
+            builder = builder.with_amax_substitute(amax_substitute);
+        }
+        if let Some(tol) = path_regularity_tol {
+            builder = builder.with_path_regularity_tol(tol);
+        }
+        let problem = builder
+            .build_with_linearization()
+            .map_err(copp_error_to_bridge_message)?;
+        f(&problem).map_err(copp_error_to_bridge_message)
+    }
+
+    /// Validate and immediately linearize a TOPP3 problem descriptor.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_problem_prepare(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+    ) -> Result<ffi::Topp3ProblemInfoBridge, String> {
+        catch_bridge_panic(|| {
+            self.with_topp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                |problem| {
+                    topp3_problem_info_from_parts(
+                        problem.idx_s_start,
+                        problem.a_linearization.len(),
+                        problem.num_stationary,
+                    )
+                    .map_err(|error| {
+                        crate::diag::CoppError::InvalidInput("topp3_problem".into(), error)
+                    })
+                },
+            )
+        })
+    }
+
+    /// Solve TOPP3-LP and return only the accepted profile.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_lp_solve(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Profile3rdResult>, String> {
+        catch_bridge_panic(|| {
+            let options = clarabel_options_from_bridge(options)?;
+            self.with_topp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                |problem| crate::solver::topp3_lp::topp3_lp(problem, &options),
+            )
+            .map(|profile| Box::new(Profile3rdResult::from(profile)))
+        })
+    }
+
+    /// Solve TOPP3-LP and return full Clarabel diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_lp_solve_expert(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Topp3SolverResult>, String> {
+        catch_bridge_panic(|| {
+            let options = clarabel_options_from_bridge(options)?;
+            self.with_topp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                |problem| crate::solver::topp3_lp::topp3_lp_expert_with_info(problem, &options),
+            )
+            .map(|expert| {
+                Box::new(topp3_result_from_solution(
+                    expert.result,
+                    expert.solution,
+                    expert.linsolver,
+                    None,
+                ))
+            })
+        })
+    }
+
+    /// Solve TOPP3-SOCP and return only the accepted profile.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_socp_solve(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Profile3rdResult>, String> {
+        catch_bridge_panic(|| {
+            let options = clarabel_options_from_bridge(options)?;
+            self.with_topp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                |problem| crate::solver::topp3_socp::topp3_socp(problem, &options),
+            )
+            .map(|profile| Box::new(Profile3rdResult::from(profile)))
+        })
+    }
+
+    /// Solve TOPP3-SOCP and return full Clarabel diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_socp_solve_expert(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Topp3SolverResult>, String> {
+        catch_bridge_panic(|| {
+            let options = clarabel_options_from_bridge(options)?;
+            self.with_topp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                |problem| crate::solver::topp3_socp::topp3_socp_expert_with_info(problem, &options),
+            )
+            .map(|expert| {
+                Box::new(topp3_result_from_solution(
+                    expert.result,
+                    expert.solution,
+                    expert.linsolver,
+                    None,
+                ))
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_copp3_problem<R>(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        path_regularity_tol: Option<f64>,
+        objectives: &[ffi::ObjectiveDescriptor],
+        objective_data: &[f64],
+        f: impl FnOnce(
+            &crate::copp::copp3::stable::basic::Copp3Problem<'_>,
+            &[CoppObjective<'_>],
+        ) -> Result<R, crate::diag::CoppError>,
+    ) -> Result<R, String> {
+        let rows = self.rows.read()?;
+        let objectives = objectives_from_bridge(objectives, objective_data)?;
+        let linearization_mode = linearization_mode_from_bridge(b_linearization);
+        let mut builder = crate::solver::copp3_socp::Copp3ProblemBuilder::new(
+            self.input(&rows),
+            &objectives,
+            idx_s_start,
+            a_linearization,
+            (a_start, a_final),
+            (b_start, b_final),
+        )
+        .with_num_stationary_max_pair((num_stationary_max_start, num_stationary_max_end))
+        .with_a_linearization_floor(a_linearization_floor)
+        .with_linearization_mode(linearization_mode);
+        if !amax_substitute.is_empty() {
+            builder = builder.with_amax_substitute(amax_substitute);
+        }
+        if let Some(tol) = path_regularity_tol {
+            builder = builder.with_path_regularity_tol(tol);
+        }
+        if let Some(coefficients) = &self.torque.coefficients {
+            builder = builder.with_torque_coefficients(coefficients);
+        }
+        let problem = builder
+            .build_with_linearization()
+            .map_err(copp_error_to_bridge_message)?;
+        f(&problem, &objectives).map_err(copp_error_to_bridge_message)
+    }
+
+    /// Validate and immediately linearize a COPP3 problem descriptor.
+    #[allow(clippy::too_many_arguments)]
+    fn copp3_problem_prepare(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        objectives: &[ffi::ObjectiveDescriptor],
+        objective_data: &[f64],
+    ) -> Result<ffi::Topp3ProblemInfoBridge, String> {
+        catch_bridge_panic(|| {
+            self.with_copp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                objectives,
+                objective_data,
+                |problem, _| {
+                    topp3_problem_info_from_parts(
+                        problem.idx_s_start,
+                        problem.a_linearization.len(),
+                        problem.num_stationary,
+                    )
+                    .map_err(|error| {
+                        crate::diag::CoppError::InvalidInput("copp3_problem".into(), error)
+                    })
+                },
+            )
+        })
+    }
+
+    /// Solve COPP3-SOCP and return only the accepted profile.
+    #[allow(clippy::too_many_arguments)]
+    fn copp3_socp_solve(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        objectives: &[ffi::ObjectiveDescriptor],
+        objective_data: &[f64],
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Profile3rdResult>, String> {
+        catch_bridge_panic(|| {
+            let options = clarabel_options_from_bridge(options)?;
+            self.with_copp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                objectives,
+                objective_data,
+                |problem, _| crate::solver::copp3_socp::copp3_socp(problem, &options),
+            )
+            .map(|profile| Box::new(Profile3rdResult::from(profile)))
+        })
+    }
+
+    /// Solve COPP3-SOCP and return full Clarabel diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    fn copp3_socp_solve_expert(
+        &self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        amax_substitute: &[f64],
+        has_path_regularity_tol: bool,
+        path_regularity_tol: f64,
+        objectives: &[ffi::ObjectiveDescriptor],
+        objective_data: &[f64],
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Topp3SolverResult>, String> {
+        catch_bridge_panic(|| {
+            let options = clarabel_options_from_bridge(options)?;
+            self.with_copp3_problem(
+                idx_s_start,
+                a_linearization,
+                b_linearization,
+                a_start,
+                a_final,
+                b_start,
+                b_final,
+                num_stationary_max_start,
+                num_stationary_max_end,
+                a_linearization_floor,
+                amax_substitute,
+                has_path_regularity_tol.then_some(path_regularity_tol),
+                objectives,
+                objective_data,
+                |problem, _| {
+                    let expert =
+                        crate::solver::copp3_socp::copp3_socp_expert_with_info(problem, &options)?;
+                    let objective_breakdown = expert
+                        .result
+                        .as_ref()
+                        .map(|profile| objective_value_copp3_opt(problem, profile.as_parts()))
+                        .transpose()?;
+                    Ok(topp3_result_from_solution(
+                        expert.result,
+                        expert.solution,
+                        expert.linsolver,
+                        objective_breakdown,
+                    ))
+                },
+            )
+            .map(Box::new)
+        })
+    }
+}
+
+/// The result of a third-order SCP run, as C++
+/// `copp::solver::topp3::ScpResult` receives it.
+pub struct ScpRunResult {
+    profile: Profile3rdResult,
+    iterations: usize,
+    stop_reason: u8,
+}
+
+impl From<crate::solver::topp3_lp::ScpResult> for ScpRunResult {
+    fn from(result: crate::solver::topp3_lp::ScpResult) -> Self {
+        let stop_reason = match result.stop_reason {
+            crate::solver::topp3_lp::ScpStopReason::IterationLimit => 0,
+            crate::solver::topp3_lp::ScpStopReason::ObjectiveTolerance => 1,
+        };
+        Self {
+            profile: Profile3rdResult::from(result.profile),
+            iterations: result.iterations,
+            stop_reason,
+        }
+    }
+}
+
+impl ScpRunResult {
+    /// The profile of the last third-order solve of the run.
+    fn profile(&self) -> &Profile3rdResult {
+        &self.profile
+    }
+
+    /// The number of third-order solves of the run.
+    fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    /// Why the run stopped: `0` iteration limit, `1` objective tolerance.
+    fn stop_reason(&self) -> u8 {
+        self.stop_reason
+    }
+}
+
+/// The settings of an SCP run.
+fn scp_options_from_bridge(
+    options: ffi::ScpOptionsBridge,
+) -> Result<crate::solver::topp3_lp::ScpOptions, String> {
+    crate::solver::topp3_lp::ScpOptionsBuilder::new()
+        .max_iterations(options.max_iterations)
+        .objective_rel_tol(
+            options
+                .has_objective_rel_tol
+                .then_some(options.objective_rel_tol),
+        )
+        .consecutive_hits(options.consecutive_hits)
+        .amax_substitute(options.amax_substitute)
+        .build()
+        .map_err(copp_error_to_bridge_message)
 }
 
 impl VecF64Result {
@@ -3561,6 +4985,111 @@ impl TimeProfile2Result {
 mod tests {
     use super::*;
 
+    /// Bridge limits with the constant bounds `[-value, value]` on each listed
+    /// field, by bridge id.
+    fn symmetric_limits(fields: &[(u8, f64)]) -> Box<LimitsBridge> {
+        let mut limits = limits_new();
+        for &(field, value) in fields {
+            limits.set_constant(field, 0, value).unwrap();
+            limits.set_constant(field, 1, -value).unwrap();
+        }
+        limits
+    }
+
+    /// The error of a bridge call that must fail.
+    fn expect_err<T>(result: Result<T, String>) -> String {
+        match result {
+            Ok(_) => panic!("expected the bridge call to fail"),
+            Err(error) => error,
+        }
+    }
+
+    /// A two-axis quintic spline path through three waypoints on `[0, 1]`.
+    fn waypoint_path() -> Box<PathHandle> {
+        let waypoints = [
+            0.0, 0.0, //
+            0.5, 0.25, //
+            1.0, 1.0,
+        ];
+        path_from_waypoints(
+            &waypoints,
+            2,
+            3,
+            2,
+            5,
+            0.0,
+            1.0,
+            0,
+            0,
+            &[],
+            0,
+            0,
+            0,
+            &[],
+            0,
+            0,
+            0,
+        )
+        .unwrap()
+    }
+
+    /// The empty handles of a solver input without a path instance or without
+    /// torque coefficients.
+    static NO_INSTANCE: InstanceHandle = InstanceHandle { instance: None };
+    static NO_TORQUE: TorqueHandle = TorqueHandle { coefficients: None };
+
+    impl RowsHandle {
+        /// These rows alone as solver input.
+        fn input(&self) -> ffi::ProblemInputBridge<'_> {
+            ffi::ProblemInputBridge {
+                rows: self,
+                instance: &NO_INSTANCE,
+                torque: &NO_TORQUE,
+            }
+        }
+    }
+
+    /// `rows` as solver input, together with the path instance behind them.
+    fn paired<'a>(
+        instance: &'a InstanceHandle,
+        rows: &'a RowsHandle,
+    ) -> ffi::ProblemInputBridge<'a> {
+        ffi::ProblemInputBridge {
+            rows,
+            instance,
+            torque: &NO_TORQUE,
+        }
+    }
+
+    /// A path instance and the constraint rows of its limits.
+    struct Tracked {
+        instance: Box<InstanceHandle>,
+        rows: Box<RowsHandle>,
+    }
+
+    impl Tracked {
+        /// The rows of `limits` on the stations of `instance`.
+        fn new(instance: Box<InstanceHandle>, limits: &LimitSetHandle) -> Self {
+            let rows = instance.generate_constraints(limits).unwrap();
+            Self { instance, rows }
+        }
+
+        /// The instance and its rows as solver input.
+        fn input(&self) -> ffi::ProblemInputBridge<'_> {
+            paired(&self.instance, &self.rows)
+        }
+    }
+
+    /// A limit set of `robot` with the constant bounds `[-value, value]` on
+    /// each listed kinematic field of the configuration space.
+    fn kinematic_limit_set(robot: &RobotHandle, fields: &[(u8, f64)]) -> Box<LimitSetHandle> {
+        let limits = limit_set_new(robot);
+        limits
+            .add_kinematic(robot.config(), symmetric_limits(fields))
+            .unwrap();
+        limits
+    }
+
     /// Test purpose: verify the Rust bridge exposes the crate version used by
     /// the public C++ `copp::version()` facade.
     #[test]
@@ -3633,11 +5162,12 @@ mod tests {
             second_len: 0,
         }];
 
-        let mut robot = robot_new(1, 5).unwrap();
+        let robot = constraints_new(5).unwrap();
         robot.append_s(&s).unwrap();
         robot.add_constraint_1st_vector(&amax, 0).unwrap();
 
         let info = robot
+            .input()
             .topp3_problem_prepare(
                 0,
                 &a_linearization,
@@ -3649,14 +5179,17 @@ mod tests {
                 1,
                 1,
                 1.0e-10,
+                &[],
+                false,
+                0.0,
             )
             .unwrap();
         assert_eq!(info.s_len, 5);
         assert_eq!(info.idx_s_final, 4);
         assert_eq!(info.num_stationary_start, 0);
         assert_eq!(info.num_stationary_end, 0);
-
         let lp = robot
+            .input()
             .topp3_lp_solve(
                 0,
                 &a_linearization,
@@ -3668,13 +5201,16 @@ mod tests {
                 1,
                 1,
                 1.0e-10,
+                &[],
+                false,
+                0.0,
                 make_options(),
             )
             .unwrap();
         assert_eq!(lp.a().len(), 5);
         assert_eq!(lp.b().len(), 5);
-
         let socp = robot
+            .input()
             .topp3_socp_solve(
                 0,
                 &a_linearization,
@@ -3686,6 +5222,9 @@ mod tests {
                 1,
                 1,
                 1.0e-10,
+                &[],
+                false,
+                0.0,
                 make_options(),
             )
             .unwrap();
@@ -3693,6 +5232,7 @@ mod tests {
         assert_eq!(socp.b().len(), 5);
 
         let copp_info = robot
+            .input()
             .copp3_problem_prepare(
                 0,
                 &a_linearization,
@@ -3704,13 +5244,16 @@ mod tests {
                 1,
                 1,
                 1.0e-10,
+                &[],
+                false,
+                0.0,
                 &objectives,
                 &[],
             )
             .unwrap();
         assert_eq!(copp_info.s_len, 5);
-
         let expert = robot
+            .input()
             .copp3_socp_solve_expert(
                 0,
                 &a_linearization,
@@ -3722,6 +5265,9 @@ mod tests {
                 1,
                 1,
                 1.0e-10,
+                &[],
+                false,
+                0.0,
                 &objectives,
                 &[],
                 make_options(),
@@ -3732,6 +5278,27 @@ mod tests {
         assert_eq!(expert.profile_b().len(), 5);
         assert!(expert.has_objective_value());
         assert_eq!(expert.objective_terms().len(), 1);
+    }
+
+    /// Test purpose: split a polyline into straight legs and build one line;
+    /// wrong input reports an error.
+    #[test]
+    fn straight_paths_bridge_smoke() {
+        let corner = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let desc = ffi::MatrixDescriptor {
+            rows: 2,
+            cols: 3,
+            leading_dim: 2,
+            layout: 0,
+        };
+        let legs = path_from_polyline_legs(&corner, desc).unwrap();
+        assert_eq!(legs.len(), 2);
+        assert!(legs.get(2).is_err());
+        let second = legs.get(1).unwrap();
+        assert_eq!((second.s_min(), second.s_max()), (1.0, 2.0));
+        let line = path_from_line_segment(&[0.0, 0.0], &[1.0, 0.0], 0.0, 1.0, 0).unwrap();
+        assert_eq!(line.dim(), 2);
+        assert!(path_from_line_segment(&[0.0], &[0.0], 0.0, 1.0, 0).is_err());
     }
 
     /// Test purpose: build a Rust path from bridged waypoint data and verify
@@ -3752,6 +5319,7 @@ mod tests {
             0.0,
             1.0,
             0,
+            0,
             &[],
             0,
             0,
@@ -3762,6 +5330,10 @@ mod tests {
             0,
         )
         .unwrap();
+        assert!(path_from_waypoints(
+            &waypoints, 2, 3, 2, 5, 0.0, 1.0, 0, 99, &[], 0, 0, 0, &[], 0, 0, 0,
+        )
+        .is_err());
         let s = [0.0, 0.5, 1.0];
 
         let out = path.evaluate_up_to_2nd(&s).unwrap();
@@ -3785,8 +5357,8 @@ mod tests {
         assert_eq!(out3.dddq().len(), 6);
     }
 
-    /// Test purpose: exercise raw robot/constraint operations exposed to C++,
-    /// including physical limits, raw constraint rows, and buffer trimming.
+    /// Test purpose: exercise limit sets, path instances, the rows made from
+    /// them, raw constraint rows, and buffer trimming exposed to C++.
     #[test]
     fn robot_constraints_smoke() {
         let s = [0.0, 0.5, 1.0];
@@ -3804,6 +5376,7 @@ mod tests {
             0.0,
             1.0,
             0,
+            0,
             &[],
             0,
             0,
@@ -3815,37 +5388,35 @@ mod tests {
         )
         .unwrap();
 
-        let mut robot = robot_new(2, 3).unwrap();
-        robot.append_s(&s).unwrap();
-        robot.set_q_from_path_3rd(&path, 0, 3).unwrap();
+        let model = robot_new(2).unwrap();
+        assert!(!model.has_inverse_dynamics());
+        let model = robot_with_point_mass(model, 2).unwrap();
+        let limits = limit_set_new(&model);
+        assert!(limits.is_empty().unwrap());
+        limits
+            .add_kinematic(
+                model.config(),
+                symmetric_limits(&[(0, 3.0), (1, 3.0), (2, 3.0)]),
+            )
+            .unwrap();
+        limits.add_dynamic(symmetric_limits(&[(3, 3.0)])).unwrap();
+        assert!(!limits.is_empty().unwrap());
+        let instance = model.track_path(model.config(), &path, &s).unwrap();
+        let rows = instance.generate_constraints(&limits).unwrap();
 
-        let upper = [3.0, 3.0];
-        let lower = [-3.0, -3.0];
-        robot
-            .add_limits_broadcast(0, &upper, &lower, 0, s.len())
-            .unwrap();
-        robot
-            .add_limits_broadcast(1, &upper, &lower, 0, s.len())
-            .unwrap();
-        robot
-            .add_limits_broadcast(2, &upper, &lower, 0, s.len())
-            .unwrap();
-        robot
-            .add_limits_broadcast(3, &upper, &lower, 0, s.len())
-            .unwrap();
-
-        assert_eq!(robot.dim(), 2);
-        assert_eq!(robot.len(), 3);
-        assert_eq!(robot.idx_s_start(), 0);
-        assert_eq!(robot.idx_s_end(), 3);
-        assert_eq!(robot.s_values(0, 3).unwrap().values(), &s);
-        assert!(robot.amax_value(1).unwrap().is_finite());
+        assert_eq!(model.dim(), 2);
+        assert!(model.has_inverse_dynamics());
+        assert_eq!(instance.dim().unwrap(), 2);
+        assert_eq!(instance.s().unwrap(), &s);
+        assert_eq!(instance.idx_s_start().unwrap(), 0);
+        assert_eq!(rows.len().unwrap(), 3);
+        assert_eq!(rows.idx_s_start().unwrap(), 0);
+        assert_eq!(rows.idx_s_end().unwrap(), 3);
+        assert_eq!(rows.s_values(0, 3).unwrap().values(), &s);
+        assert!(rows.amax_value(1).unwrap().is_finite());
 
         let replacement = [1.0, 0.8, 1.0];
-        robot.amax_substitute(&replacement, 0).unwrap();
-        assert_eq!(robot.amax_values(0, 3).unwrap().values(), &replacement);
-
-        let mut raw = robot_new(1, 3).unwrap();
+        let raw = constraints_new(3).unwrap();
         raw.append_s(&s).unwrap();
         raw.add_constraint_1st_vector(&replacement, 0).unwrap();
         assert_eq!(raw.amax_values(0, 3).unwrap().values(), &replacement);
@@ -3877,12 +5448,12 @@ mod tests {
         )
         .unwrap();
 
-        raw.pop_front_n(1);
-        assert_eq!(raw.idx_s_start(), 1);
-        raw.pop_back_until(2);
-        assert_eq!(raw.idx_s_end(), 2);
-        raw.clear_constraints(false);
-        assert!(raw.is_empty());
+        raw.pop_front_n(1).unwrap();
+        assert_eq!(raw.idx_s_start().unwrap(), 1);
+        raw.pop_back_until(2).unwrap();
+        assert_eq!(raw.idx_s_end().unwrap(), 2);
+        raw.clear_constraints(false).unwrap();
+        assert!(raw.is_empty().unwrap());
     }
 
     /// Test purpose: solve TOPP2-RA through the Rust bridge and verify returned
@@ -3892,20 +5463,29 @@ mod tests {
         let s = [0.0, 0.5, 1.0];
         let amax = [1.0, 1.0, 1.0];
 
-        let mut constraints = robot_new(1, 3).unwrap();
+        let constraints = constraints_new(3).unwrap();
         constraints.append_s(&s).unwrap();
         constraints.add_constraint_1st_vector(&amax, 0).unwrap();
 
-        assert_eq!(constraints.topp2_problem_s_len(0, 2, 0.0, 0.0).unwrap(), 3);
+        assert_eq!(
+            constraints
+                .input()
+                .topp2_problem_s_len(0, 2, 0.0, 0.0, false, 0.0)
+                .unwrap(),
+            3
+        );
 
         let reach = constraints
-            .reach_set2_backward(0, 2, 0.0, 0.0, 1.0e-8, 1.0e-8, 1.0e-8, 0)
+            .input()
+            .reach_set2_backward(0, 2, 0.0, 0.0, false, 0.0, 1.0e-8, 1.0e-8, 1.0e-8, 0)
             .unwrap();
         let reach_bi = constraints
-            .reach_set2_bidirectional(0, 2, 0.0, 0.0, 1.0e-8, 1.0e-8, 1.0e-8, 0)
+            .input()
+            .reach_set2_bidirectional(0, 2, 0.0, 0.0, false, 0.0, 1.0e-8, 1.0e-8, 1.0e-8, 0)
             .unwrap();
         let a = constraints
-            .topp2_ra_solve(0, 2, 0.0, 0.0, 1.0e-8, 1.0e-8, 1.0e-8, 0)
+            .input()
+            .topp2_ra_solve(0, 2, 0.0, 0.0, false, 0.0, 1.0e-8, 1.0e-8, 1.0e-8, 0)
             .unwrap();
 
         assert_eq!(reach.a_max().len(), 3);
@@ -3935,19 +5515,21 @@ mod tests {
             second_len: 0,
         }];
 
-        let mut robot = robot_new(1, 3).unwrap();
+        let robot = constraints_new(3).unwrap();
         robot.append_s(&s).unwrap();
         robot.add_constraint_1st_vector(&amax, 0).unwrap();
 
         assert_eq!(
             robot
-                .copp2_problem_s_len(0, 2, 0.0, 0.0, &objectives, &[])
+                .input()
+                .copp2_problem_s_len(0, 2, 0.0, 0.0, false, 0.0, &objectives, &[])
                 .unwrap(),
             3
         );
 
         let a = robot
-            .copp2_socp_solve(0, 2, 0.0, 0.0, &objectives, &[], clarabel_default_options())
+            .input()
+            .copp2_socp_solve(0, 2, 0.0, 0.0, false, 0.0, &objectives, &[], clarabel_default_options())
             .unwrap();
         assert_eq!(a.values().len(), 3);
         assert!((a.values()[0] - 0.0).abs() < 1.0e-8);
@@ -3955,7 +5537,8 @@ mod tests {
         assert!(a.values()[1].is_finite());
 
         let expert = robot
-            .copp2_socp_solve_expert(0, 2, 0.0, 0.0, &objectives, &[], clarabel_default_options())
+            .input()
+            .copp2_socp_solve_expert(0, 2, 0.0, 0.0, false, 0.0, &objectives, &[], clarabel_default_options())
             .unwrap();
         assert!(expert.has_a());
         assert_eq!(expert.a().len(), 3);
@@ -3971,8 +5554,8 @@ mod tests {
     }
 
     /// Build the unit-limit two-axis third-order robot used by the
-    /// contour-algorithm and linearization-mode bridge tests.
-    fn unit_limit_third_order_robot(n: usize) -> Box<RobotHandle> {
+    /// linearization-mode and `amax`-substitute bridge tests.
+    fn unit_limit_third_order_robot(n: usize) -> Tracked {
         let dim = 2;
         let s = (0..n)
             .map(|i| i as f64 / (n - 1) as f64)
@@ -3994,19 +5577,208 @@ mod tests {
             layout: 0,
         };
 
-        let mut robot = robot_new(dim, n).unwrap();
-        robot.append_s(&s).unwrap();
-        robot
-            .set_q_3rd(&q, desc(), &dq, desc(), &ddq, desc(), &dddq, desc(), 0)
+        let model = robot_new(dim).unwrap();
+        let limits = kinematic_limit_set(&model, &[(0, 1.0), (1, 1.0), (2, 1.0)]);
+        let instance = model
+            .track_derivatives(
+                model.config(),
+                &q,
+                desc(),
+                &dq,
+                desc(),
+                &ddq,
+                desc(),
+                true,
+                &dddq,
+                desc(),
+                &s,
+            )
             .unwrap();
-        let upper = [1.0, 1.0];
-        let lower = [-1.0, -1.0];
-        for kind in 0..3 {
-            robot
-                .add_limits_broadcast(kind, &upper, &lower, 0, s.len())
-                .unwrap();
-        }
-        robot
+        Tracked::new(instance, &limits)
+    }
+
+
+    /// Solve zero-boundary TOPP3-LP through the raw bridge.
+    fn solve_topp3_lp(
+        robot: &Tracked,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+    ) -> Result<Box<Profile3rdResult>, String> {
+        let mut options = clarabel_default_options();
+        options.allow_almost_solved = true;
+        options.allow_max_iterations = true;
+        options.allow_insufficient_progress = true;
+        robot.input().topp3_lp_solve(
+            0,
+            a_linearization,
+            b_linearization,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            1,
+            1.0e-10,
+            &[],
+            false,
+            0.0,
+            options,
+        )
+    }
+
+    /// Test purpose: a solved third-order profile can be fed back as
+    /// `(a_linearization, b_linearization)` to select the adaptive
+    /// linearization mode for TOPP3 and COPP3, and mismatched lengths are
+    /// rejected by the Rust problem builders.
+    fn check_topp3_linearization_from_profile(
+        solve: impl Fn(&Tracked, &[f64], &[f64]) -> Result<Box<Profile3rdResult>, String>,
+    ) -> Result<(), String> {
+        let n = 7;
+        let robot = unit_limit_third_order_robot(n);
+        let first = solve(&robot, &vec![1.0; n], &[])?;
+        let a_first = first.a().to_vec();
+        let b_first = first.b().to_vec();
+
+        let second = solve(&robot, &a_first, &b_first)?;
+        assert_eq!(second.a().len(), n);
+        assert_eq!(second.b().len(), n);
+        assert!(solve(&robot, &a_first, &b_first[..n - 1]).is_err());
+
+        let objectives = [ffi::ObjectiveDescriptor {
+            kind: 0,
+            weight: 1.0,
+            first_offset: 0,
+            first_len: 0,
+            second_offset: 0,
+            second_len: 0,
+        }];
+        let info = robot.input().copp3_problem_prepare(
+            0,
+            &a_first,
+            &b_first,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            1,
+            1.0e-10,
+            &[],
+            false,
+            0.0,
+            &objectives,
+            &[],
+        )?;
+        assert_eq!(info.s_len, n);
+        Ok(())
+    }
+
+    #[test]
+    fn topp3_linearization_mode_from_profile() {
+        check_topp3_linearization_from_profile(solve_topp3_lp).unwrap();
+    }
+
+
+    /// Test purpose: every third-order bridge entry point forwards
+    /// `b_linearization` to the shared problem builders, so a wrong-length
+    /// `b_linearization` is rejected with the core builders' diagnostic.
+    #[test]
+    fn short_b_linearization_rejected_by_every_third_order_entry() {
+        let n = 7;
+        let robot = unit_limit_third_order_robot(n);
+        let a = vec![1.0; n];
+        let b = vec![0.0; n - 1];
+        let objectives = [ffi::ObjectiveDescriptor {
+            kind: 0,
+            weight: 1.0,
+            first_offset: 0,
+            first_len: 0,
+            second_offset: 0,
+            second_len: 0,
+        }];
+        let clarabel = clarabel_default_options;
+        let check = |name: &str, error: Option<String>| {
+            let message =
+                error.unwrap_or_else(|| panic!("{name} accepted a short b_linearization"));
+            assert!(message.contains("b_linearization"), "{name}: {message}");
+        };
+
+        let r = robot.input();
+        let (z, f) = (0.0, 1.0e-10);
+        check(
+            "topp3_problem_prepare",
+            r.topp3_problem_prepare(0, &a, &b, z, z, z, z, 1, 1, f, &[], false, 0.0)
+                .err(),
+        );
+        check(
+            "topp3_lp_solve",
+            r.topp3_lp_solve(0, &a, &b, z, z, z, z, 1, 1, f, &[], false, 0.0, clarabel())
+                .err(),
+        );
+        check(
+            "topp3_lp_solve_expert",
+            r.topp3_lp_solve_expert(0, &a, &b, z, z, z, z, 1, 1, f, &[], false, 0.0, clarabel())
+                .err(),
+        );
+        check(
+            "topp3_socp_solve",
+            r.topp3_socp_solve(0, &a, &b, z, z, z, z, 1, 1, f, &[], false, 0.0, clarabel())
+                .err(),
+        );
+        check(
+            "topp3_socp_solve_expert",
+            r.topp3_socp_solve_expert(0, &a, &b, z, z, z, z, 1, 1, f, &[], false, 0.0, clarabel())
+                .err(),
+        );
+        check(
+            "copp3_problem_prepare",
+            r.copp3_problem_prepare(0, &a, &b, z, z, z, z, 1, 1, f, &[], false, 0.0, &objectives, &[])
+                .err(),
+        );
+        check(
+            "copp3_socp_solve",
+            r.copp3_socp_solve(
+                0,
+                &a,
+                &b,
+                z,
+                z,
+                z,
+                z,
+                1,
+                1,
+                f,
+                &[],
+                false,
+                0.0,
+                &objectives,
+                &[],
+                clarabel(),
+            )
+            .err(),
+        );
+        check(
+            "copp3_socp_solve_expert",
+            r.copp3_socp_solve_expert(
+                0,
+                &a,
+                &b,
+                z,
+                z,
+                z,
+                z,
+                1,
+                1,
+                f,
+                &[],
+                false,
+                0.0,
+                &objectives,
+                &[],
+                clarabel(),
+            )
+            .err(),
+        );
     }
 
     /// Test purpose: fitted waypoint paths expose a smoothing report whose
@@ -4073,6 +5845,7 @@ mod tests {
             0.0,
             1.0,
             0,
+            0,
             &[],
             0,
             0,
@@ -4114,169 +5887,780 @@ mod tests {
     fn exceed_smoke() {
         let s = [0.0, 0.5, 1.0];
         let amax = [1.0, 1.0, 1.0];
-        let mut robot = robot_new(1, 3).unwrap();
+        let robot = constraints_new(3).unwrap();
         robot.append_s(&s).unwrap();
         robot.add_constraint_1st_vector(&amax, 0).unwrap();
 
-        let feasible = robot.exceed_topp2(0, &[0.5, 0.5, 0.5]);
+        let feasible = robot.exceed_topp2(0, &[0.5, 0.5, 0.5]).unwrap();
         assert!(feasible.exceed_1order <= 0.0);
         assert!(feasible.exceed_2order <= 0.0);
-        assert!(robot.exceed_topp2(0, &[0.5, 2.0, 0.5]).exceed_1order > 0.0);
-        assert!(robot.exceed_topp2(5, &[0.5, 0.5]).exceed_1order.is_nan());
+        assert!(robot.exceed_topp2(0, &[0.5, 2.0, 0.5]).unwrap().exceed_1order > 0.0);
+        assert!(robot.exceed_topp2(5, &[0.5, 0.5]).unwrap().exceed_1order.is_nan());
 
         let zero_b = [0.0, 0.0, 0.0];
-        let feasible = robot.exceed_topp3(0, &[0.5, 0.5, 0.5], &zero_b, 0, 0);
+        let feasible = robot
+            .exceed_topp3(0, &[0.5, 0.5, 0.5], &zero_b, 0, 0)
+            .unwrap();
         assert!(feasible.exceed_1order <= 0.0);
         assert!(feasible.exceed_2order <= 0.0);
         assert!(feasible.exceed_3order <= 0.0);
         assert!(
             robot
                 .exceed_topp3(0, &[0.5, 2.0, 0.5], &zero_b, 0, 0)
+                .unwrap()
                 .exceed_1order
                 > 0.0
         );
         assert!(
             robot
                 .exceed_topp3(0, &[0.5, 0.5, 0.5], &zero_b[..2], 0, 0)
+                .unwrap()
                 .exceed_1order
                 .is_nan()
         );
     }
 
-    /// Solve zero-boundary TOPP3-LP through the raw bridge.
-    fn solve_topp3_lp(
-        robot: &mut RobotHandle,
-        a_linearization: &[f64],
-        b_linearization: &[f64],
-    ) -> Result<Box<Profile3rdResult>, String> {
-        let mut options = clarabel_default_options();
-        options.allow_almost_solved = true;
-        options.allow_max_iterations = true;
-        options.allow_insufficient_progress = true;
-        robot.topp3_lp_solve(
-            0,
-            a_linearization,
-            b_linearization,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            1,
-            1,
-            1.0e-10,
-            options,
-        )
-    }
-
-    /// Test purpose: a solved third-order profile can be fed back as
-    /// `(a_linearization, b_linearization)` to select the adaptive
-    /// linearization mode for TOPP3 and COPP3, and mismatched lengths are
-    /// rejected by the Rust problem builders.
+    /// Test purpose: `RowsHandle` and `LimitSetHandle` allow concurrent shared
+    /// reads while rejecting reentrant/overlapping mutable borrows or reads
+    /// during an active mutable borrow.
     #[test]
-    fn topp3_linearization_mode_from_profile() {
-        let n = 7;
-        let mut robot = unit_limit_third_order_robot(n);
-        let first = solve_topp3_lp(&mut robot, &vec![1.0; n], &[]).unwrap();
-        let a_first = first.a().to_vec();
-        let b_first = first.b().to_vec();
+    fn handle_borrow_guards_prevent_aliasing() {
+        let rows = constraints_new(4).unwrap();
+        rows.append_s(&[0.0, 0.5, 1.0]).unwrap();
 
-        let second = solve_topp3_lp(&mut robot, &a_first, &b_first).unwrap();
-        assert_eq!(second.a().len(), n);
-        assert_eq!(second.b().len(), n);
-        assert!(solve_topp3_lp(&mut robot, &a_first, &b_first[..n - 1]).is_err());
+        {
+            let r1 = rows.read().unwrap();
+            let r2 = rows.read().unwrap();
+            assert_eq!(r1.len(), 3);
+            assert_eq!(r2.len(), 3);
+            assert!(rows.write().is_err());
+            let error = rows.append_s(&[1.5]).unwrap_err();
+            assert!(
+                error.contains("Constraints is currently borrowed"),
+                "{error}"
+            );
+            assert_eq!(rows.len().unwrap(), 3);
+        }
 
-        let objectives = [ffi::ObjectiveDescriptor {
-            kind: 0,
-            weight: 1.0,
-            first_offset: 0,
-            first_len: 0,
-            second_offset: 0,
-            second_len: 0,
-        }];
-        let info = robot
-            .copp3_problem_prepare(
-                0,
-                &a_first,
-                &b_first,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                1,
-                1.0e-10,
-                &objectives,
-                &[],
-            )
+        {
+            let _w = rows.write().unwrap();
+            assert!(rows.read().is_err());
+            assert!(rows.write().is_err());
+            let error = rows.len().unwrap_err();
+            assert!(
+                error.contains("Constraints is currently mutably borrowed"),
+                "{error}"
+            );
+            assert!(rows.append_s(&[1.5]).is_err());
+        }
+
+        assert_eq!(rows.len().unwrap(), 3);
+
+        let robot = robot_new(2).unwrap();
+        let limits = limit_set_new(&robot);
+        let path = waypoint_path();
+        let instance = robot
+            .track_path(robot.config(), &path, &[0.0, 1.0])
             .unwrap();
-        assert_eq!(info.s_len, n);
+        {
+            let _r = limits.limits.read().unwrap();
+            let error = limits
+                .add_kinematic(robot.config(), symmetric_limits(&[(0, 1.0)]))
+                .unwrap_err();
+            assert!(error.contains("LimitSet is currently borrowed"), "{error}");
+            assert!(limits.is_empty().unwrap());
+            assert_eq!(
+                instance.generate_constraints(&limits).unwrap().len().unwrap(),
+                2
+            );
+        }
+        {
+            let _w = limits.limits.write().unwrap();
+            let error = limits.is_empty().unwrap_err();
+            assert!(
+                error.contains("LimitSet is currently mutably borrowed"),
+                "{error}"
+            );
+            assert!(instance.generate_constraints(&limits).is_err());
+            assert!(rows.add_limits(&limits, &instance).is_err());
+            assert!(limits.duplicate().is_err());
+        }
+        limits
+            .add_kinematic(robot.config(), symmetric_limits(&[(0, 1.0)]))
+            .unwrap();
+        assert!(!limits.is_empty().unwrap());
     }
 
-    /// Test purpose: every third-order bridge entry point forwards
-    /// `b_linearization` to the shared problem builders, so a wrong-length
-    /// `b_linearization` is rejected with the core builders' diagnostic.
+    /// Test purpose: lock the string protocol between `copp_error_to_bridge_message`
+    /// and `bindings/cpp/include/copp/core.hpp::detail::status_from_bridge_message`.
     #[test]
-    fn short_b_linearization_rejected_by_every_third_order_entry() {
-        let n = 7;
-        let mut robot = unit_limit_third_order_robot(n);
-        let a = vec![1.0; n];
-        let b = vec![0.0; n - 1];
-        let objectives = [ffi::ObjectiveDescriptor {
-            kind: 0,
-            weight: 1.0,
-            first_offset: 0,
-            first_len: 0,
-            second_offset: 0,
-            second_len: 0,
-        }];
-        let clarabel = clarabel_default_options;
-        let check = |name: &str, error: Option<String>| {
-            let message =
-                error.unwrap_or_else(|| panic!("{name} accepted a short b_linearization"));
-            assert!(message.contains("b_linearization"), "{name}: {message}");
+    fn copp_error_bridge_status_protocol() {
+        use crate::diag::CoppError;
+
+        fn classify(msg: &str) -> &'static str {
+            if let Some(colon) = msg.find(": ") {
+                let prefix = &msg[..colon];
+                if prefix.ends_with(" reported an infeasibility") {
+                    return "infeasible";
+                }
+                if prefix.ends_with(" reported an unboundedness") {
+                    return "unbounded";
+                }
+                if prefix.ends_with(" reported an error in Clarabel solver")
+                    || prefix.ends_with(" reported an error")
+                {
+                    return "solver_error";
+                }
+            }
+            if msg.contains(" reported a failure in Clarabel solver with status ") {
+                return "solver_error";
+            }
+            "invalid_input"
+        }
+
+        assert_eq!(
+            classify(&copp_error_to_bridge_message(CoppError::Infeasible(
+                "topp2_ra".into(),
+                "empty interval".into()
+            ))),
+            "infeasible"
+        );
+        assert_eq!(
+            classify(&copp_error_to_bridge_message(CoppError::Unbounded(
+                "topp2_ra".into(),
+                "unbounded forward pass".into()
+            ))),
+            "unbounded"
+        );
+        assert_eq!(
+            classify(&copp_error_to_bridge_message(
+                CoppError::ClarabelSolverStatus("copp2_socp".into(), SolverStatus::MaxIterations,)
+            )),
+            "solver_error"
+        );
+        assert_eq!(
+            classify(&copp_error_to_bridge_message(CoppError::Other(
+                "topp3_lp".into(),
+                "E-LP-10".into()
+            ))),
+            "solver_error"
+        );
+        assert_eq!(
+            classify(&copp_error_to_bridge_message(CoppError::InvalidInput(
+                "topp3_lp".into(),
+                "foo reported an error: bar".into()
+            ))),
+            "invalid_input"
+        );
+        assert_eq!(
+            classify(&copp_error_to_bridge_message(CoppError::InvalidOptions(
+                "topp2_ra".into(),
+                "bad tol".into()
+            ))),
+            "invalid_input"
+        );
+    }
+
+    #[test]
+    fn constructors_reject_excessive_sizes_without_panic() {
+        let err = match constraints_new(1usize << 50) {
+            Ok(_) => panic!("expected excessive capacity to fail"),
+            Err(error) => error,
+        };
+        assert!(!err.is_empty());
+
+        let dim_err = match robot_new(1usize << 30) {
+            Ok(_) => panic!("expected excessive dim to fail"),
+            Err(error) => error,
+        };
+        assert!(dim_err.contains("exceeds maximum supported dimension"));
+        assert!(expect_err(robot_new(0)).contains("must be positive"));
+        assert!(expect_err(robot_new_with_inverse_dynamics(UniquePtr::null())).contains("null"));
+    }
+
+    /// Test purpose: a robot without dynamics has no torques, and point masses
+    /// attach `tau = ddq` only with the dimension of the robot and before its
+    /// first path instance.
+    #[test]
+    fn point_masses_give_the_torques() {
+        let s = [0.0, 0.5, 1.0];
+        let path = waypoint_path();
+        let plain = robot_new(2).unwrap();
+        assert!(!plain.has_inverse_dynamics());
+        let torque = limit_set_new(&plain);
+        torque.add_dynamic(symmetric_limits(&[(3, 3.0)])).unwrap();
+        let instance = plain.track_path(plain.config(), &path, &s).unwrap();
+        let error = expect_err(instance.generate_constraints(&torque));
+        assert!(error.contains("for a torque limit need dynamics"), "{error}");
+        let error = expect_err(robot_with_point_mass(plain, 2));
+        assert!(error.contains("a path instance of the robot exists"), "{error}");
+        drop(instance);
+
+        let error = expect_err(robot_with_point_mass(robot_new(2).unwrap(), 3));
+        assert!(error.contains("the dynamics have 3 joints, but the robot has 2"), "{error}");
+
+        let robot = robot_with_point_mass(robot_new(2).unwrap(), 2).unwrap();
+        assert!(robot.has_inverse_dynamics());
+        let torque = limit_set_new(&robot);
+        torque.add_dynamic(symmetric_limits(&[(3, 3.0)])).unwrap();
+        let instance = robot.track_path(robot.config(), &path, &s).unwrap();
+        assert_eq!(instance.generate_constraints(&torque).unwrap().len().unwrap(), 3);
+    }
+
+    /// Test purpose: a path instance keeps the robot model and the path alive,
+    /// and one instance serves any number of limit sets, none of which the
+    /// rows made from it change.
+    #[test]
+    fn instances_share_the_robot_and_serve_many_limit_sets() {
+        let s = [0.0, 0.5, 1.0];
+        let path = waypoint_path();
+        let robot = robot_new(2).unwrap();
+        let loose = kinematic_limit_set(&robot, &[(0, 3.0)]);
+        let tight = kinematic_limit_set(&robot, &[(0, 1.0)]);
+
+        let instance = robot.track_path(robot.config(), &path, &s).unwrap();
+        let expected = path.evaluate_up_to_2nd(&[0.25]).unwrap().q().to_vec();
+        drop(robot);
+        drop(path);
+        assert_eq!(instance.dim().unwrap(), 2);
+        assert_eq!(instance.s().unwrap(), &s);
+        let config = instance.source().unwrap();
+        let eval = instance.eval(config, &[0.25]).unwrap();
+        assert_eq!((eval.rows(), eval.cols()), (2, 1));
+        assert_eq!(eval.q(), expected.as_slice());
+
+        let amax = |limits: &LimitSetHandle| {
+            let rows = instance.generate_constraints(limits).unwrap();
+            assert_eq!(rows.len().unwrap(), 3);
+            rows.amax_value(1).unwrap()
+        };
+        let (loose_amax, tight_amax) = (amax(&loose), amax(&tight));
+        assert!(tight_amax < loose_amax && loose_amax.is_finite());
+
+        // A copy of a set holds the same limits and changes on its own.
+        let copy = loose.duplicate().unwrap();
+        assert_eq!(amax(&copy), loose_amax);
+        copy.add_kinematic(config, symmetric_limits(&[(0, 1.0)]))
+            .unwrap();
+        assert_eq!(amax(&copy), tight_amax);
+        assert_eq!(amax(&loose), loose_amax);
+    }
+
+    /// Test purpose: a robot takes dynamics only from a callback that exists,
+    /// and only while no path instance shares its model.
+    #[test]
+    fn dynamics_are_attached_before_the_first_instance() {
+        let s = [0.0, 0.5, 1.0];
+        let path = waypoint_path();
+        let robot = robot_new(2).unwrap();
+        let error = expect_err(robot_with_inverse_dynamics(robot, UniquePtr::null()));
+        assert!(error.contains("inverse_dynamics callback is null"), "{error}");
+
+        let robot = robot_new(2).unwrap();
+        let instance = robot.track_path(robot.config(), &path, &s).unwrap();
+        let error = expect_err(robot_with_inverse_dynamics(robot, UniquePtr::null()));
+        assert!(error.contains("a path instance of the robot exists"), "{error}");
+        // The instance keeps the model of the released handle.
+        assert_eq!(instance.dim().unwrap(), 2);
+    }
+
+    /// Test purpose: a limit set keeps its limits when an addition fails, and
+    /// a later addition tightens the rows made from it.
+    #[test]
+    fn limit_set_add_is_atomic_on_error() {
+        let s = [0.0, 0.5, 1.0];
+        let path = waypoint_path();
+        let robot = robot_with_point_mass(robot_new(2).unwrap(), 2).unwrap();
+        let config = robot.config();
+        let limits = kinematic_limit_set(&robot, &[(0, 3.0)]);
+        let instance = robot.track_path(config, &path, &s).unwrap();
+        let amax = |limits: &LimitSetHandle| {
+            let rows = instance.generate_constraints(limits).unwrap();
+            rows.amax_values(0, 3).unwrap().values().to_vec()
+        };
+        let before = amax(&limits);
+
+        let mut wrong_length = limits_new();
+        wrong_length
+            .set_per_component(0, 0, &[1.0, 1.0, 1.0])
+            .unwrap();
+        wrong_length.set_constant(0, 1, -1.0).unwrap();
+        assert!(limits.add_kinematic(config, wrong_length).is_err());
+        assert_eq!(amax(&limits), before);
+
+        let mut wrong_sign = limits_new();
+        wrong_sign.set_constant(0, 0, 1.0).unwrap();
+        wrong_sign.set_constant(0, 1, 1.0).unwrap();
+        assert!(limits.add_kinematic(config, wrong_sign).is_err());
+        assert_eq!(amax(&limits), before);
+
+        let mut half = limits_new();
+        half.set_constant(0, 0, 1.0).unwrap();
+        let error = limits.add_kinematic(config, half).unwrap_err();
+        assert!(error.contains("set both `max` and `min`"), "{error}");
+
+        let mut torque_length = limits_new();
+        torque_length.set_per_component(3, 0, &[1.0]).unwrap();
+        torque_length.set_constant(3, 1, -1.0).unwrap();
+        assert!(limits.add_dynamic(torque_length).is_err());
+        assert_eq!(amax(&limits), before);
+
+        limits
+            .add_kinematic(config, symmetric_limits(&[(0, 0.5)]))
+            .unwrap();
+        assert!(amax(&limits)[1] < before[1]);
+        limits.add_dynamic(symmetric_limits(&[(3, 3.0)])).unwrap();
+        assert_eq!(amax(&limits).len(), 3);
+    }
+
+    /// Test purpose: constant, per-component, per-station, and piecewise bounds
+    /// with the same values give the same rows, and malformed bounds are
+    /// rejected.
+    #[test]
+    fn bound_kinds_compile_the_same_rows() {
+        let s = [0.0, 0.5, 1.0];
+        let path = waypoint_path();
+        let robot = robot_new(2).unwrap();
+        let instance = robot.track_path(robot.config(), &path, &s).unwrap();
+        let rows_with = |bounds: Box<LimitsBridge>| {
+            let limits = limit_set_new(&robot);
+            limits.add_kinematic(robot.config(), bounds).unwrap();
+            let rows = instance.generate_constraints(&limits).unwrap();
+            rows.amax_values(0, 3).unwrap().values().to_vec()
         };
 
-        let r = &mut robot;
+        let constant = rows_with(symmetric_limits(&[(0, 1.5)]));
+        let mut per_component = limits_new();
+        per_component.set_per_component(0, 0, &[1.5, 1.5]).unwrap();
+        per_component
+            .set_per_component(0, 1, &[-1.5, -1.5])
+            .unwrap();
+        let mut piecewise = limits_new();
+        piecewise.set_piecewise(0, 0, &[0.0, 1.0], &[1.5]).unwrap();
+        piecewise.set_piecewise(0, 1, &[0.0, 1.0], &[-1.5]).unwrap();
+        let desc = |cols: usize| ffi::MatrixDescriptor {
+            rows: 2,
+            cols,
+            leading_dim: 2,
+            layout: 0,
+        };
+        let mut per_station = limits_new();
+        per_station
+            .set_per_station(0, 0, &[1.5; 6], desc(3))
+            .unwrap();
+        per_station
+            .set_per_station(0, 1, &[-1.5; 6], desc(3))
+            .unwrap();
+        assert!(constant[1].is_finite());
+        assert_eq!(rows_with(per_component), constant);
+        assert_eq!(rows_with(piecewise), constant);
+        assert_eq!(rows_with(per_station), constant);
+
+        // A per-station bound fits only an instance with as many stations as
+        // it has columns.
+        let mut two_stations = limits_new();
+        two_stations
+            .set_per_station(0, 0, &[1.5; 4], desc(2))
+            .unwrap();
+        two_stations
+            .set_per_station(0, 1, &[-1.5; 4], desc(2))
+            .unwrap();
+        let limits = limit_set_new(&robot);
+        limits.add_kinematic(robot.config(), two_stations).unwrap();
+        let error = expect_err(instance.generate_constraints(&limits));
+        assert!(
+            error.contains("the matrix has 2 columns, but the path instance has 3 stations"),
+            "{error}"
+        );
+
+        let mut limits = limits_new();
+        assert!(limits.set_piecewise(0, 0, &[0.0], &[]).is_err());
+        assert!(limits.set_piecewise(0, 0, &[1.0, 0.0], &[1.0]).is_err());
+        assert!(limits.set_per_station(0, 0, &[1.5; 4], desc(3)).is_err());
+        assert!(limits
+            .set_constant(200, 0, 1.0)
+            .unwrap_err()
+            .contains("unsupported limit field id 200"));
+        assert!(limits
+            .set_constant(0, 2, 1.0)
+            .unwrap_err()
+            .contains("unsupported bound side id 2"));
+        let error = limits.set_function(1, 1, UniquePtr::null()).unwrap_err();
+        assert!(
+            error.contains("component_acceleration: the min bound function is null"),
+            "{error}"
+        );
+    }
+
+    /// Test purpose: constraint rows grow batch by batch through `add_limits`,
+    /// take more rows on stations that exist, and stay unchanged when an
+    /// instance fits neither; instances are renumbered, evaluate their path,
+    /// and are not touched by what happens to the rows.
+    #[test]
+    fn constraints_grow_by_batches_and_instances_evaluate() {
+        let path = waypoint_path();
+        let robot = robot_new(2).unwrap();
+        let config = robot.config();
+        let limits = kinematic_limit_set(&robot, &[(0, 3.0), (1, 3.0)]);
+        let track = |s: &[f64], idx_s_start: usize| {
+            let instance = robot.track_path(config, &path, s).unwrap();
+            instance_with_idx_s_start(instance, idx_s_start).unwrap()
+        };
+
+        // Two batches: the stations 0..3 and 3..6.
+        let rows = constraints_new(0).unwrap();
+        let first = track(&[0.0, 0.2, 0.4], 0);
+        rows.add_limits(&limits, &first).unwrap();
+        assert_eq!(
+            (rows.idx_s_start().unwrap(), rows.idx_s_end().unwrap()),
+            (0, 3)
+        );
+        // Numbered from 0, the next batch names stations that exist, at other
+        // path parameters.
+        assert!(rows
+            .add_limits(&limits, &track(&[0.6, 0.7, 0.8], 0))
+            .is_err());
+        let second = track(&[0.6, 0.7, 0.8], rows.idx_s_end().unwrap());
+        assert_eq!(second.idx_s_start().unwrap(), 3);
+        rows.add_limits(&limits, &second).unwrap();
+        assert_eq!(
+            rows.s_values(0, 6).unwrap().values(),
+            &[0.0, 0.2, 0.4, 0.6, 0.7, 0.8]
+        );
+
+        // Batches that go back in `s` or leave a gap in the ids are rejected.
+        assert!(rows.add_limits(&limits, &track(&[0.7, 0.9], 6)).is_err());
+        let error = rows
+            .add_limits(&limits, &track(&[0.9, 1.0], 8))
+            .unwrap_err();
+        assert!(error.contains("PathInstance::with_idx_s_start"), "{error}");
+        assert_eq!(rows.len().unwrap(), 6);
+
+        // More rows on the stations 1 and 2 only: the stricter limit holds
+        // there.
+        let before = rows.amax_values(0, 6).unwrap().values().to_vec();
+        let slow = kinematic_limit_set(&robot, &[(0, 0.5)]);
+        rows.add_limits(&slow, &track(&[0.2, 0.4], 1)).unwrap();
+        let after = rows.amax_values(0, 6).unwrap().values().to_vec();
+        assert_eq!(rows.len().unwrap(), 6);
+        assert!(after[1] < before[1] && after[2] < before[2]);
+        assert_eq!((after[0], &after[3..]), (before[0], &before[3..]));
+
+        // A problem takes the rows alone, or with an instance that covers its
+        // stations.
+        assert_eq!(
+            rows.input()
+                .topp2_problem_s_len(1, 4, 0.0, 0.0, false, 0.0)
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            paired(&second, &rows)
+                .topp2_problem_s_len(3, 5, 0.0, 0.0, false, 0.0)
+                .unwrap(),
+            3
+        );
+        assert!(paired(&first, &rows)
+            .topp2_problem_s_len(1, 4, 0.0, 0.0, false, 0.0)
+            .is_err());
+
+        // Stations drop from the front of the rows; the instances stay.
+        rows.pop_front_n(2).unwrap();
+        assert_eq!(
+            (rows.idx_s_start().unwrap(), rows.idx_s_end().unwrap()),
+            (2, 6)
+        );
+        assert_eq!(first.s().unwrap(), &[0.0, 0.2, 0.4]);
+
+        // A continuous path is evaluated anywhere in its range, in any order.
+        let eval = first.eval(config, &[1.0, 0.5]).unwrap();
+        let want = path.evaluate_up_to_3rd(&[1.0, 0.5]).unwrap();
+        assert_eq!((eval.rows(), eval.cols()), (2, 2));
+        assert!(eval.has_dddq());
+        assert_eq!(eval.q(), want.q());
+        assert_eq!(eval.dq(), want.dq());
+        assert_eq!(eval.ddq(), want.ddq());
+        assert_eq!(eval.dddq(), want.dddq());
+        assert!(first.eval(config, &[1.5]).is_err());
+
+        // Derivatives without `dddq` are read back only at their stations,
+        // and a jerk limit cannot use them.
+        let desc = |cols: usize| ffi::MatrixDescriptor {
+            rows: 2,
+            cols,
+            leading_dim: 2,
+            layout: 0,
+        };
+        let empty = || ffi::MatrixDescriptor {
+            rows: 0,
+            cols: 0,
+            leading_dim: 0,
+            layout: 0,
+        };
+        let q = [0.0, 0.0, 1.0, 2.0];
+        let dq = [1.0, 2.0, 1.0, 2.0];
+        let ddq = [0.0; 4];
+        let sampled = |dq_cols: usize| {
+            robot.track_derivatives(
+                config,
+                &q,
+                desc(2),
+                &dq[..2 * dq_cols],
+                desc(dq_cols),
+                &ddq,
+                desc(2),
+                false,
+                &[],
+                empty(),
+                &[0.0, 1.0],
+            )
+        };
+        assert!(sampled(1).is_err());
+        let sampled = sampled(2).unwrap();
+        assert_eq!(sampled.s().unwrap(), &[0.0, 1.0]);
+        let at_station = sampled.eval(config, &[1.0]).unwrap();
+        assert_eq!(at_station.q(), &q[2..]);
+        assert!(!at_station.has_dddq());
+        assert!(at_station.dddq().is_empty());
+        assert!(sampled.eval(config, &[0.5]).is_err());
+        assert_eq!(
+            sampled.generate_constraints(&limits).unwrap().len().unwrap(),
+            2
+        );
+        let jerk = kinematic_limit_set(&robot, &[(2, 1.0)]);
+        assert!(sampled.generate_constraints(&jerk).is_err());
+
+        // The regularity check reads the stations of the instance, with the
+        // tolerance that moves along with it.
+        let default_tol = crate::constraints::DEFAULT_PATH_REGULARITY_TOL;
+        assert_eq!(second.path_regularity_tol().unwrap(), default_tol);
+        second.check_path_regularity(3, 3, 2, default_tol).unwrap();
+        assert!(second.check_path_regularity(2, 3, 2, default_tol).is_err());
+        assert!(second.check_path_regularity(3, 3, 4, default_tol).is_err());
+        let second = instance_with_path_regularity_tol(second, f64::INFINITY).unwrap();
+        assert_eq!(second.path_regularity_tol().unwrap(), f64::INFINITY);
+        assert_eq!(second.idx_s_start().unwrap(), 3);
+        assert!(instance_with_path_regularity_tol(second, -1.0).is_err());
+        assert!(instance_with_idx_s_start(first, usize::MAX).is_err());
+
+        // The empty handle stands only for "no path instance".
+        let none = instance_none();
+        assert!(expect_err(none.dim()).contains("needs a path instance"));
+        assert!(none.s().is_err());
+        assert!(none.generate_constraints(&limits).is_err());
+        assert!(rows.add_limits(&limits, &none).is_err());
+        assert!(instance_with_idx_s_start(none, 0).is_err());
+    }
+
+    /// Test purpose: torque objectives take their coefficients from the path
+    /// instance of the input or from coefficients given by hand, and are
+    /// rejected with the core diagnostic when the input has neither or the
+    /// robot has no dynamics.
+    #[test]
+    fn torque_objectives_need_an_instance_or_coefficients() {
+        let s: Vec<f64> = (0..=20).map(|i| f64::from(i) / 20.0).collect();
+        let path = waypoint_path();
+        let robot = robot_with_point_mass(robot_new(2).unwrap(), 2).unwrap();
+        assert!(robot.has_inverse_dynamics());
+        let limits = kinematic_limit_set(&robot, &[(0, 3.0), (1, 3.0)]);
+        let tracked = Tracked::new(
+            robot.track_path(robot.config(), &path, &s).unwrap(),
+            &limits,
+        );
+        let normalize = [1.0, 1.0];
+        let thermal = [ffi::ObjectiveDescriptor {
+            kind: 2,
+            weight: 1.0,
+            first_offset: 0,
+            first_len: 2,
+            second_offset: 0,
+            second_len: 0,
+        }];
+        let s_len = |input: ffi::ProblemInputBridge<'_>, idx_s_final: usize| {
+            input.copp2_problem_s_len(0, idx_s_final, 0.0, 0.0, false, 0.0, &thermal, &normalize)
+        };
+        assert_eq!(s_len(tracked.input(), 2).unwrap(), 3);
+
+        // A robot without dynamics has no torques, on its instance either.
+        let plain = robot_new(2).unwrap();
+        let plain_limits = kinematic_limit_set(&plain, &[(0, 3.0), (1, 3.0)]);
+        let plain_tracked = Tracked::new(
+            plain.track_path(plain.config(), &path, &s).unwrap(),
+            &plain_limits,
+        );
+        let error = s_len(plain_tracked.input(), 2).unwrap_err();
+        assert!(error.contains("for a torque objective need dynamics"), "{error}");
+        let error = expect_err(plain_tracked.instance.torque_coefficients(0, 3));
+        assert!(error.contains("for torque coefficients need dynamics"), "{error}");
+
+        // The rows alone carry no dynamics.
+        let error = s_len(tracked.rows.input(), 2).unwrap_err();
+        assert!(
+            error.contains("build the problem on a path instance"),
+            "{error}"
+        );
+
+        // The coefficients of the instance serve the rows alone, on the
+        // stations they cover.
+        let torque = tracked.instance.torque_coefficients(0, 3).unwrap();
+        assert_eq!(
+            (torque.idx_s_start(), torque.len(), torque.dim()),
+            (0, 3, 2)
+        );
+        assert_eq!(torque.a().len(), 6);
+        assert!(tracked.instance.torque_coefficients(19, 3).is_err());
+        let with_torque = |torque: &'_ TorqueHandle, idx_s_final: usize| {
+            let input = ffi::ProblemInputBridge {
+                rows: &tracked.rows,
+                instance: &NO_INSTANCE,
+                torque,
+            };
+            s_len(input, idx_s_final)
+        };
+        // Second-order torque terms live on the intervals between stations:
+        // three columns serve four stations, not five.
+        assert_eq!(with_torque(&torque, 3).unwrap(), 4);
+        let error = with_torque(&torque, 4).unwrap_err();
+        assert!(
+            error.contains("the torque coefficients cover stations [0, 3), not [0, 4)"),
+            "{error}"
+        );
+
+        // A solver reads them as it reads those of the instance.
+        let solve = |input: ffi::ProblemInputBridge<'_>| {
+            let options = clarabel_default_options();
+            input.copp2_socp_solve(0, 3, 0.0, 0.0, false, 0.0, &thermal, &normalize, options)
+        };
+        let from_instance = solve(tracked.input()).unwrap();
+        let from_coefficients = solve(ffi::ProblemInputBridge {
+            rows: &tracked.rows,
+            instance: &NO_INSTANCE,
+            torque: &torque,
+        })
+        .unwrap();
+        assert_eq!(from_instance.values().len(), 4);
+        assert_eq!(from_coefficients.values(), from_instance.values());
+
+        // Coefficients made by hand are checked and copied.
+        let desc = |cols: usize| ffi::MatrixDescriptor {
+            rows: 2,
+            cols,
+            leading_dim: 2,
+            layout: 0,
+        };
+        let (a, b, g) = ([1.0, 2.0, 1.0, 2.0], [0.5; 4], [0.0; 4]);
+        let made = torque_coefficients_new(7, &a, desc(2), &b, desc(2), &g, desc(2)).unwrap();
+        assert_eq!((made.idx_s_start(), made.len(), made.dim()), (7, 2, 2));
+        let copy = made.duplicate();
+        drop(made);
+        assert_eq!((copy.a(), copy.b(), copy.g()), (&a[..], &b[..], &g[..]));
+        assert!(torque_coefficients_new(0, &a, desc(2), &b[..2], desc(1), &g, desc(2)).is_err());
+        let mut not_finite = a;
+        not_finite[1] = f64::NAN;
+        assert!(
+            torque_coefficients_new(0, &not_finite, desc(2), &b, desc(2), &g, desc(2)).is_err()
+        );
+
+        // The empty handle reads as no coefficients.
+        let none = torque_none();
+        assert_eq!((none.idx_s_start(), none.len(), none.dim()), (0, 0, 0));
+        assert!(none.a().is_empty() && none.b().is_empty() && none.g().is_empty());
+        assert!(with_torque(&none, 2).is_err());
+    }
+
+    /// Test purpose: third-order problems validate `amax_substitute` with the
+    /// core builders' diagnostics, and an empty one keeps the row bounds.
+    #[test]
+    fn amax_substitute_is_validated() {
+        let n = 7;
+        let robot = unit_limit_third_order_robot(n);
+        let a = vec![1.0; n];
         let (z, f) = (0.0, 1.0e-10);
-        check(
-            "topp3_problem_prepare",
-            r.topp3_problem_prepare(0, &a, &b, z, z, z, z, 1, 1, f)
-                .err(),
+        let input = robot.input();
+        let prepare =
+            |amax: &[f64]| input.topp3_problem_prepare(0, &a, &[], z, z, z, z, 1, 1, f, amax, false, 0.0);
+
+        assert_eq!(prepare(&[]).unwrap().s_len, n);
+        assert_eq!(prepare(&vec![0.5; n]).unwrap().s_len, n);
+        let error = expect_err(prepare(&vec![0.5; n - 1]));
+        assert!(
+            error.contains("the amax substitute has 6 values, but the problem has 7 stations"),
+            "{error}"
         );
-        check(
-            "topp3_lp_solve",
-            r.topp3_lp_solve(0, &a, &b, z, z, z, z, 1, 1, f, clarabel())
-                .err(),
+        let mut negative = vec![0.5; n];
+        negative[3] = -1.0;
+        let error = expect_err(prepare(&negative));
+        assert!(error.contains("NaN or negative at station 3"), "{error}");
+
+        let objectives = [ffi::ObjectiveDescriptor {
+            kind: 0,
+            weight: 1.0,
+            first_offset: 0,
+            first_len: 0,
+            second_offset: 0,
+            second_len: 0,
+        }];
+        assert!(input
+            .copp3_problem_prepare(0, &a, &[], z, z, z, z, 1, 1, f, &[0.5; 2], false, 0.0, &objectives, &[])
+            .is_err());
+    }
+
+    /// Test purpose: a space handle is accepted only with the robot that made
+    /// it: the handle of another robot, the empty handle, and a handle that
+    /// names no space of the robot are rejected.
+    #[test]
+    fn spaces_are_checked_against_their_robot() {
+        let s = [0.0, 0.5, 1.0];
+        let path = waypoint_path();
+        let robot = robot_new(2).unwrap();
+        let other = robot_new(2).unwrap();
+        let config = robot.config();
+        assert_eq!((config.index, config.components), (0, 2));
+        assert_ne!(config.robot, 0);
+        assert_ne!(config.robot, other.config().robot);
+
+        let limits = limit_set_new(&robot);
+        let instance = robot.track_path(config, &path, &s).unwrap();
+        let source = instance.source().unwrap();
+        assert_eq!(
+            (source.robot, source.index, source.components),
+            (config.robot, 0, 2)
         );
-        check(
-            "topp3_lp_solve_expert",
-            r.topp3_lp_solve_expert(0, &a, &b, z, z, z, z, 1, 1, f, clarabel())
-                .err(),
-        );
-        check(
-            "topp3_socp_solve",
-            r.topp3_socp_solve(0, &a, &b, z, z, z, z, 1, 1, f, clarabel())
-                .err(),
-        );
-        check(
-            "topp3_socp_solve_expert",
-            r.topp3_socp_solve_expert(0, &a, &b, z, z, z, z, 1, 1, f, clarabel())
-                .err(),
-        );
-        check(
-            "copp3_problem_prepare",
-            r.copp3_problem_prepare(0, &a, &b, z, z, z, z, 1, 1, f, &objectives, &[])
-                .err(),
-        );
-        check(
-            "copp3_socp_solve",
-            r.copp3_socp_solve(0, &a, &b, z, z, z, z, 1, 1, f, &objectives, &[], clarabel())
-                .err(),
-        );
-        check(
-            "copp3_socp_solve_expert",
-            r.copp3_socp_solve_expert(0, &a, &b, z, z, z, z, 1, 1, f, &objectives, &[], clarabel())
-                .err(),
+
+        let empty = ffi::SpaceBridge {
+            robot: 0,
+            index: 0,
+            components: 0,
+        };
+        let made_up = ffi::SpaceBridge {
+            components: 3,
+            ..config
+        };
+        for (space, message) in [
+            (other.config(), "belongs to another robot"),
+            (empty, "names no space"),
+            (made_up, "does not name a space of this robot"),
+        ] {
+            let error = limits
+                .add_kinematic(space, symmetric_limits(&[(0, 1.0)]))
+                .unwrap_err();
+            assert!(error.contains(message), "{error}");
+            let error = expect_err(robot.track_path(space, &path, &s));
+            assert!(error.contains(message), "{error}");
+            let error = expect_err(instance.eval(space, &[0.5]));
+            assert!(error.contains(message), "{error}");
+        }
+        assert!(limits.is_empty().unwrap());
+
+        // A limit set serves only the paths of its robot.
+        limits
+            .add_kinematic(config, symmetric_limits(&[(0, 1.0)]))
+            .unwrap();
+        let foreign = other.track_path(other.config(), &path, &s).unwrap();
+        let error = expect_err(foreign.generate_constraints(&limits));
+        assert!(
+            error.contains("the limit set belongs to another robot"),
+            "{error}"
         );
     }
 }

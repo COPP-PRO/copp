@@ -37,27 +37,23 @@ def _build_copp2_socp_reference_problem(objectives, num_points=EXAMPLE_NUM_POINT
     path = copp.Path.from_evaluator_2nd(LissajousPath2nd(), 0.0, 1.0)
     s = np.linspace(0.0, 1.0, num_points, dtype=np.float64)
 
-    robot = copp.Robot(EXAMPLE_DIM, capacity=num_points)
-    robot.append_s(s)
-    robot.set_q_from_path_2nd(path, 0, num_points)
-
+    # Torque objectives need dynamics: a point mass per axis, tau = ddq.
+    robot = copp.Robot(EXAMPLE_DIM, inverse_dynamics=copp.PointMass(EXAMPLE_DIM))
+    instance = robot.track(robot.config(), path, s)
     upper = np.ones(EXAMPLE_DIM, dtype=np.float64)
     lower = -upper
-    robot.add_velocity_limits(
-        upper,
-        lower,
-        start_idx_s=0,
-        length=num_points,
+    limits = copp.LimitSet(robot)
+    limits.add_kinematic(
+        robot.config(),
+        copp.KinematicLimits(
+            component_velocity=(upper, lower),
+            component_acceleration=(upper, lower),
+        ),
     )
-    robot.add_acceleration_limits(
-        upper,
-        lower,
-        start_idx_s=0,
-        length=num_points,
-    )
+    constraints = instance.generate_constraints(limits)
 
     problem = copp.solver.copp2_socp.Problem(
-        robot,
+        (instance, constraints),
         objectives,
         idx_s_interval=(0, num_points - 1),
         a_boundary=(0.0, 0.0),

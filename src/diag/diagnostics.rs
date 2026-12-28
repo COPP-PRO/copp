@@ -1,5 +1,6 @@
-//! Diagnostics utilities for TOPP algorithms.
+//! Diagnostics utilities for TOPP/COPP algorithms.
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions, create_dir_all};
 use std::io::Write;
 use std::path::Path;
@@ -25,7 +26,7 @@ pub enum VerbosityOutput {
     /// ```
     #[default]
     Println,
-    /// Emit messages through the `log` facade (`info/debug/trace`).
+    /// Emit messages through the [`log`] facade (`info/debug/trace`).
     ///
     /// Before selecting this mode, initialize a global logger in your app/test.
     ///
@@ -67,17 +68,61 @@ static VERBOSITY_OUTPUT: AtomicU8 = AtomicU8::new(VERBOSITY_MODE_PRINTLN);
 static VERBOSITY_FILE: Mutex<Option<File>> = Mutex::new(None);
 static VERBOSITY_FILE_PATH: Mutex<Option<String>> = Mutex::new(None);
 
+std::thread_local! {
+    static SUBSOLVER_SUMMARY_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SubsolverSummaryGuard(bool);
+
+impl Drop for SubsolverSummaryGuard {
+    fn drop(&mut self) {
+        SUBSOLVER_SUMMARY_SUPPRESSED.with(|suppressed| suppressed.set(self.0));
+    }
+}
+
+/// Returns `true` when running inside a nested internal sub-solver call whose
+/// outer `Summary` lines should be suppressed.
+#[inline]
+pub(crate) fn is_subsolver_summary_suppressed() -> bool {
+    SUBSOLVER_SUMMARY_SUPPRESSED.with(Cell::get)
+}
+
+/// Suppress nested sub-solver `Verbosity::Summary` start/finish lines while
+/// keeping `Debug`/`Trace` stage diagnostics active.
+#[inline]
+pub(crate) fn without_subsolver_summary<T>(solve: impl FnOnce() -> T) -> T {
+    let _guard = SubsolverSummaryGuard(
+        SUBSOLVER_SUMMARY_SUPPRESSED.with(|suppressed| suppressed.replace(true)),
+    );
+    solve()
+}
+
+fn set_non_file_verbosity_output(mode: u8) {
+    let old_file = {
+        let mut file_slot = VERBOSITY_FILE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut path_slot = VERBOSITY_FILE_PATH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        VERBOSITY_OUTPUT.store(mode, Ordering::Release);
+        *path_slot = None;
+        file_slot.take()
+    };
+    drop(old_file);
+}
+
 /// Set output backend for all verbosity messages.
 ///
 /// This is a global process-wide switch.
 pub fn set_verbosity_output(output: VerbosityOutput) -> Result<(), CoppError> {
     match output {
         VerbosityOutput::Println => {
-            VERBOSITY_OUTPUT.store(VERBOSITY_MODE_PRINTLN, Ordering::Relaxed);
+            set_non_file_verbosity_output(VERBOSITY_MODE_PRINTLN);
             Ok(())
         }
         VerbosityOutput::Log => {
-            VERBOSITY_OUTPUT.store(VERBOSITY_MODE_LOG, Ordering::Relaxed);
+            set_non_file_verbosity_output(VERBOSITY_MODE_LOG);
             Ok(())
         }
         VerbosityOutput::File(path) => set_verbosity_log_file(path),
@@ -86,12 +131,12 @@ pub fn set_verbosity_output(output: VerbosityOutput) -> Result<(), CoppError> {
 
 /// Get current output backend for verbosity messages.
 pub fn verbosity_output() -> VerbosityOutput {
-    match VERBOSITY_OUTPUT.load(Ordering::Relaxed) {
+    match VERBOSITY_OUTPUT.load(Ordering::Acquire) {
         VERBOSITY_MODE_LOG => VerbosityOutput::Log,
         VERBOSITY_MODE_FILE => {
             let path = VERBOSITY_FILE_PATH
                 .lock()
-                .expect("verbosity_output: mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
                 .unwrap_or_else(|| "<unknown>".to_string());
             VerbosityOutput::File(path)
@@ -111,15 +156,19 @@ pub fn set_verbosity_log_file(path: impl AsRef<Path>) -> Result<(), CoppError> {
     }
     let file = OpenOptions::new().create(true).append(true).open(path)?;
     let path_string = path.to_string_lossy().to_string();
-    let mut file_slot = VERBOSITY_FILE
-        .lock()
-        .expect("set_verbosity_log_file: mutex poisoned");
-    let mut path_slot = VERBOSITY_FILE_PATH
-        .lock()
-        .expect("set_verbosity_log_file(path): mutex poisoned");
-    *file_slot = Some(file);
-    *path_slot = Some(path_string);
-    VERBOSITY_OUTPUT.store(VERBOSITY_MODE_FILE, Ordering::Relaxed);
+    let old_file = {
+        let mut file_slot = VERBOSITY_FILE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut path_slot = VERBOSITY_FILE_PATH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = file_slot.replace(file);
+        *path_slot = Some(path_string);
+        VERBOSITY_OUTPUT.store(VERBOSITY_MODE_FILE, Ordering::Release);
+        prev
+    };
+    drop(old_file);
     Ok(())
 }
 
@@ -132,88 +181,184 @@ pub enum Verbosity {
     /// No log will be emitted.
     #[default]
     Silent = 0,
-    /// Only summary information will be emitted, including:
-    /// + The beginning and end of each algorithm.
-    /// + The total computation time of each algorithm.
-    /// + The success or failure of each algorithm.
+    /// Outer solver lifecycle summary, including:
+    /// + Start of the public solver with input grid length.
+    /// + Completion status, total elapsed time, and final objective when available.
+    ///
+    /// Nested internal sub-solver summaries are automatically suppressed.
     Summary = 1,
-    /// Detailed debug information will be emitted, including:
-    /// + The failure or degeneration of each algorithm at each grid point.
+    /// Stage-level debug information, including:
+    /// + Solver options, stage progress, optimality gaps, and failure diagnostics.
     Debug = 2,
-    /// Very detailed trace information will be emitted, including:
-    /// + The values of reachable sets, optimal profiles, and other intermediate variables at each step of each algorithm.
+    /// Per-station / per-iteration trace information, including:
+    /// + Reachable sets, intermediate profiles, and inner solver step traces.
     Trace = 3,
 }
 
+fn emit_stdout_line(message: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(message.as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
 /// Emit one verbosity message using the configured backend.
-pub fn emit_verbosity_line(level: Verbosity, message: impl AsRef<str>) {
+pub(crate) fn emit_verbosity_line(level: Verbosity, message: impl AsRef<str>) {
+    let level_tag = match level {
+        Verbosity::Silent => return,
+        Verbosity::Summary => "INFO",
+        Verbosity::Debug => "DEBUG",
+        Verbosity::Trace => "TRACE",
+    };
     let message = message.as_ref();
-    match verbosity_output() {
-        VerbosityOutput::Println => println!("{message}"),
-        VerbosityOutput::Log => match level {
-            Verbosity::Silent => {}
-            Verbosity::Summary => log::info!("{message}"),
-            Verbosity::Debug => log::debug!("{message}"),
-            Verbosity::Trace => log::trace!("{message}"),
-        },
-        VerbosityOutput::File(_) => {
-            if matches!(level, Verbosity::Silent) {
-                return;
-            }
+    match VERBOSITY_OUTPUT.load(Ordering::Acquire) {
+        VERBOSITY_MODE_LOG => emit_verbosity_line_to_log(level, message),
+        VERBOSITY_MODE_FILE => {
             let mut file_slot = VERBOSITY_FILE
                 .lock()
-                .expect("emit_verbosity_line: mutex poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(file) = file_slot.as_mut() {
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-                let level_tag = match level {
-                    Verbosity::Silent => "SILENT",
-                    Verbosity::Summary => "INFO",
-                    Verbosity::Debug => "DEBUG",
-                    Verbosity::Trace => "TRACE",
-                };
                 let _ = writeln!(file, "[{now}] [{level_tag}] {message}");
                 let _ = file.flush();
             } else {
-                println!("{message}");
+                emit_stdout_line(message);
+            }
+        }
+        _ => emit_stdout_line(message),
+    }
+}
+
+fn emit_verbosity_line_to_log(level: Verbosity, message: &str) {
+    match level {
+        Verbosity::Silent => {}
+        Verbosity::Summary => {
+            {
+                log::info!("{message}");
+            }
+        }
+        Verbosity::Debug => {
+            log::debug!("{message}");
+        }
+        Verbosity::Trace => {
+            log::trace!("{message}");
+        }
+    }
+}
+
+/// Error category shown in the outer solver's `Summary` log.
+pub(crate) fn error_summary_category(error: &CoppError) -> &'static str {
+    match error {
+        CoppError::IoError(_) => "I/O error",
+        CoppError::ConstraintError(_) => "constraint error",
+        CoppError::PathError(_) => "path error",
+        CoppError::RobotDynamicsError(_) => "robot dynamics error",
+        CoppError::Infeasible(..) => "infeasible",
+        CoppError::Unbounded(..) => "unbounded",
+        CoppError::InvalidInput(..) => "invalid input",
+        CoppError::InvalidOptions(..) => "invalid options",
+        CoppError::ClarabelSolverError(..) | CoppError::ClarabelSolverStatus(..) => {
+            "solver failure"
+        }
+        CoppError::Other(..) => "computation failed",
+    }
+}
+
+/// Completion state of a public solver for `Verbosity::Summary` reporting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SolverSummaryOutcome {
+    Completed,
+    Feasible,
+    Stopped,
+    NoAcceptedSolution,
+}
+
+/// Emit the unified outer `Verbosity::Summary` start line when enabled.
+#[inline]
+pub(crate) fn log_solver_start(verboser: &impl Verboser, name: &'static str, len: usize) {
+    if verboser.is_enabled(Verbosity::Summary) {
+        crate::diag::copp_log!(Verbosity::Summary, "{name} started: len = {len}.");
+    }
+}
+
+/// Emit the unified outer `Verbosity::Summary` completion line when enabled.
+#[inline]
+pub(crate) fn log_solver_ok(
+    verboser: &impl Verboser,
+    name: &'static str,
+    outcome: SolverSummaryOutcome,
+    objective: Option<f64>,
+) {
+    if verboser.is_enabled(Verbosity::Summary) {
+        let elapsed = format_duration_human(verboser.elapsed());
+        match outcome {
+            SolverSummaryOutcome::NoAcceptedSolution => {
+                crate::diag::copp_log!(
+                    Verbosity::Summary,
+                    "{name} finished without an accepted solution in {elapsed}."
+                );
+            }
+            SolverSummaryOutcome::Completed
+            | SolverSummaryOutcome::Feasible
+            | SolverSummaryOutcome::Stopped => {
+                let status = match outcome {
+                    SolverSummaryOutcome::Completed => "finished successfully",
+                    SolverSummaryOutcome::Feasible => "returned a feasible profile",
+                    SolverSummaryOutcome::Stopped => "stopped early; returned a feasible profile",
+                    SolverSummaryOutcome::NoAcceptedSolution => unreachable!(),
+                };
+                match objective {
+                    Some(obj) => crate::diag::copp_log!(
+                        Verbosity::Summary,
+                        "{name} {status} in {elapsed}, final objective = {obj}."
+                    ),
+                    None => crate::diag::copp_log!(
+                        Verbosity::Summary,
+                        "{name} {status} in {elapsed}."
+                    ),
+                }
             }
         }
     }
 }
 
-/// Emit a formatted verbosity message through the global diagnostics backend.
-///
-/// This macro is a convenience wrapper over [`emit_verbosity_line`](crate::diag::emit_verbosity_line).
-/// It accepts a [`Verbosity`](crate::diag::Verbosity) level plus `format!`-style arguments.
-///
-/// # Example
-/// ```rust,no_run
-/// use copp::diag::Verbosity;
-///
-/// copp::verbosity_log!(Verbosity::Summary, "solver finished in {:.3} ms", 12.34);
-/// ```
-#[macro_export]
-macro_rules! verbosity_log {
-    ($level:expr, $($arg:tt)*) => {
-        $crate::diag::emit_verbosity_line($level, format!($($arg)*))
-    };
+/// Emit the unified outer `Verbosity::Summary` failure line and `Verbosity::Debug`
+/// error detail when enabled.
+#[inline]
+pub(crate) fn log_solver_err(verboser: &impl Verboser, name: &'static str, error: &CoppError) {
+    if verboser.is_enabled(Verbosity::Summary) {
+        let elapsed = format_duration_human(verboser.elapsed());
+        let category = error_summary_category(error);
+        crate::diag::copp_log!(
+            Verbosity::Summary,
+            "{name} failed in {elapsed}: {category}."
+        );
+    }
+    if verboser.is_enabled(Verbosity::Debug) {
+        crate::diag::copp_log!(Verbosity::Debug, "{name} error detail: {error:?}");
+    }
 }
 
 pub(crate) trait Verboser {
     /// The verbosity level for logging.
-    const LEVEL: Verbosity;
+    fn level(&self) -> Verbosity;
     /// Check if the current verbosity level is greater than or equal to the given level.
     #[inline(always)]
     fn is_enabled(&self, level: Verbosity) -> bool {
-        Self::LEVEL >= level
+        self.level() >= level
     }
     fn record_start_time(&mut self);
     fn elapsed(&self) -> Duration;
 }
 
+/// Compile-time silent level: every gated log folds away.
 pub(crate) struct SilentVerboser;
 
 impl Verboser for SilentVerboser {
-    const LEVEL: Verbosity = Verbosity::Silent;
+    #[inline(always)]
+    fn level(&self) -> Verbosity {
+        Verbosity::Silent
+    }
     #[inline(always)]
     fn record_start_time(&mut self) {}
     #[inline(always)]
@@ -221,60 +366,26 @@ impl Verboser for SilentVerboser {
         Duration::ZERO
     }
 }
-pub(crate) struct SummaryVerboser {
+/// All non-silent levels share one instantiation; the level is read at run time.
+pub(crate) struct NonSilentVerboser {
+    level: Verbosity,
     start_time: Instant,
 }
-impl SummaryVerboser {
-    pub fn new() -> Self {
+impl NonSilentVerboser {
+    pub fn new(level: Verbosity) -> Self {
         Self {
+            level,
             start_time: Instant::now(),
         }
     }
 }
-impl Verboser for SummaryVerboser {
-    const LEVEL: Verbosity = Verbosity::Summary;
+impl Verboser for NonSilentVerboser {
     #[inline(always)]
-    fn record_start_time(&mut self) {
-        self.start_time = Instant::now();
-    }
-    #[inline(always)]
-    fn elapsed(&self) -> Duration {
-        self.start_time.elapsed()
-    }
-}
-pub(crate) struct DebugVerboser {
-    start_time: Instant,
-}
-impl DebugVerboser {
-    pub fn new() -> Self {
-        Self {
-            start_time: Instant::now(),
+    fn level(&self) -> Verbosity {
+        {
+            self.level
         }
     }
-}
-impl Verboser for DebugVerboser {
-    const LEVEL: Verbosity = Verbosity::Debug;
-    #[inline(always)]
-    fn record_start_time(&mut self) {
-        self.start_time = Instant::now();
-    }
-    #[inline(always)]
-    fn elapsed(&self) -> Duration {
-        self.start_time.elapsed()
-    }
-}
-pub(crate) struct TraceVerboser {
-    start_time: Instant,
-}
-impl TraceVerboser {
-    pub fn new() -> Self {
-        Self {
-            start_time: Instant::now(),
-        }
-    }
-}
-impl Verboser for TraceVerboser {
-    const LEVEL: Verbosity = Verbosity::Trace;
     #[inline(always)]
     fn record_start_time(&mut self) {
         self.start_time = Instant::now();

@@ -6,29 +6,34 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .core import Verbosity, VerbosityLike
-from .constraints import Constraints
+from .constraints import ProblemInputLike
 
 class ReachSet2Options:
     """Options for TOPP2 reachable-set based solvers.
 
-    Omitted fields use Rust ``ReachSet2OptionsBuilder::new()`` defaults:
-    ``lp_feas_tol=1e-8``, ``a_cmp_abs_tol=1e-8``,
-    ``a_cmp_rel_tol=1e-8``, and ``verbosity=Verbosity.SILENT``. The same
-    options object is intended to be reused by ``topp2_ra`` and reach-set
-    helpers.
+    Defaults:
+    ``lp_feas_tol=1e-8``, ``a_cmp_abs_tol=1e-8``, ``a_cmp_rel_tol=1e-8``, and
+    ``verbosity=Verbosity.SILENT``. One options object can serve TOPP2-RA and
+    the reachable-set functions of ``copp_py.solver.reach_set2``.
     """
 
     lp_feas_tol: float
-    """Feasibility tolerance used by LP subproblems. Rust default: ``1e-8``."""
+    """Return the LP feasibility tolerance."""
 
     a_cmp_abs_tol: float
-    """Absolute tolerance for comparing reachable ``a`` bounds. Rust default: ``1e-8``."""
+    """Return the absolute comparison tolerance for ``a`` bounds."""
 
     a_cmp_rel_tol: float
-    """Relative tolerance for comparing reachable ``a`` bounds. Rust default: ``1e-8``."""
+    """Return the relative comparison tolerance for ``a`` bounds."""
 
-    verbosity: Verbosity
-    """Diagnostic verbosity level. Rust default: ``Verbosity.SILENT``."""
+    @property
+    def verbosity(self) -> Verbosity:
+        """Return the diagnostic verbosity level."""
+        ...
+
+    @verbosity.setter
+    def verbosity(self, value: VerbosityLike) -> None:
+        ...
 
     def __init__(
         self,
@@ -38,104 +43,135 @@ class ReachSet2Options:
         a_cmp_rel_tol: float = 1.0e-8,
         verbosity: VerbosityLike = Verbosity.SILENT,
     ) -> None:
-        """Construct TOPP2 reachability options.
-
-        Defaults mirror Rust and are listed in the class docstring. Invalid
-        tolerances are rejected by the Rust options builder and reported as
-        ``CoppError``.
-        """
         ...
 
 
 class ReachSet2:
-    """Reachable interval bounds for a TOPP2/COPP2 station grid.
+    """Reachable intervals of the stations of a TOPP2/COPP2 problem.
 
-    For each station ``k`` in the associated ``Topp2Problem`` interval, the
-    reachable state is ``a_min[k] <= a[k] <= a_max[k]`` where
-    ``a = (ds/dt)^2``. The result owns its data. Accessing ``a_min`` or
-    ``a_max`` returns a NumPy array copy, so mutating the returned array does
-    not affect the result object or any Rust solver state.
+    For each station ``k`` of the problem interval, the reachable states are
+    ``a_min[k] <= a[k] <= a_max[k]`` with ``a = (ds/dt)^2``. The result owns
+    its data: ``a_min`` and ``a_max`` return copies, so changing them does
+    not change the result.
     """
 
-    a_max: NDArray[np.float64]
-    """Upper reachable bound at each station."""
+    @property
+    def a_max(self) -> NDArray[np.float64]:
+        """Return the upper reachable bound for each station.
 
-    a_min: NDArray[np.float64]
-    """Lower reachable bound at each station."""
+        A fresh NumPy array is returned on each access. Mutating it does not
+        modify this result object or any Rust-side solver state.
+        """
+        ...
 
-    len: int
-    """Number of stations covered by this reachable set."""
+    @property
+    def a_min(self) -> NDArray[np.float64]:
+        """Return the lower reachable bound for each station.
+
+        A fresh NumPy array is returned on each access. Mutating it does not
+        modify this result object or any Rust-side solver state.
+        """
+        ...
+
+    @property
+    def len(self) -> int:
+        """Return the number of stations covered by this reachable set."""
+        ...
+
+    def __len__(self) -> int:
+        ...
+
+    def __bool__(self) -> bool:
+        ...
 
 
 class Topp2Problem:
-    """Borrowed TOPP2 problem descriptor.
+    """Python descriptor for a TOPP2 problem.
 
-    ``Topp2Problem`` stores a reference to a ``Constraints`` proxy plus the
-    closed station interval and endpoint state values. It does not copy
-    constraint data. Each solver call rebuilds and validates the Rust
-    ``Topp2Problem`` from the current constraint buffer.
+    The descriptor keeps a reference to ``input`` and builds a validated
+    problem on its current rows for each solver call, without copying them.
+
+    Parameters
+    ----------
+    input : Constraints | tuple[PathInstance, Constraints]
+        The constraint rows, alone or as the pair ``(instance, constraints)``
+        with the path instance whose stations they describe. With the pair,
+        the problem also checks that the path is regular enough to be
+        time-parameterized. The instance must cover the stations of the
+        problem, with equal station ids at equal path parameters.
+    idx_s_interval : tuple[int, int]
+        Station ids ``(idx_s_start, idx_s_final)`` of the first and the last
+        station of the problem, both included.
+    a_boundary : tuple[float, float], default=(0.0, 0.0)
+        Values of ``a = (ds/dt)^2`` at the first and the last station.
+    path_regularity_tol : float | None, default=None
+        Tolerance of the path regularity check: finite and non-negative, or
+        ``inf`` to skip the check. ``None`` uses the tolerance of the path
+        instance. Without a path instance there is no check.
+
+    Raises
+    ------
+    TypeError
+        If ``input`` is neither a ``Constraints`` object nor a
+        ``(PathInstance, Constraints)`` tuple.
+    CoppError
+        If the interval or the boundary values are invalid for the current
+        rows, the path instance does not match the constraints, or the path
+        is not regular.
 
     Examples
     --------
-    Construct the problem from ``robot.constraints`` and solve it with default
-    reach-set options::
+    Plan a path from rest to rest::
 
+        instance = robot.track(robot.config(), path, s)
+        constraints = instance.generate_constraints(limits)
         problem = copp.solver.topp2_ra.Problem(
-            robot.constraints,
-            idx_s_interval=(0, len(robot) - 1),
+            (instance, constraints),
+            idx_s_interval=(0, len(instance) - 1),
             a_boundary=(0.0, 0.0),
         )
         a = copp.solver.topp2_ra.solve(problem)
     """
 
     @property
-    def constraints(self) -> Constraints:
-        """Constraint proxy referenced by this immutable descriptor."""
+    def input(self) -> ProblemInputLike:
+        """The ``Constraints`` object or the ``(PathInstance, Constraints)`` tuple
+        that this problem reads, as given at construction."""
+        ...
+
+    @property
+    def path_regularity_tol(self) -> float | None:
+        """Tolerance of the path regularity check given at construction, or
+        ``None`` when the problem uses the tolerance of the path instance."""
         ...
 
     @property
     def idx_s_interval(self) -> tuple[int, int]:
-        """Closed station-index interval ``(idx_s_start, idx_s_final)``."""
+        """Closed station-id interval ``(idx_s_start, idx_s_final)``."""
         ...
 
     @property
     def a_boundary(self) -> tuple[float, float]:
-        """Endpoint state values ``(a_start, a_final)``."""
+        """Boundary values ``(a_start, a_final)``."""
         ...
 
     @property
     def s_len(self) -> int:
-        """Number of station samples in the closed interval."""
+        """Number of stations in the closed interval."""
         ...
 
     def __init__(
         self,
-        constraints: Constraints,
+        input: ProblemInputLike,
         idx_s_interval: tuple[int, int],
         a_boundary: tuple[float, float] = (0.0, 0.0),
+        *,
+        path_regularity_tol: float | None = None,
     ) -> None:
-        """Construct and validate a TOPP2 problem descriptor.
-
-        Parameters
-        ----------
-        constraints:
-            Usually ``robot.constraints``.
-        idx_s_interval:
-            Closed station-index interval ``(idx_s_start, idx_s_final)``.
-        a_boundary:
-            Boundary values of ``a = ds/dt squared`` at the start and final
-            station.
-
-        Raises
-        ------
-        CoppError
-            If the interval or boundary values are invalid for the current
-            constraints.
-        """
         ...
 
     def validate(self) -> None:
-        """Validate the descriptor against the current constraint buffer."""
+        """Validate the descriptor against the current rows."""
         ...
 
 
@@ -145,27 +181,27 @@ def reach_set2_backward(
 ) -> ReachSet2:
     """Compute backward-only TOPP2 reachable intervals.
 
-    The backward pass enforces the terminal boundary in ``problem.a_boundary``
-    and checks the start boundary for basic feasibility, but it does not clip
+    The backward pass enforces the end value in ``problem.a_boundary`` and
+    checks the start value for basic feasibility, but it does not clip the
     intervals with a forward pass.
 
     Parameters
     ----------
-    problem:
-        TOPP2 problem descriptor, normally created from ``robot.constraints``.
-    options:
-        Optional reachable-set options. ``None`` uses Rust defaults.
+    problem : Topp2Problem
+        The problem, usually built on a path instance.
+    options : ReachSet2Options | None, default=None
+        Reachable-set options; ``None`` uses the defaults.
 
     Returns
     -------
     ReachSet2
-        Owned reachable intervals with ``a_min`` and ``a_max`` arrays.
+        The reachable intervals ``a_min`` and ``a_max``.
 
     Raises
     ------
     CoppError
-        If Rust problem validation, options validation, or reachable-set
-        construction fails.
+        If the problem or the options are invalid for the current rows, or the
+        reachable set cannot be built.
     """
     ...
 
@@ -176,27 +212,26 @@ def reach_set2_bidirectional(
 ) -> ReachSet2:
     """Compute bidirectional TOPP2 reachable intervals.
 
-    The bidirectional variant performs the backward pass and then clips the
-    result with a forward pass, enforcing both start and terminal boundary
-    values in ``problem.a_boundary``.
+    The backward pass is followed by a forward pass that clips its intervals,
+    so both boundary values in ``problem.a_boundary`` hold.
 
     Parameters
     ----------
-    problem:
-        TOPP2 problem descriptor, normally created from ``robot.constraints``.
-    options:
-        Optional reachable-set options. ``None`` uses Rust defaults.
+    problem : Topp2Problem
+        The problem, usually built on a path instance.
+    options : ReachSet2Options | None, default=None
+        Reachable-set options; ``None`` uses the defaults.
 
     Returns
     -------
     ReachSet2
-        Owned reachable intervals with ``a_min`` and ``a_max`` arrays.
+        The reachable intervals ``a_min`` and ``a_max``.
 
     Raises
     ------
     CoppError
-        If Rust problem validation, options validation, or reachable-set
-        construction fails.
+        If the problem or the options are invalid for the current rows, or the
+        reachable set cannot be built.
     """
     ...
 
@@ -209,20 +244,21 @@ def topp2_ra(
 
     Parameters
     ----------
-    problem:
-        TOPP2 problem descriptor, normally created from ``robot.constraints``.
-    options:
-        Optional reachable-set options. ``None`` uses Rust defaults.
+    problem : Topp2Problem
+        The problem, usually built on a path instance.
+    options : ReachSet2Options | None, default=None
+        Reachable-set options; ``None`` uses the defaults.
 
     Returns
     -------
-    numpy.ndarray
-        Node profile ``a`` with length ``problem.s_len`` where
-        ``a = (ds/dt)^2``.
+    numpy.ndarray[numpy.float64]
+        Node profile ``a = (ds/dt)^2`` with one value per station of the
+        problem.
 
     Raises
     ------
     CoppError
-        If Rust problem validation, options validation, or the RA solve fails.
+        If the problem or the options are invalid for the current rows, or no
+        profile reaches the end of the problem.
     """
     ...

@@ -7,7 +7,7 @@ classdef test_topp2_interpolation < matlab.unittest.TestCase
 
     methods (Test)
         function s_to_t_topp2_identity_profile(testCase)
-            % Unit speed over s in [0, 1] should produce t(s) = s.
+            % Unit parameter speed over s in [0, 1] should produce t(s) = s.
             s = [0; 0.5; 1.0];
             a = ones(3, 1);
 

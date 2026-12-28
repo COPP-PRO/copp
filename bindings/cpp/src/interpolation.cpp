@@ -8,6 +8,7 @@
 // ordinary value types.
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,9 +19,11 @@
 namespace
 {
 
-    rust::Slice<const double> to_rust_slice(copp::Span<const double> values) noexcept
+    rust::Slice<const double> to_rust_slice(copp::Span<const double> values)
     {
-        return rust::Slice<const double>(values.data(), values.size());
+        copp::detail::check_rust_slice_bounds(values.data(), values.size());
+        static const double empty = 0.0;
+        return rust::Slice<const double>(values.empty() ? &empty : values.data(), values.size());
     }
 
     std::string to_std_string(const rust::String &value)
@@ -33,6 +36,13 @@ namespace
         return std::string(error.what());
     }
 
+    [[noreturn]] void throw_bridge_error(const rust::Error &error)
+    {
+        std::string message = to_std_string(error);
+        const copp::Status status = copp::detail::status_from_bridge_message(message);
+        throw copp::Error(status, std::move(message));
+    }
+
     std::vector<double> copy_vec(const rust::Box<copp::bridge::VecF64Result> &values)
     {
         const auto slice = values->values();
@@ -41,6 +51,8 @@ namespace
 
     void check_profile_lengths(const char *function_name, copp::Span<const double> a, copp::Span<const double> b)
     {
+        copp::detail::check_span_non_null(a.data(), a.size());
+        copp::detail::check_span_non_null(b.data(), b.size());
         if (a.size() != b.size())
         {
             throw copp::Error(
@@ -204,6 +216,37 @@ namespace copp
 
     bool Profile3rd::force_positive_a(Span<const double> s, double a_min)
     {
+        copp::detail::check_rust_slice_bounds(s.data(), s.size());
+        copp::detail::check_rust_slice_bounds(a.data(), a.size());
+        copp::detail::check_rust_slice_bounds(b.data(), b.size());
+        auto check_disjoint = [](
+                                  const double *lhs,
+                                  std::size_t lhs_len,
+                                  const double *rhs,
+                                  std::size_t rhs_len,
+                                  const char *pair_name)
+        {
+            if (lhs_len == 0 || rhs_len == 0)
+            {
+                return;
+            }
+            const auto lhs_start = reinterpret_cast<std::uintptr_t>(lhs);
+            const auto rhs_start = reinterpret_cast<std::uintptr_t>(rhs);
+            const std::size_t lhs_bytes = lhs_len * sizeof(double);
+            const std::size_t rhs_bytes = rhs_len * sizeof(double);
+            const bool overlap = (lhs_start < rhs_start)
+                                     ? ((rhs_start - lhs_start) < lhs_bytes)
+                                     : ((lhs_start - rhs_start) < rhs_bytes);
+            if (overlap)
+            {
+                throw Error(
+                    Status::invalid_input,
+                    std::string("force_positive_a buffers must not overlap (") + pair_name + ")");
+            }
+        };
+        check_disjoint(s.data(), s.size(), a.data(), a.size(), "s and a");
+        check_disjoint(s.data(), s.size(), b.data(), b.size(), "s and b");
+        check_disjoint(a.data(), a.size(), b.data(), b.size(), "a and b");
         try
         {
             return ::copp::bridge::force_positive_a_3rd(
@@ -216,7 +259,7 @@ namespace copp
         }
         catch (const rust::Error &error)
         {
-            throw Error(Status::invalid_input, to_std_string(error));
+            throw_bridge_error(error);
         }
     }
 
@@ -233,7 +276,7 @@ namespace copp::interpolation
         }
         catch (const rust::Error &error)
         {
-            throw Error(Status::invalid_input, to_std_string(error));
+            throw_bridge_error(error);
         }
     }
 
@@ -271,7 +314,7 @@ namespace copp::interpolation
         }
         catch (const rust::Error &error)
         {
-            throw Error(Status::invalid_input, to_std_string(error));
+            throw_bridge_error(error);
         }
     }
 
@@ -291,7 +334,7 @@ namespace copp::interpolation
         }
         catch (const rust::Error &error)
         {
-            throw Error(Status::invalid_input, to_std_string(error));
+            throw_bridge_error(error);
         }
     }
 
@@ -355,7 +398,7 @@ namespace copp::interpolation
         }
         catch (const rust::Error &error)
         {
-            throw Error(Status::invalid_input, to_std_string(error));
+            throw_bridge_error(error);
         }
     }
 
@@ -388,7 +431,7 @@ namespace copp::interpolation
         }
         catch (const rust::Error &error)
         {
-            throw Error(Status::invalid_input, to_std_string(error));
+            throw_bridge_error(error);
         }
     }
 

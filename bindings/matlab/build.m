@@ -47,6 +47,7 @@ mex('-R2018a', ...
     '-outdir', out_dir, ...
     '-output', 'copp_mex');
 
+mex_file = fullfile(out_dir, ['copp_mex.', mexext]);
 if strcmp(linkage, 'dynamic')
     runtime = nativeRuntimeFile(lib_dir);
     if isempty(runtime) || ~isfile(runtime)
@@ -54,8 +55,10 @@ if strcmp(linkage, 'dynamic')
             "Native runtime library not found: %s.", runtime);
     end
     copyfile(runtime, out_dir);
-    fixMacDynamicInstallNames(lib_file, fullfile(out_dir, runtimeFileName()), ...
-        fullfile(out_dir, ['copp_mex.', mexext]));
+    copied_runtime = fullfile(out_dir, runtimeFileName());
+    fixMacDynamicInstallNames(lib_file, copied_runtime, mex_file);
+else
+    purgeStaleRuntimeLibraries(out_dir);
 end
 end
 
@@ -161,6 +164,11 @@ end
 runInstallNameTool({'-id', '@rpath/libcopp.dylib', copied_runtime});
 runInstallNameTool({'-change', source_runtime, '@rpath/libcopp.dylib', mex_file});
 runInstallNameTool({'-change', 'libcopp.dylib', '@rpath/libcopp.dylib', mex_file});
+% Rewriting install names invalidates ad-hoc code signatures on Apple Silicon.
+runSystemTool('/usr/bin/codesign', {'--force', '--sign', '-', copied_runtime}, 'codesign');
+if isfile(mex_file)
+    runSystemTool('/usr/bin/codesign', {'--force', '--sign', '-', mex_file}, 'codesign');
+end
 end
 
 function runInstallNameTool(args)
@@ -174,9 +182,29 @@ if status ~= 0
 end
 end
 
+function purgeStaleRuntimeLibraries(out_dir)
+candidates = {'libcopp.dylib', 'libcopp.so', 'copp.dll'};
+for k = 1:numel(candidates)
+    stale = fullfile(out_dir, candidates{k});
+    if isfile(stale)
+        delete(stale);
+    end
+end
+end
+
+function runSystemTool(tool, args, label)
+quoted_args = cellfun(@shellQuote, args, 'UniformOutput', false);
+command = [tool, sprintf(' %s', quoted_args{:})];
+[status, output] = system(command);
+if status ~= 0
+    error("copp:BuildError", ...
+        "%s failed while preparing the dynamic MEX runtime:%s%s", ...
+        label, newline, output);
+end
+end
+
 function quoted = shellQuote(value)
-text = char(value);
-quoted = ['"', strrep(text, '"', '\"'), '"'];
+quoted = char("'" + replace(string(value), "'", "'\''") + "'");
 end
 
 function libs = nativeSystemLibraries(linkage)

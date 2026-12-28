@@ -1,6 +1,6 @@
 %% TOPP2 and COPP2 Solvers
-% Second-order solvers consume a station grid, sampled path derivatives, and
-% constraints stored in |copp.Robot|. They return a column vector \(a\)
+% Second-order solvers read the constraint rows of a |copp.PathInstance|
+% or a |copp.Constraints| object on a station grid. They return a column vector \(a\)
 % sampled on the closed station interval. Convert \(a\) to arrival times with
 % |copp.interpolation.s_to_t_topp2|, then sample \(s(t)\) with the
 % |t_to_s_topp2_*| helpers when you need playback or plotting data.
@@ -8,7 +8,7 @@
 % Shape summary:
 %
 % * Station vector \(s\) has length \(N\) and may be row or column input.
-% * Robot derivative matrices \(q\), \(\dot{q}\), \(\ddot{q}\) are \(\mathrm{dim} \times N\).
+% * Path derivative matrices \(q(s)\), \(q'(s)\), and \(q''(s)\) are \(\mathrm{dim} \times N\).
 % * TOPP2/COPP2 solver outputs \(a\) are \(s_\mathrm{len} \times 1\) columns.
 % * TOPP2 edge accelerations from |a_to_b_topp2| have length \(s_\mathrm{len}-1\).
 % * ReachSet2 stores \(a_\mathrm{min}\) and \(a_\mathrm{max}\) as \(s_\mathrm{len} \times 1\) columns.
@@ -22,22 +22,30 @@
 %   with Clarabel.
 % * |solver.copp2_socp.solve_expert| returns Clarabel diagnostics.
 
-%% Build a shared second-order robot
+%% Build a shared second-order path instance
+% The robot model has one joint with \(-1 \le \mathrm{d}q/\mathrm{d}t \le 1\) and
+% \(-1 \le \mathrm{d}^2 q/\mathrm{d}t^2 \le 1\). It tracks the path \(q(s)=s\),
+% given by its derivatives with respect to \(s\). The joint is a unit point
+% mass, |copp.PointMass(1)|, so its torque is
+% \(\tau = \mathrm{d}^2 q/\mathrm{d}t^2\); the thermal-energy objective below
+% reads it.
 
 n = 9;
 s = linspace(0.0, 1.0, n).';
 
-robot = copp.Robot(1, Capacity=n);
-cleanup = onCleanup(@() robot.release());
-robot.append_s(s);
-robot.set_q_2nd(s.', ones(1, n), zeros(1, n));
-robot.add_velocity_limits(1, -1);
-robot.add_acceleration_limits(1, -1);
+robot = copp.Robot(1, InverseDynamics=copp.PointMass(1));
+limits = copp.LimitSet(robot);
+limits.add_kinematic(robot.config(), copp.KinematicLimits() ...
+    .with_component_velocity(1, -1) ...
+    .with_component_acceleration(1, -1));
+instance = robot.track(robot.config(), ...
+    struct('q', s.', 'dq', ones(1, n), 'ddq', zeros(1, n)), s);
+constraints = instance.generate_constraints(limits);
 
 %% TOPP2-RA
 
 topp_problem = copp.solver.topp2_ra.Problem( ...
-    robot, ...
+    {instance, constraints}, ...
     idx_s_interval=[1, n], ...
     a_boundary=[0, 0]);
 a_topp = copp.solver.topp2_ra.solve(topp_problem);
@@ -51,7 +59,7 @@ fprintf("TOPP2-RA a shape: %d x %d\n", size(a_topp, 1), size(a_topp, 2));
 % station.
 
 reach_problem = copp.solver.reach_set2.Problem( ...
-    robot, ...
+    {instance, constraints}, ...
     idx_s_interval=[1, n], ...
     a_boundary=[0, 0]);
 reach = copp.solver.reach_set2.backward(reach_problem);
@@ -66,15 +74,18 @@ disp(table(s, reach.a_min, reach.a_max, ...
 %% COPP2-SOCP
 % COPP2-SOCP uses objective descriptors. This example combines traversal time
 % and a small thermal-energy term.
-% The thermal normalize vector has length \(\mathrm{dim}\). COPP2 linear objectives, if
-% used, require \(\alpha\) length \(s_\mathrm{len}\) and \(\beta\) length \(s_\mathrm{len}-1\).
+% The thermal normalize vector has length \(\mathrm{dim}\). This example
+% uses |{instance, constraints}| to compute joint torques. With constraints
+% alone, pass |torque_coefficients=instance.torque_coefficients()|.
+% COPP2 linear objectives, if used, require \(\alpha\) length \(s_\mathrm{len}\) and
+% \(\beta\) length \(s_\mathrm{len}-1\).
 
 objectives = {
     copp.objective.time(1.0)
-    copp.objective.thermal_energy(0.05, ones(robot.dim, 1))
+    copp.objective.thermal_energy(0.05, ones(instance.dim, 1))
 };
 copp_problem = copp.solver.copp2_socp.Problem( ...
-    robot, ...
+    {instance, constraints}, ...
     objectives, ...
     idx_s_interval=[1, n], ...
     a_boundary=[0, 0]);
@@ -95,5 +106,6 @@ disp(profile_summary)
 
 %% Indexing and boundary notes
 % |idx_s_interval=[1,n]| is a closed MATLAB interval. Boundary values
-% |a_boundary=[0,0]| mean rest-to-rest in path speed. If your station grid is a
-% subwindow of a larger robot buffer, pass the corresponding 1-based interval.
+% |a_boundary=[0,0]| mean rest-to-rest in parameter speed. If the problem
+% covers only part of the stored stations, pass the corresponding 1-based
+% interval.

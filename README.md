@@ -145,18 +145,19 @@ For other use cases, please cite:
 + **Inputs**
     + path grid: prepare a strictly increasing station grid $0=s_0<s_1<\dots<s_{n-1}=s_\text{f}$;
     + path data: provide path derivatives through `Path` evaluators or sampled matrices. 2nd-order problems use $\boldsymbol{q}$, $\frac{\mathrm{d}\boldsymbol{q}}{\mathrm{d}s}$, and $\frac{\mathrm{d}^2\boldsymbol{q}}{\mathrm{d}s^2}$; 3rd-order problems additionally use $\frac{\mathrm{d}^3\boldsymbol{q}}{\mathrm{d}s^3}$;
-    + robot and constraints: create a `Robot`, attach the station grid with `with_s`, then fill path data with `with_q_from_path_2nd` or `with_q_from_path_3rd`. Standard constraint APIs include `with_axial_velocity`, `with_axial_acceleration`, `with_axial_torque`, and `with_axial_jerk` for 3rd-order problems. Asymmetric and station-dependent limits are supported;
-    + objective: TOPP solvers use traversal time as the objective. COPP solvers take a list of built-in `CoppObjective` terms, such as `CoppObjective::Time`, `CoppObjective::ThermalEnergy`, `CoppObjective::TotalVariationTorque`, and `CoppObjective::Linear`.
+    + robot and constraints: create a `Robot` with `Robot::new(dim)`, put the path on the station grid with `robot.track(...)`, which returns a `PathInstance`, and collect limits in a `LimitSet` with `add_kinematic` (axial velocity, acceleration, and jerk for 3rd-order problems) and `add_dynamic` (axial torque, which needs dynamics attached with `with_dynamics`). `instance.generate_constraints(&limits)` turns them into `Constraints`. Asymmetric and station-dependent limits are supported;
+    + objective: TOPP solvers use traversal time as the objective. COPP solvers take a list of built-in `CoppObjective` terms, such as `CoppObjective::Time`, `CoppObjective::ThermalEnergy`, `CoppObjective::TotalVariationTorque`, and `CoppObjective::Linear`. `ThermalEnergy` and `TotalVariationTorque` use joint torques, so the robot needs dynamics (`with_dynamics`, for example `PointMass::new(dim)` for `tau = ddq`), or the problem needs explicit torque coefficients (`with_torque_coefficients`).
 + **Problem construction**
-    + 2nd-order: build a `Topp2Problem` or `Copp2Problem` with `Topp2ProblemBuilder` or `Copp2ProblemBuilder`;
-    + 3rd-order: first prepare a feasible linearization profile `a_linearization`, commonly from `topp2_ra`. Optionally use `robot.constraints.amax_substitute(...)` to tighten the first-order upper bound. Then build the problem with `Topp3ProblemBuilder::build_with_linearization` or `Copp3ProblemBuilder::build_with_linearization`.
+    + 2nd-order: build a `Topp2Problem` or `Copp2Problem` from `(&instance, &constraints)` with `Topp2ProblemBuilder` or `Copp2ProblemBuilder`;
+    + For third-order problems, we recommend `solver::scp::ScpSolver`. It uses TOPP2-RA to generate a reference profile if you omit one. By default it solves the linearized third-order problem once. For up to five solves, use `ScpOptionsBuilder::new().max_iterations(5).build()?`.
+    + To run a single third-order step by hand, prepare a feasible profile `a_linearization`, commonly from `topp2_ra`. Optionally use `with_amax_substitute(...)` on the builder to tighten the first-order upper bound. Then build the problem with `Topp3ProblemBuilder::build_with_linearization` or `Copp3ProblemBuilder::build_with_linearization`.
 + **Solving**
     + choose the solver namespace according to the problem class and algorithm, for example `solver::topp2_ra`, `solver::copp2_socp`, `solver::topp3_lp`, `solver::topp3_socp`, or `solver::copp3_socp`;
-    + build solver options with the corresponding options builder, then call the solver function.
+    + build solver options with the corresponding options builder, then call the solver function or the matching `ScpSolver` method.
 + **Outputs and post-processing**
     + 2nd-order solvers return an `a` profile, where $a(s)=\dot{s}^2$;
-    + 3rd-order solvers return a `Topp3Profile`, containing `a`, `b`, and stationary-boundary metadata;
-    + convert path-domain profiles to timing data with `s_to_t_topp2` or `s_to_t_topp3`. For a `Topp3Profile`, pass `profile.as_parts()`;
+    + A direct third-order solve returns a `Topp3Profile` with `a`, `b`, and stationary-boundary metadata. On success, `ScpSolver` methods return `&ScpResult`. Borrow the final profile with `let profile = &result.profile;`.
+    + Convert profiles to timing data with `s_to_t_topp2` or `s_to_t_topp3`. For a third-order profile, use `s_to_t_topp3(&s, profile.as_parts(), 0.0)?`.
     + convert timing data to sampled inverse parameterization `s(t)` with `t_to_s_topp2` or `t_to_s_topp3`;
     + evaluate the original path at `s(t)` to generate position, velocity, and acceleration references for downstream controllers.
 
@@ -165,7 +166,7 @@ For other use cases, please cite:
 The latest documentation for the published crate is available at <https://docs.rs/copp/latest/copp/>. For unreleased updates on the main branch, we recommend generating the documentation locally:
 
 ```shell
-git clone https://github.com/TOPP-THU/copp.git
+git clone https://github.com/COPP-PRO/copp.git
 cd ./copp
 cargo doc --no-deps --open
 ```
@@ -181,7 +182,7 @@ To use the Rust API, add the crate dependency in your Cargo manifest:
 copp = "*"
 ```
 
-Complete runnable examples are available in [the examples directory](./examples/). A [quick example (2nd-order)](./examples/topp2_ra.rs) is as follows:
+Complete runnable examples are available in [the examples directory](./examples/). A [quick example (2nd-order)](./examples/solvers/topp2_ra.rs) is as follows:
 
 ```rust
 //! This example uses [`topp2_ra`] to convert an analytic path into a second-order
@@ -191,7 +192,7 @@ Complete runnable examples are available in [the examples directory](./examples/
 use copp::InterpolationMode;
 use copp::diag::CoppError;
 use copp::path::{Jet3, Path, sin};
-use copp::robot::Robot;
+use copp::robot::{KinematicLimits, LimitSet, Robot};
 use copp::solver::topp2_ra::{
     ReachSet2OptionsBuilder, Topp2ProblemBuilder, s_to_t_topp2, t_to_s_topp2, topp2_ra,
 };
@@ -211,34 +212,36 @@ fn main() -> Result<(), CoppError> {
         1.0,
     )?;
 
-    // `n` is the number of path samples (s_i) to build robot constraints on.
+    // `n` is the number of stations s_i at which the constraints hold.
     let n = 1001;
     let s: Vec<f64> = (0..n).map(|j| j as f64 / (n - 1) as f64).collect();
 
-    // 2) Build robot constraints (3-axis), then apply symmetric limits vel/acc = 1
+    // 2) A 3-axis robot, and the path on its stations.
     const DIM: usize = 3;
-    let mut robot = Robot::with_capacity(DIM, n);
-    // The axial velocity is -1 <= vel <= 1 for each axis in this example
-    let vel_max = vec![1.0; DIM];
-    let vel_min = vec![-1.0; DIM];
-    // The axial acceleration is -1 <= acc <= 1 for each axis in this example.
-    let acc_max = vec![1.0; DIM];
-    let acc_min = vec![-1.0; DIM];
-    robot
-        .with_s(s.as_slice())?
-        .with_q_from_path_2nd(&path, 0, n)?
-        .with_axial_velocity((vel_max.as_slice(), n), (vel_min.as_slice(), n), 0)?
-        .with_axial_acceleration((acc_max.as_slice(), n), (acc_min.as_slice(), n), 0)?;
+    let robot = Robot::new(DIM)?;
+    let instance = robot.track(robot.config(), path, &s)?;
 
-    // 3) Solve TOPP2-RA
+    // 3) Every axis keeps -1 <= velocity, acceleration <= 1. On the stations of
+    // the path, the limits become constraint rows.
+    let mut limits = LimitSet::new(&robot);
+    limits.add_kinematic(
+        robot.config(),
+        KinematicLimits::new()
+            .with_component_velocity(1.0, -1.0)
+            .with_component_acceleration(1.0, -1.0),
+    )?;
+    let constraints = instance.generate_constraints(&limits)?;
+
+    // 4) Solve TOPP2-RA
     let idx_s_interval = (0, n - 1); // 0 <= k <= n-1
     let a_boundary = (0.0, 0.0); // a(0) = 0, a(1) = 0
-    let problem = Topp2ProblemBuilder::new(&robot, idx_s_interval, a_boundary).build()?;
+    let problem =
+        Topp2ProblemBuilder::new((&instance, &constraints), idx_s_interval, a_boundary).build()?;
     let options = ReachSet2OptionsBuilder::new().build()?;
 
     let a_ra = topp2_ra(&problem, &options)?;
 
-    // 4) Post-process TOPP2-RA results: a(s) -> t(s) -> s(t)
+    // 5) Post-process TOPP2-RA results: a(s) -> t(s) -> s(t)
     // t_final is the traversal time of the path.
     // t_s[i] is the time at which the path parameter s_i is reached.
     let (t_final, t_s) = s_to_t_topp2(&s, &a_ra, 0.0)?;
@@ -251,7 +254,7 @@ fn main() -> Result<(), CoppError> {
         InterpolationMode::UniformTimeGrid(0.0, dt, true),
     )?;
 
-    // 5) Print some results. More detailed results and plots can be achieved by the user.
+    // 6) Print some results. More detailed results and plots can be achieved by the user.
     println!("TOPP2-RA done.");
     println!("dim = {DIM}, N = {n}");
     println!("t_final = {t_final:.6} s");
@@ -275,7 +278,7 @@ If you have suggestions for these language interfaces, please feel free to [cont
 
 ### Open-source vs <font color="#C00000">**PRO**</font>
 
-The open-source release and PRO release provide complementary solvers for the above problem classes. Performance evaluations for the open-source methods are documented in the corresponding Rust test/example source files; all methods are summarized below. For challenging trajectory-planning tasks that require both high solution quality and robust numerical behavior, we recommend the PRO solvers. If you are interested in COPP PRO licensing or collaboration, please see [Contact Us](#contact-us).
+The open-source release and PRO release provide complementary solvers for the above problem classes. The benchmarks of the open-source methods can be rerun with [test_random_spline.rs](tests/test_random_spline.rs); all methods are summarized below. For challenging trajectory-planning tasks that require both high solution quality and robust numerical behavior, we recommend the PRO solvers. If you are interested in COPP PRO licensing or collaboration, please see [Contact Us](#contact-us).
 
 | Problem class | Algorithm  | Availability                         | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------- | ---------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -341,6 +344,6 @@ Project maintainers:
 
 + [Mr. Yunan Wang](https://scholar.google.com/citations?user=RXaTo_kAAAAJ): [wang-yn22@mails.tsinghua.edu.cn](mailto:wang-yn22@mails.tsinghua.edu.cn)
 + [Dr. Suqin He](https://github.com/hsqthu2012): [hsq_thu2012@163.com](mailto:hsq_thu2012@163.com)
-+ [Dr. Shize Lin](https://github.com/thume4zzzz).
++ [Mr. Jun Chen](https://github.com/JCh4205).
 
-Furthermore, we would like to thank [Jizhou Yan](https://github.com/yixing312) for his expertise on Rust and robotics, to thank [Jun Chen](https://github.com/orgs/TOPP-THU/people/JCh4205) for his contribution to chattering elimination and his expertise on CNC machining, and to thank [Daoming Chen](https://github.com/Daoming-Chen) for his contribution to Python bindings.
+Furthermore, we would like to thank [Jizhou Yan](https://github.com/yixing312) for his expertise on Rust and robotics, to thank [Dr. Shize Lin](https://github.com/thume4zzzz) for his expertise on TOPP, and to thank [Daoming Chen](https://github.com/Daoming-Chen) for his contribution to Python bindings.

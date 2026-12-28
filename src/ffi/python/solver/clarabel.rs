@@ -1,6 +1,10 @@
 //! Python wrappers for Clarabel-backed solver options and diagnostics.
 
-use super::common::{PyVerbosity, VerbosityArg, normalize_token, parse_verbosity};
+#![allow(clippy::clone_on_copy)]
+
+use super::common::{
+    PyVerbosity, VerbosityArg, normalize_token, parse_verbosity, py_bool, py_opt_f64,
+};
 use crate::ffi::python::error::to_py_err;
 use crate::ffi::python::interpolation::PyProfile3rd;
 use crate::solver::copp2_socp::{ClarabelOptions as RustClarabelOptions, ClarabelOptionsBuilder};
@@ -11,6 +15,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyAnyMethods;
 
+// The docstring of the Python module `copp_py.clarabel`, which takes it from
+// `_native._doc_clarabel`.
+/// Clarabel backend options and diagnostic result types.
+#[pymodule(submodule, name = "_doc_clarabel")]
+mod clarabel_doc {}
+
 /// Register Clarabel-related classes on the native [`PyModule`].
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyClarabelDirectSolveMethod>()?;
@@ -19,6 +29,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyClarabelSettings>()?;
     m.add_class::<PyClarabelOptions>()?;
     m.add_class::<PyCopp3ClarabelResult>()?;
+    m.add_wrapped(pyo3::wrap_pymodule!(clarabel_doc))?;
     Ok(())
 }
 
@@ -31,7 +42,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     rename_all = "SCREAMING_SNAKE_CASE",
     from_py_object
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PyClarabelDirectSolveMethod {
     /// Let Clarabel choose the direct solver.
     Auto,
@@ -46,6 +57,17 @@ pub(crate) enum PyClarabelDirectSolveMethod {
 }
 
 impl PyClarabelDirectSolveMethod {
+    /// Return the Python-facing enum representation string.
+    fn repr_name(self) -> &'static str {
+        match self {
+            Self::Auto => "ClarabelDirectSolveMethod.AUTO",
+            Self::Qdldl => "ClarabelDirectSolveMethod.QDLDL",
+            Self::Faer => "ClarabelDirectSolveMethod.FAER",
+            Self::Mkl => "ClarabelDirectSolveMethod.MKL",
+            Self::Panua => "ClarabelDirectSolveMethod.PANUA",
+        }
+    }
+
     /// Convert a Clarabel solver-method string into a Python enum value.
     fn from_clarabel_name(name: &str) -> Self {
         match name {
@@ -109,7 +131,7 @@ impl FromPyObject<'_, '_> for DirectSolveMethodArg {
     }
 }
 
-/// Clarabel solver status returned by SOCP expert APIs.
+/// Clarabel solver status returned by the expert APIs of the Clarabel solvers.
 #[pyclass(
     name = "ClarabelSolverStatus",
     module = "copp_py._native",
@@ -118,7 +140,7 @@ impl FromPyObject<'_, '_> for DirectSolveMethodArg {
     rename_all = "SCREAMING_SNAKE_CASE",
     skip_from_py_object
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PyClarabelSolverStatus {
     /// Solver has not run.
     Unsolved,
@@ -147,6 +169,24 @@ pub(crate) enum PyClarabelSolverStatus {
 }
 
 impl PyClarabelSolverStatus {
+    /// Return the Python-facing enum representation string.
+    pub(super) fn repr_name(self) -> &'static str {
+        match self {
+            Self::Unsolved => "ClarabelSolverStatus.UNSOLVED",
+            Self::Solved => "ClarabelSolverStatus.SOLVED",
+            Self::PrimalInfeasible => "ClarabelSolverStatus.PRIMAL_INFEASIBLE",
+            Self::DualInfeasible => "ClarabelSolverStatus.DUAL_INFEASIBLE",
+            Self::AlmostSolved => "ClarabelSolverStatus.ALMOST_SOLVED",
+            Self::AlmostPrimalInfeasible => "ClarabelSolverStatus.ALMOST_PRIMAL_INFEASIBLE",
+            Self::AlmostDualInfeasible => "ClarabelSolverStatus.ALMOST_DUAL_INFEASIBLE",
+            Self::MaxIterations => "ClarabelSolverStatus.MAX_ITERATIONS",
+            Self::MaxTime => "ClarabelSolverStatus.MAX_TIME",
+            Self::NumericalError => "ClarabelSolverStatus.NUMERICAL_ERROR",
+            Self::InsufficientProgress => "ClarabelSolverStatus.INSUFFICIENT_PROGRESS",
+            Self::CallbackTerminated => "ClarabelSolverStatus.CALLBACK_TERMINATED",
+        }
+    }
+
     /// Convert from Clarabel's solver status enum.
     pub(super) fn from_rust(status: SolverStatus) -> Self {
         match status {
@@ -166,13 +206,13 @@ impl PyClarabelSolverStatus {
     }
 }
 
-/// Python-owned linear-solver metadata reported by Clarabel.
+/// Linear-solver metadata reported by Clarabel.
 #[pyclass(
     name = "ClarabelLinearSolverInfo",
     module = "copp_py._native",
     skip_from_py_object
 )]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct PyClarabelLinearSolverInfo {
     /// Linear solver method name mapped to COPP's stable enum.
     method: PyClarabelDirectSolveMethod,
@@ -221,8 +261,12 @@ impl PyClarabelLinearSolverInfo {
     /// Return a compact representation for interactive Python sessions.
     fn __repr__(&self) -> String {
         format!(
-            "ClarabelLinearSolverInfo(method={:?}, threads={}, direct={}, nnz_a={}, nnz_l={})",
-            self.method, self.threads, self.direct, self.nnz_a, self.nnz_l
+            "ClarabelLinearSolverInfo(method={}, threads={}, direct={}, nnz_a={}, nnz_l={})",
+            self.method.repr_name(),
+            self.threads,
+            py_bool(self.direct),
+            self.nnz_a,
+            self.nnz_l
         )
     }
 }
@@ -240,18 +284,16 @@ impl From<LinearSolverInfo> for PyClarabelLinearSolverInfo {
     }
 }
 
-/// Python-owned raw Clarabel numerical settings.
+/// Raw Clarabel numerical settings for the solvers of the Clarabel backend.
 ///
-/// This mirrors the Clarabel [`DefaultSettings<f64>`] fields exposed by the
-/// C ABI. Defaults follow COPP's Rust Clarabel policy: Clarabel defaults with
-/// `equilibrate_max_iter=20`, and `verbose=false` for the default
-/// crate-level verbosity.
+/// Defaults follow COPP's Clarabel policy: standard Clarabel tolerances with
+/// ``equilibrate_max_iter=20`` and ``verbose=False``.
 #[pyclass(
     name = "ClarabelSettings",
     module = "copp_py._native",
     skip_from_py_object
 )]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct PyClarabelSettings {
     /// Maximum number of interior-point iterations.
     #[pyo3(get, set)]
@@ -322,10 +364,10 @@ pub(crate) struct PyClarabelSettings {
     /// Minimum step length for termination checks.
     #[pyo3(get, set)]
     min_terminate_step_length: f64,
-    /// Maximum solver threads. `0` lets Clarabel choose.
+    /// Maximum solver threads. ``0`` lets Clarabel choose.
     #[pyo3(get, set)]
     max_threads: u32,
-    /// Whether to use a direct KKT solver. Clarabel currently requires `true`.
+    /// Whether to use a direct KKT solver. Clarabel currently requires ``True``.
     #[pyo3(get, set)]
     direct_kkt_solver: bool,
     /// Direct linear solver method.
@@ -375,9 +417,9 @@ pub(crate) struct PyClarabelSettings {
 impl PyClarabelSettings {
     /// Construct raw Clarabel numerical settings.
     ///
-    /// Defaults mirror `copp.ClarabelOptions().clarabel_settings`. Most users
-    /// should tune only a small subset such as `max_iter`, `time_limit`, and
-    /// tolerances.
+    /// Defaults mirror ``copp.clarabel.ClarabelOptions().clarabel_settings``.
+    /// Most users should tune only a small subset such as ``max_iter``,
+    /// ``time_limit``, and tolerances.
     #[new]
     #[pyo3(
         signature = (
@@ -525,12 +567,12 @@ impl PyClarabelSettings {
     /// Return a compact representation for interactive Python sessions.
     fn __repr__(&self) -> String {
         format!(
-            "ClarabelSettings(max_iter={}, time_limit={}, tol_gap_rel={}, tol_feas={}, direct_solve_method={:?})",
+            "ClarabelSettings(max_iter={}, time_limit={}, tol_gap_rel={}, tol_feas={}, direct_solve_method={})",
             self.max_iter,
             self.time_limit,
             self.tol_gap_rel,
             self.tol_feas,
-            self.direct_solve_method
+            self.direct_solve_method.repr_name()
         )
     }
 }
@@ -635,17 +677,24 @@ impl PyClarabelSettings {
     }
 }
 
-/// Python-owned shared options for Clarabel-backed SOCP solvers.
+/// Shared options for Clarabel-backed SOCP solvers.
 ///
-/// Rust defaults from [`ClarabelOptionsBuilder::new`]:
-/// `verbosity=Verbosity.Silent`, `allow_almost_solved=true`,
-/// `allow_max_iterations=false`, `allow_max_time=false`,
-/// `allow_callback_terminated=false`, and
-/// `allow_insufficient_progress=false`.
+/// Defaults:
+/// ``verbosity=Verbosity.SILENT``, ``allow_almost_solved=True``,
+/// ``allow_max_iterations=False``, ``allow_max_time=False``,
+/// ``allow_callback_terminated=False``, and
+/// ``allow_insufficient_progress=False``.
 ///
-/// Low-level Clarabel numerical settings are stored as a
-/// [`PyClarabelSettings`] value and default to COPP's finalized Rust settings.
-#[pyclass(name = "ClarabelOptions", module = "copp_py._native", skip_from_py_object)]
+/// The ``allow_*`` flags choose which final Clarabel statuses count as a
+/// usable result besides ``Solved``. Low-level Clarabel numerical settings
+/// are stored as a ``ClarabelSettings`` value and default to COPP's standard
+/// settings. When ``verbosity`` is ``SILENT`` or ``SUMMARY``, Clarabel's own
+/// log stays off even if ``clarabel_settings.verbose`` is true.
+#[pyclass(
+    name = "ClarabelOptions",
+    module = "copp_py._native",
+    skip_from_py_object
+)]
 pub(crate) struct PyClarabelOptions {
     /// Solver diagnostic verbosity.
     verbosity: PyVerbosity,
@@ -667,8 +716,8 @@ pub(crate) struct PyClarabelOptions {
 impl PyClarabelOptions {
     /// Construct shared Clarabel-backed solver options.
     ///
-    /// Defaults mirror Rust: `verbosity=Verbosity.Silent`,
-    /// `allow_almost_solved=true`, and all other `allow_*` switches disabled.
+    /// Defaults: ``verbosity='silent'``, ``allow_almost_solved=True``,
+    /// with all other ``allow_*`` switches disabled.
     #[new]
     #[pyo3(
         signature = (
@@ -724,13 +773,13 @@ impl PyClarabelOptions {
         Ok(())
     }
 
-    /// Return whether `AlmostSolved` is accepted as usable.
+    /// Return whether the Clarabel status ``AlmostSolved`` is accepted as usable.
     #[getter]
     fn allow_almost_solved(&self) -> bool {
         self.allow_almost_solved
     }
 
-    /// Set whether `AlmostSolved` is accepted as usable.
+    /// Set whether ``AlmostSolved`` is accepted as usable.
     #[setter]
     fn set_allow_almost_solved(&mut self, value: bool) -> PyResult<()> {
         let mut candidate = self.clone();
@@ -740,13 +789,13 @@ impl PyClarabelOptions {
         Ok(())
     }
 
-    /// Return whether `MaxIterations` is accepted as usable.
+    /// Return whether the Clarabel status ``MaxIterations`` is accepted as usable.
     #[getter]
     fn allow_max_iterations(&self) -> bool {
         self.allow_max_iterations
     }
 
-    /// Set whether `MaxIterations` is accepted as usable.
+    /// Set whether ``MaxIterations`` is accepted as usable.
     #[setter]
     fn set_allow_max_iterations(&mut self, value: bool) -> PyResult<()> {
         let mut candidate = self.clone();
@@ -756,13 +805,13 @@ impl PyClarabelOptions {
         Ok(())
     }
 
-    /// Return whether `MaxTime` is accepted as usable.
+    /// Return whether the Clarabel status ``MaxTime`` is accepted as usable.
     #[getter]
     fn allow_max_time(&self) -> bool {
         self.allow_max_time
     }
 
-    /// Set whether `MaxTime` is accepted as usable.
+    /// Set whether ``MaxTime`` is accepted as usable.
     #[setter]
     fn set_allow_max_time(&mut self, value: bool) -> PyResult<()> {
         let mut candidate = self.clone();
@@ -772,13 +821,13 @@ impl PyClarabelOptions {
         Ok(())
     }
 
-    /// Return whether `CallbackTerminated` is accepted as usable.
+    /// Return whether the Clarabel status ``CallbackTerminated`` is accepted as usable.
     #[getter]
     fn allow_callback_terminated(&self) -> bool {
         self.allow_callback_terminated
     }
 
-    /// Set whether `CallbackTerminated` is accepted as usable.
+    /// Set whether ``CallbackTerminated`` is accepted as usable.
     #[setter]
     fn set_allow_callback_terminated(&mut self, value: bool) -> PyResult<()> {
         let mut candidate = self.clone();
@@ -788,13 +837,13 @@ impl PyClarabelOptions {
         Ok(())
     }
 
-    /// Return whether `InsufficientProgress` is accepted as usable.
+    /// Return whether the Clarabel status ``InsufficientProgress`` is accepted as usable.
     #[getter]
     fn allow_insufficient_progress(&self) -> bool {
         self.allow_insufficient_progress
     }
 
-    /// Set whether `InsufficientProgress` is accepted as usable.
+    /// Set whether ``InsufficientProgress`` is accepted as usable.
     #[setter]
     fn set_allow_insufficient_progress(&mut self, value: bool) -> PyResult<()> {
         let mut candidate = self.clone();
@@ -806,8 +855,9 @@ impl PyClarabelOptions {
 
     /// Return a copy of the raw Clarabel numerical settings.
     ///
-    /// Assign a modified settings object back to `options.clarabel_settings`
-    /// or pass it to the constructor to update solver behavior.
+    /// Changing the copy does not change these options: assign the modified
+    /// settings back to ``options.clarabel_settings``, or pass them to the
+    /// constructor.
     #[getter]
     fn clarabel_settings(&self) -> PyClarabelSettings {
         self.clarabel_settings.clone()
@@ -826,14 +876,14 @@ impl PyClarabelOptions {
     /// Return a compact representation for interactive Python sessions.
     fn __repr__(&self) -> String {
         format!(
-            "ClarabelOptions(verbosity={:?}, allow_almost_solved={}, allow_max_iterations={}, allow_max_time={}, allow_callback_terminated={}, allow_insufficient_progress={}, clarabel_settings={:?})",
-            self.verbosity,
-            self.allow_almost_solved,
-            self.allow_max_iterations,
-            self.allow_max_time,
-            self.allow_callback_terminated,
-            self.allow_insufficient_progress,
-            self.clarabel_settings
+            "ClarabelOptions(verbosity={}, allow_almost_solved={}, allow_max_iterations={}, allow_max_time={}, allow_callback_terminated={}, allow_insufficient_progress={}, clarabel_settings={})",
+            self.verbosity.repr_name(),
+            py_bool(self.allow_almost_solved),
+            py_bool(self.allow_max_iterations),
+            py_bool(self.allow_max_time),
+            py_bool(self.allow_callback_terminated),
+            py_bool(self.allow_insufficient_progress),
+            self.clarabel_settings.__repr__()
         )
     }
 }
@@ -868,11 +918,14 @@ impl PyClarabelOptions {
     }
 }
 
-/// Python-owned expert result for third-order Clarabel solvers.
+/// Expert result of the third-order Clarabel solvers.
 ///
-/// This mirrors the C ABI `Copp3SocpResult` but uses a Python-facing name that
-/// describes the shared Clarabel result shape used by TOPP3-LP, TOPP3-SOCP,
-/// and COPP3-SOCP expert APIs.
+/// The ``solve_expert`` functions of ``copp_py.solver.topp3_lp``,
+/// ``copp_py.solver.topp3_socp``, and ``copp_py.solver.copp3_socp`` return
+/// it. ``profile`` is ``None`` when the solver status is not accepted by the
+/// given ``ClarabelOptions``; the raw Clarabel vectors are available either
+/// way. TOPP3-LP and TOPP3-SOCP have no objective list, so
+/// ``objective_value`` and ``objective_terms`` are ``None`` for them.
 #[pyclass(name = "Copp3ClarabelResult", module = "copp_py._native")]
 pub(crate) struct PyCopp3ClarabelResult {
     /// Accepted profile, when available.
@@ -907,7 +960,7 @@ pub(crate) struct PyCopp3ClarabelResult {
 
 #[pymethods]
 impl PyCopp3ClarabelResult {
-    /// Return the accepted profile, or `None` when unavailable.
+    /// Return the accepted profile, or ``None`` when unavailable.
     #[getter]
     fn profile(&self) -> Option<PyProfile3rd> {
         self.profile.clone()
@@ -979,13 +1032,13 @@ impl PyCopp3ClarabelResult {
         self.linsolver.clone()
     }
 
-    /// Return weighted COPP objective value, if available.
+    /// Return the weighted objective value, or ``None`` for TOPP3 solvers and when no profile is accepted.
     #[getter]
     fn objective_value(&self) -> Option<f64> {
         self.objective_value
     }
 
-    /// Return per-objective unweighted values, if available.
+    /// Return the unweighted value of each objective, or ``None`` for TOPP3 solvers and when no profile is accepted.
     #[getter]
     fn objective_terms<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
         self.objective_terms
@@ -996,11 +1049,11 @@ impl PyCopp3ClarabelResult {
     /// Return a compact representation for interactive Python sessions.
     fn __repr__(&self) -> String {
         format!(
-            "Copp3ClarabelResult(profile_available={}, solver_status={:?}, iterations={}, objective_value={:?})",
-            self.profile.is_some(),
-            self.solver_status,
+            "Copp3ClarabelResult(profile_available={}, solver_status={}, iterations={}, objective_value={})",
+            py_bool(self.profile.is_some()),
+            self.solver_status.repr_name(),
             self.iterations,
-            self.objective_value
+            py_opt_f64(self.objective_value)
         )
     }
 }

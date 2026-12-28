@@ -5,34 +5,41 @@ import copp_py as copp
 
 def _build_copp3_problem(n_samples=7, dim=2):
     s = np.linspace(0.0, 1.0, n_samples, dtype=np.float64)
-    q = np.empty((n_samples, dim), dtype=np.float64)
+    # Derivatives with respect to s, one row per joint and one column per station.
+    q = np.empty((dim, n_samples), dtype=np.float64)
     dq = np.empty_like(q)
     ddq = np.empty_like(q)
     dddq = np.empty_like(q)
 
-    for col in range(dim):
-        scale = float(col + 1)
-        q[:, col] = scale * s
-        dq[:, col] = scale
-        ddq[:, col] = 0.0
-        dddq[:, col] = 0.0
+    for row in range(dim):
+        scale = float(row + 1)
+        q[row] = scale * s
+        dq[row] = scale
+        ddq[row] = 0.0
+        dddq[row] = 0.0
 
-    robot = copp.Robot(dim, capacity=n_samples)
-    robot.append_s(s)
-    robot.set_q(q, dq, ddq, 0, dddq=dddq)
-
+    # Torque objectives need dynamics: a point mass per joint, tau = ddq.
+    robot = copp.Robot(dim, inverse_dynamics=copp.PointMass(dim))
+    instance = robot.track(robot.config(), (q, dq, ddq, dddq), s)
     upper = np.full(dim, 100.0, dtype=np.float64)
     lower = -upper
-    robot.add_velocity_limits(upper, lower, start_idx_s=0)
-    robot.add_acceleration_limits(upper, lower, start_idx_s=0)
-    robot.add_jerk_limits(upper, lower, start_idx_s=0)
+    limits = copp.LimitSet(robot)
+    limits.add_kinematic(
+        robot.config(),
+        copp.KinematicLimits(
+            component_velocity=(upper, lower),
+            component_acceleration=(upper, lower),
+            component_jerk=(upper, lower),
+        ),
+    )
+    constraints = instance.generate_constraints(limits)
 
     objectives = [
         copp.objective.Time(1.0),
         copp.objective.ThermalEnergy(0.1, np.ones(dim, dtype=np.float64)),
     ]
     problem = copp.solver.copp3_socp.Problem(
-        robot,
+        (instance, constraints),
         objectives,
         np.ones(n_samples, dtype=np.float64),
         idx_s_start=0,
@@ -55,7 +62,9 @@ def _assert_profile(profile, n_samples):
 def test_copp3_problem_constructs_with_objectives():
     s, problem = _build_copp3_problem()
 
-    assert isinstance(problem.robot, copp.Robot)
+    instance, constraints = problem.input
+    assert isinstance(instance, copp.PathInstance)
+    assert isinstance(constraints, copp.Constraints)
     assert problem.objective_count == 2
     assert problem.s_len == s.size
     assert problem.idx_s_start == 0
@@ -87,7 +96,7 @@ def test_copp3_socp_and_expert_report_objective_terms():
 
 def test_copp3_linear_objective_uses_node_length_beta():
     s, problem = _build_copp3_problem()
-    robot = problem.robot
+    instance, constraints = problem.input
     alpha = np.zeros(s.size, dtype=np.float64)
     beta = np.zeros(s.size, dtype=np.float64)
     objectives = [
@@ -96,7 +105,7 @@ def test_copp3_linear_objective_uses_node_length_beta():
     ]
 
     linear_problem = copp.solver.copp3_socp.Problem(
-        robot,
+        (instance, constraints),
         objectives,
         np.ones(s.size, dtype=np.float64),
         idx_s_start=0,
