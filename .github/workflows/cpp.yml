@@ -29,18 +29,8 @@ env:
 jobs:
   cmake-linux:
     if: github.repository == 'COPP-PRO/copp'
-    name: ubuntu-20.04 ${{ matrix.linkage }}
+    name: linux-x86_64-gnu (Ubuntu 20.04) / dynamic and static
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x86_64-gnu
-            linkage: dynamic
-            link_static: OFF
-          - platform: linux-x86_64-gnu
-            linkage: static
-            link_static: ON
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,15 +41,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: cpp-ubuntu2004-${{ matrix.platform }}-${{ matrix.linkage }}
+          key: cpp-ubuntu2004-linux-x86_64-gnu
 
       - name: Prepare package metadata
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
-          MATRIX_PLATFORM: ${{ matrix.platform }}
-          MATRIX_LINKAGE: ${{ matrix.linkage }}
         run: |
           set -euo pipefail
           ref_name="$REF_NAME"
@@ -67,11 +55,9 @@ jobs:
             ref_name="pr-$PR_NUMBER"
           fi
           safe_ref="$(printf '%s' "$ref_name" | sed -E 's/[^A-Za-z0-9._-]/-/g')"
-          echo "COPP_PACKAGE_NAME=copp-cpp-${safe_ref}-${MATRIX_PLATFORM}-${MATRIX_LINKAGE}" >> "$GITHUB_ENV"
+          echo "COPP_PACKAGE_BASE=copp-cpp-${safe_ref}-linux-x86_64-gnu" >> "$GITHUB_ENV"
 
       - name: Build, test, verify Ubuntu 20.04 ABI floor, and package inside Ubuntu 20.04
-        env:
-          LINK_STATIC: ${{ matrix.link_static }}
         run: |
           set -euo pipefail
           docker run -i --rm \
@@ -84,8 +70,7 @@ jobs:
             -e "PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e "RUSTFLAGS=$RUSTFLAGS" \
             -e "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" \
-            -e "LINK_STATIC=$LINK_STATIC" \
-            -e "COPP_PACKAGE_NAME=$COPP_PACKAGE_NAME" \
+            -e COPP_PACKAGE_BASE \
             -e GITHUB_SHA \
             -e "HOST_UID=$(id -u)" \
             -e "HOST_GID=$(id -g)" \
@@ -99,30 +84,8 @@ jobs:
           # The cxx dependency compiles its runtime independently of build.rs.
           CXXFLAGS=-DNDEBUG cargo build --release --locked --lib --features cpp
 
-          cmake -S bindings/cpp -B bindings/cpp/build \
-            -DCOPP_LINK_STATIC="$LINK_STATIC" \
-            -DCOPP_CPP_WITH_EIGEN=OFF \
-            -DCOPP_INSTALL_C_ABI_TARGET=OFF \
-            -DCOPP_BUILD_CPP_TESTS=ON \
-            -DCOPP_BUILD_CPP_EXAMPLES=ON \
-            -DCOPP_TEST_CPP_EXAMPLES=ON \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build bindings/cpp/build --config Release --parallel
-          (cd bindings/cpp/build && ctest --output-on-failure -C Release)
-
-          prefix="dist/$COPP_PACKAGE_NAME"
-          rm -rf "$prefix"
-          cmake --install bindings/cpp/build --config Release --prefix "$prefix"
-
-          if [ "$LINK_STATIC" = "OFF" ]; then
-            python3 -c "import glob, re, subprocess, sys; ceilings = {'GLIBC': [2, 31], 'GLIBCXX': [3, 4, 28], 'CXXABI': [1, 3, 12]}; sos = sorted(glob.glob('dist/*/lib/*.so*')); sos or sys.exit('No shared libraries found under dist/*/lib'); [sys.exit(f'{so} exceeded Ubuntu 20.04 ABI floor: ' + ', '.join(bad)) for so in sos for bad in [sorted(f'{p}_{v}' for p, m in ceilings.items() for v in set(re.findall(p + r'_(\d+(?:\.\d+)*)', subprocess.check_output(['readelf', '-V', so], text=True))) if [int(x) for x in v.split('.')] > m)] if bad]; print(f'Verified Ubuntu 20.04 ABI floor (GLIBC<=2.31, GLIBCXX<=3.4.28, CXXABI<=1.3.12) across {len(sos)} shared object(s)')"
-          fi
-
-          python3 .github/scripts/package_sdk_docs.py cpp "$prefix"
-
           rm -rf cpp-consumer
-          mkdir -p cpp-consumer
+          mkdir -p cpp-consumer release-artifacts
           printf "%s\n" \
             "cmake_minimum_required(VERSION 3.16)" \
             "project(copp_cpp_consumer LANGUAGES CXX)" \
@@ -135,28 +98,70 @@ jobs:
             "#include <iostream>" \
             "int main() { std::cout << copp::version() << \"\\n\"; return 0; }" \
             > cpp-consumer/main.cpp
-          cmake -S cpp-consumer -B cpp-consumer/build -DCMAKE_PREFIX_PATH="$PWD/$prefix" -DCMAKE_BUILD_TYPE=Release
-          cmake --build cpp-consumer/build --config Release --parallel
-          LD_LIBRARY_PATH="$PWD/$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./cpp-consumer/build/consumer
 
-          mkdir -p release-artifacts
-          archive="release-artifacts/${COPP_PACKAGE_NAME}.zip"
-          (cd dist && cmake -E tar cfv "../$archive" --format=zip "$COPP_PACKAGE_NAME")
-          sha256sum "$archive" | awk -v name="${COPP_PACKAGE_NAME}.zip" '{print $1 "  " name}' > "${archive}.sha256"
+          # Both SDKs use the same Cargo output. Isolate CMake caches and installed libraries.
+          for linkage in dynamic static; do
+            echo "::group::C++ SDK ($linkage)"
+            link_static=OFF
+            if [ "$linkage" = static ]; then
+              link_static=ON
+            fi
+            build="bindings/cpp/build-$linkage"
+            consumer_build="cpp-consumer/build-$linkage"
+            package_name="$COPP_PACKAGE_BASE-$linkage"
+            prefix="dist/$package_name"
+
+            cmake -S bindings/cpp -B "$build" \
+              -DCOPP_LINK_STATIC="$link_static" \
+              -DCOPP_CPP_WITH_EIGEN=OFF \
+              -DCOPP_INSTALL_C_ABI_TARGET=OFF \
+              -DCOPP_BUILD_CPP_TESTS=ON \
+              -DCOPP_BUILD_CPP_EXAMPLES=ON \
+              -DCOPP_TEST_CPP_EXAMPLES=ON \
+              -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$build" --config Release --parallel
+            (cd "$build" && ctest --output-on-failure -C Release)
+
+            rm -rf "$prefix"
+            cmake --install "$build" --config Release --prefix "$prefix"
+            if [ "$linkage" = dynamic ]; then
+              python3 -c "import glob, re, subprocess, sys; ceilings = {'GLIBC': [2, 31], 'GLIBCXX': [3, 4, 28], 'CXXABI': [1, 3, 12]}; sos = sorted(glob.glob(sys.argv[1] + '/lib/*.so*')); sos or sys.exit(f'No shared libraries found under {sys.argv[1]}/lib'); [sys.exit(f'{so} exceeded Ubuntu 20.04 ABI floor: ' + ', '.join(bad)) for so in sos for bad in [sorted(f'{p}_{v}' for p, m in ceilings.items() for v in set(re.findall(p + r'_(\d+(?:\.\d+)*)', subprocess.check_output(['readelf', '-V', so], text=True))) if [int(x) for x in v.split('.')] > m)] if bad]; print(f'Verified Ubuntu 20.04 ABI floor (GLIBC<=2.31, GLIBCXX<=3.4.28, CXXABI<=1.3.12) across {len(sos)} shared object(s)')" "$prefix"
+            fi
+            python3 .github/scripts/package_sdk_docs.py cpp "$prefix"
+
+            cmake -S cpp-consumer -B "$consumer_build" -DCMAKE_PREFIX_PATH="$PWD/$prefix" -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$consumer_build" --config Release --parallel
+            LD_LIBRARY_PATH="$PWD/$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "./$consumer_build/consumer"
+
+            archive="release-artifacts/${package_name}.zip"
+            (cd dist && cmake -E tar cfv "../$archive" --format=zip "$package_name")
+            sha256sum "$archive" | awk -v name="${package_name}.zip" '{print $1 "  " name}' > "${archive}.sha256"
+            echo "::endgroup::"
+          done
           EOF_DOCKER
 
-      - name: Upload release package artifact
+      - name: Upload dynamic C++ SDK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ env.COPP_PACKAGE_NAME }}
+          name: ${{ env.COPP_PACKAGE_BASE }}-dynamic
           path: |
-            release-artifacts/${{ env.COPP_PACKAGE_NAME }}.zip
-            release-artifacts/${{ env.COPP_PACKAGE_NAME }}.zip.sha256
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-dynamic.zip
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-dynamic.zip.sha256
+          if-no-files-found: error
+
+      - name: Upload static C++ SDK
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.COPP_PACKAGE_BASE }}-static
+          path: |
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-static.zip
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-static.zip.sha256
           if-no-files-found: error
 
   cmake:
     if: github.repository == 'COPP-PRO/copp'
-    name: ${{ matrix.os }} ${{ matrix.linkage }}
+    name: ${{ matrix.platform }} / dynamic and static
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
@@ -168,37 +173,14 @@ jobs:
           - os: windows-2022
             platform: windows-x86_64-msvc
             arch: X64
-            linkage: dynamic
-            link_static: OFF
-          - os: windows-2022
-            platform: windows-x86_64-msvc
-            arch: X64
-            linkage: static
-            link_static: ON
           - os: macos-15
             platform: macos-aarch64
             arch: ARM64
             macos_deployment_target: "11.0"
-            linkage: dynamic
-            link_static: OFF
-          - os: macos-15
-            platform: macos-aarch64
-            arch: ARM64
-            macos_deployment_target: "11.0"
-            linkage: static
-            link_static: ON
           - os: macos-15-intel
             platform: macos-x86_64
             arch: X64
             macos_deployment_target: "10.13"
-            linkage: dynamic
-            link_static: OFF
-          - os: macos-15-intel
-            platform: macos-x86_64
-            arch: X64
-            macos_deployment_target: "10.13"
-            linkage: static
-            link_static: ON
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,7 +191,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: cpp-${{ matrix.platform }}-${{ matrix.linkage }}
+          key: cpp-${{ matrix.platform }}
 
       - name: Verify runner architecture
         shell: pwsh
@@ -230,45 +212,14 @@ jobs:
             $refName = "pr-$env:PR_NUMBER"
           }
           $safeRefName = $refName -replace '[^A-Za-z0-9._-]', '-'
-          "COPP_PACKAGE_NAME=copp-cpp-$safeRefName-${{ matrix.platform }}-${{ matrix.linkage }}" >> $env:GITHUB_ENV
+          "COPP_PACKAGE_BASE=copp-cpp-$safeRefName-${{ matrix.platform }}" >> $env:GITHUB_ENV
 
       - name: Build Rust/C++ native library
         env:
           CXXFLAGS: "-DNDEBUG"
         run: cargo build --release --locked --lib --features cpp
 
-      - name: Configure C++ tests and examples
-        run: >
-          cmake -S bindings/cpp -B bindings/cpp/build
-          -DCOPP_LINK_STATIC=${{ matrix.link_static }}
-          -DCOPP_CPP_WITH_EIGEN=OFF
-          -DCOPP_INSTALL_C_ABI_TARGET=OFF
-          -DCOPP_BUILD_CPP_TESTS=ON
-          -DCOPP_BUILD_CPP_EXAMPLES=ON
-          -DCOPP_TEST_CPP_EXAMPLES=ON
-          -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build C++ tests and examples
-        run: cmake --build bindings/cpp/build --config Release --parallel
-
-      - name: Run C++ tests
-        run: ctest --test-dir bindings/cpp/build --output-on-failure -C Release
-
-      - name: Install C++ SDK package
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $prefix = Join-Path "dist" $env:COPP_PACKAGE_NAME
-          cmake --install bindings/cpp/build --config Release --prefix $prefix
-
-          $python = if ($IsWindows) { "python" } else { "python3" }
-          & $python .github/scripts/package_sdk_docs.py cpp $prefix
-
-      - name: Check the minimum macOS version of the SDK
-        if: runner.os == 'macOS'
-        run: python3 .github/scripts/check_macos_deployment_target.py "dist/$COPP_PACKAGE_NAME"
-
-      - name: Configure package consumer
+      - name: Build, test, install, and verify both C++ SDK packages
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -291,48 +242,73 @@ jobs:
               return 0;
           }
           '@ | Set-Content -Encoding UTF8 cpp-consumer/main.cpp
-          $prefix = Resolve-Path (Join-Path "dist" $env:COPP_PACKAGE_NAME)
-          cmake -S cpp-consumer -B cpp-consumer/build -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build package consumer
-        run: cmake --build cpp-consumer/build --config Release --parallel
+          $python = if ($IsWindows) { "python" } else { "python3" }
+          New-Item -ItemType Directory -Force release-artifacts | Out-Null
+          foreach ($linkage in "dynamic", "static") {
+            Write-Host "::group::C++ SDK ($linkage)"
+            $linkStatic = if ($linkage -eq "static") { "ON" } else { "OFF" }
+            $build = "bindings/cpp/build-$linkage"
+            $consumerBuild = "cpp-consumer/build-$linkage"
+            $packageName = "$env:COPP_PACKAGE_BASE-$linkage"
+            $prefix = Join-Path "dist" $packageName
 
-      - name: Run package consumer
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $install = (Resolve-Path (Join-Path "dist" $env:COPP_PACKAGE_NAME)).Path
-          if ($IsWindows) {
-              $env:PATH = "$install\bin;$install\lib;$env:PATH"
-              & "cpp-consumer/build/Release/consumer.exe"
-          } else {
-              $env:LD_LIBRARY_PATH = "$install/lib:$env:LD_LIBRARY_PATH"
-              $env:DYLD_LIBRARY_PATH = "$install/lib:$env:DYLD_LIBRARY_PATH"
-              & "cpp-consumer/build/consumer"
+            cmake -S bindings/cpp -B $build `
+              "-DCOPP_LINK_STATIC=$linkStatic" `
+              -DCOPP_CPP_WITH_EIGEN=OFF `
+              -DCOPP_INSTALL_C_ABI_TARGET=OFF `
+              -DCOPP_BUILD_CPP_TESTS=ON `
+              -DCOPP_BUILD_CPP_EXAMPLES=ON `
+              -DCOPP_TEST_CPP_EXAMPLES=ON `
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build $build --config Release --parallel
+            ctest --test-dir $build --output-on-failure -C Release
+            cmake --install $build --config Release --prefix $prefix
+            & $python .github/scripts/package_sdk_docs.py cpp $prefix
+            if ($IsMacOS) {
+              & $python .github/scripts/check_macos_deployment_target.py $prefix
+            }
+
+            $install = (Resolve-Path -LiteralPath $prefix).Path
+            cmake -S cpp-consumer -B $consumerBuild "-DCMAKE_PREFIX_PATH=$install" -DCMAKE_BUILD_TYPE=Release
+            cmake --build $consumerBuild --config Release --parallel
+            # Limit library search paths to this consumer process.
+            if ($IsWindows) {
+              cmake -E env "PATH=$install\bin;$install\lib;$env:PATH" "$consumerBuild/Release/consumer.exe"
+            } else {
+              cmake -E env "LD_LIBRARY_PATH=$install/lib:$env:LD_LIBRARY_PATH" `
+                "DYLD_LIBRARY_PATH=$install/lib:$env:DYLD_LIBRARY_PATH" "$consumerBuild/consumer"
+            }
+
+            $archive = Join-Path "release-artifacts" "$packageName.zip"
+            Push-Location dist
+            try {
+              cmake -E tar cfv "../$archive" --format=zip $packageName
+            } finally {
+              Pop-Location
+            }
+            $hash = Get-FileHash $archive -Algorithm SHA256
+            "$($hash.Hash.ToLower())  $(Split-Path $archive -Leaf)" |
+              Set-Content -Path "$archive.sha256" -NoNewline
+            Write-Host "::endgroup::"
           }
 
-      - name: Archive C++ SDK package
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          New-Item -ItemType Directory -Force release-artifacts | Out-Null
-          $archive = Join-Path "release-artifacts" "$env:COPP_PACKAGE_NAME.zip"
-
-          Push-Location dist
-          cmake -E tar cfv "../$archive" --format=zip $env:COPP_PACKAGE_NAME
-          Pop-Location
-
-          $hash = Get-FileHash $archive -Algorithm SHA256
-          "$($hash.Hash.ToLower())  $(Split-Path $archive -Leaf)" |
-            Set-Content -Path "$archive.sha256" -NoNewline
-
-      - name: Upload release package artifact
+      - name: Upload dynamic C++ SDK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ env.COPP_PACKAGE_NAME }}
+          name: ${{ env.COPP_PACKAGE_BASE }}-dynamic
           path: |
-            release-artifacts/${{ env.COPP_PACKAGE_NAME }}.zip
-            release-artifacts/${{ env.COPP_PACKAGE_NAME }}.zip.sha256
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-dynamic.zip
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-dynamic.zip.sha256
+          if-no-files-found: error
+
+      - name: Upload static C++ SDK
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.COPP_PACKAGE_BASE }}-static
+          path: |
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-static.zip
+            release-artifacts/${{ env.COPP_PACKAGE_BASE }}-static.zip.sha256
           if-no-files-found: error
 
   # The published packages are built without Eigen, so that their users do not
