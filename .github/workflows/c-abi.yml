@@ -112,7 +112,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
-            build-essential cmake pkg-config libfontconfig1-dev binutils python3 >/dev/null
+            build-essential ca-certificates cmake pkg-config libfontconfig1-dev binutils python3 >/dev/null
 
           cargo build --release --locked --lib --features c
 

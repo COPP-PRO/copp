@@ -94,7 +94,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
-            build-essential cmake binutils python3 >/dev/null
+            build-essential ca-certificates cmake binutils python3 >/dev/null
 
           # The cxx dependency compiles its runtime independently of build.rs.
           CXXFLAGS=-DNDEBUG cargo build --release --locked --lib --features cpp
