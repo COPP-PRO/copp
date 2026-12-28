@@ -550,7 +550,9 @@ mod tests {
     use crate::robot::PointMass;
     use crate::robot::limits::Bound;
     use crate::robot::test_models::arm_limits::{ACC, JERK, TORQUE, VEL};
-    use crate::robot::test_models::{FrictionArm, arm_limits, arm_path, assert_same_rows, grid};
+    use crate::robot::test_models::{
+        FrictionArm, arm_limits, arm_path, assert_rows_with_acc_cmp, assert_same_rows, grid,
+    };
     use std::f64::consts::SQRT_2;
 
     // Torque coefficients `(a, b, g)`, one column per station.
@@ -656,15 +658,34 @@ mod tests {
         let robot = Robot::new(2)?.with_dynamics(FrictionArm::new())?;
         let instance = robot.track(robot.config(), path.clone(), &s)?;
         let rows = instance.generate_constraints(&arm_limits::all(&robot)?)?;
-        assert_same_rows(&rows, &reference_rows(&path, &s)?)?;
+        // Independent evaluations of the arm's trigonometric terms can round
+        // differently. Subtracting torques can magnify the relative error near zero.
+        let same_torque = |x: f64, y: f64| (x - y).abs() <= 1e-12;
+        let first_torque_row = ACC.0.len() + ACC.1.len();
+        assert_rows_with_acc_cmp(&rows, &reference_rows(&path, &s)?, |row, x, y| {
+            if row < first_torque_row {
+                x.to_bits() == y.to_bits()
+            } else {
+                same_torque(x, y)
+            }
+        })?;
 
         let n = s.len();
         let (a, b, g) = reference_torque(&path, &s)?;
-        let part = |m: &DMatrix<f64>| m.columns(3, n - 5).into_owned();
-        assert_eq!(
-            instance.torque_coefficients(3, n - 5)?,
-            TorqueCoefficients::from_parts(3, part(&a), part(&b), part(&g))
-        );
+        let part = instance.torque_coefficients(3, n - 5)?;
+        assert_eq!(part.idx_s_start(), 3);
+        for (name, got, full) in [("a", part.a(), a), ("b", part.b(), b), ("g", part.g(), g)] {
+            let want = full.columns(3, n - 5);
+            assert_eq!(got.shape(), want.shape());
+            for (k, (&value, &expected)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    same_torque(value, expected),
+                    "torque {name} at idx_s = {}, joint {}: got {value}, expected {expected}",
+                    part.idx_s_start() + k / got.nrows(),
+                    k % got.nrows()
+                );
+            }
+        }
         Ok(())
     }
 

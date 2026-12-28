@@ -354,6 +354,15 @@ pub(crate) fn bits(values: impl IntoIterator<Item = f64>) -> Vec<u64> {
 // The two constraint sets hold the same stations and the same rows, bit for
 // bit.
 pub(crate) fn assert_same_rows(new: &Constraints, old: &Constraints) -> Result<(), CoppError> {
+    assert_rows_with_acc_cmp(new, old, |_, x, y| x.to_bits() == y.to_bits())
+}
+
+// Only second-order entries use the supplied comparison, indexed by row.
+pub(crate) fn assert_rows_with_acc_cmp(
+    new: &Constraints,
+    old: &Constraints,
+    same: impl Fn(usize, f64, f64) -> bool,
+) -> Result<(), CoppError> {
     let (start, end) = (new.idx_s_start(), new.idx_s_end());
     assert_eq!((start, end), (old.idx_s_start(), old.idx_s_end()));
     assert_eq!(bits(new.s_vec(start, end)?), bits(old.s_vec(start, end)?));
@@ -363,9 +372,14 @@ pub(crate) fn assert_same_rows(new: &Constraints, old: &Constraints) -> Result<(
     );
     for idx in start..end {
         let (a, b) = (new.get_acc_constraints(idx)?, old.get_acc_constraints(idx)?);
-        for (x, y) in [(&a.0, &b.0), (&a.1, &b.1), (&a.2, &b.2)] {
+        for (name, x, y) in [("a", &a.0, &b.0), ("b", &a.1, &b.1), ("max", &a.2, &b.2)] {
             assert_eq!(x.shape(), y.shape(), "acceleration rows at idx_s = {idx}");
-            assert_eq!(bits(x.iter().copied()), bits(y.iter().copied()));
+            for (row, (&got, &want)) in x.iter().zip(y.iter()).enumerate() {
+                assert!(
+                    same(row, got, want),
+                    "acceleration {name} at idx_s = {idx}, row {row}: got {got}, expected {want}"
+                );
+            }
         }
         let (a, b) = (
             new.get_jerk_constraints(idx)?,
