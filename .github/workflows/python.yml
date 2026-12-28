@@ -2,11 +2,24 @@ name: Python
 
 on:
   push:
-    branches:
-      - "**"
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
+    # GitHub applies path filters to branches and PRs, never to tags.
+    paths: &python-paths
+      - ".github/workflows/python.yml"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "pyproject.toml"
+      - "LICENSE"
+      - "src/**"
+      - "!src/ffi/c/**"
+      - "!src/ffi/cpp/**"
+      - "bindings/python/**"
+      - "!bindings/python/docs/**"
   pull_request:
+    paths: *python-paths
   workflow_dispatch:
   release:
     types: [published]
@@ -15,18 +28,30 @@ permissions:
   contents: read
 
 concurrency:
-  group: python-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: python-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-C target-cpu=generic"
   MATURIN_VERSION: v1.14.1
   RUST_VERSION: 1.97.1
+  PYTHONS: |
+    3.9
+    3.10
+    3.11
+    3.12
+    3.13
+    3.14
+  # PRs exercise the endpoints and the interpreter used for optional packages.
+  PR_LINUX_PYTHONS: |
+    3.9
+    3.13
+    3.14
 
 jobs:
   build-sdist:
-    if: github.repository == 'COPP-PRO/copp'
+    if: github.repository == 'COPP-PRO/copp' && github.event_name != 'release'
     name: Build sdist
     runs-on: ubuntu-24.04
 
@@ -50,7 +75,7 @@ jobs:
           if-no-files-found: error
 
   build-wheels-linux:
-    if: github.repository == 'COPP-PRO/copp'
+    if: github.repository == 'COPP-PRO/copp' && github.event_name != 'release'
     name: linux-${{ matrix.arch }}
     runs-on: ubuntu-24.04
 
@@ -67,8 +92,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The manylinux container ships every supported interpreter, so a single
-      # maturin invocation covers 3.9-3.14 instead of one job per version.
+      - name: Select manylinux interpreters
+        id: interpreters
+        shell: bash
+        env:
+          VERSIONS: &linux-versions ${{ github.event_name == 'pull_request' && env.PR_LINUX_PYTHONS || env.PYTHONS }}
+        run: |
+          args=()
+          for version in $VERSIONS; do args+=(-i "python$version"); done
+          echo "args=${args[*]}" >> "$GITHUB_OUTPUT"
+
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -85,12 +118,7 @@ jobs:
             --compatibility pypi
             --auditwheel repair
             --strip
-            -i python3.9
-            -i python3.10
-            -i python3.11
-            -i python3.12
-            -i python3.13
-            -i python3.14
+            ${{ steps.interpreters.outputs.args }}
 
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -100,8 +128,8 @@ jobs:
           if-no-files-found: error
 
   build-wheels-native:
-    if: github.repository == 'COPP-PRO/copp'
-    name: ${{ matrix.platform.name }} / Python ${{ matrix.python-version }}
+    if: github.repository == 'COPP-PRO/copp' && github.event_name != 'release'
+    name: ${{ matrix.platform.name }}
     runs-on: ${{ matrix.platform.os }}
     env:
       # Let maturin use pyproject.toml for both the macOS build target and the wheel tag.
@@ -126,13 +154,6 @@ jobs:
             arch: X64
             target: x86_64-pc-windows-msvc
             extra-args: "--compatibility pypi --auditwheel repair"
-        python-version:
-          - "3.9"
-          - "3.10"
-          - "3.11"
-          - "3.12"
-          - "3.13"
-          - "3.14"
 
     steps:
       - name: Checkout
@@ -141,17 +162,42 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: &native-versions ${{ github.event_name == 'pull_request' && '3.13' || env.PYTHONS }}
 
-      - name: Verify runner architecture
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ("${{ runner.arch }}" -ne "${{ matrix.platform.arch }}") {
-            throw "Expected runner architecture ${{ matrix.platform.arch }}, got ${{ runner.arch }}."
-          }
+      # setup-python adds each installation to PATH. Its python-path output
+      # only identifies the last interpreter, especially relevant on Windows.
+      - name: Locate CPython interpreters
+        id: interpreters
+        env:
+          VERSIONS: *native-versions
+          EXPECTED_ARCH: ${{ matrix.platform.arch }}
+        shell: python
+        run: &locate-interpreters |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
 
-      - name: Build wheel
+          if os.environ["RUNNER_ARCH"] != os.environ["EXPECTED_ARCH"]:
+              raise SystemExit("Unexpected runner architecture")
+          versions = os.environ["VERSIONS"].split()
+          root = Path(os.environ["pythonLocation"]).parents[1]
+          found = {}
+          for entry in os.get_exec_path():
+              exe = Path(entry) / ("python.exe" if os.name == "nt" else "python")
+              if root not in exe.parents or not exe.is_file():
+                  continue
+              version = subprocess.check_output([
+                  exe, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"
+              ], text=True).strip()
+              if version in versions:
+                  found.setdefault(version, exe.as_posix())
+          interpreters = {v: found[v] for v in versions}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("paths=" + json.dumps(interpreters), file=output)
+              print("args=" + " ".join("-i " + p for p in interpreters.values()), file=output)
+
+      - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: ${{ env.MATURIN_VERSION }}
@@ -164,14 +210,10 @@ jobs:
             --features python
             --out dist
             --strip
-            -i python
+            ${{ steps.interpreters.outputs.args }}
             ${{ matrix.platform.extra-args }}
 
-      - name: Install TOML reader for Python 3.9 and 3.10
-        if: runner.os == 'macOS' && (matrix.python-version == '3.9' || matrix.python-version == '3.10')
-        run: python -m pip install tomli
-
-      - name: Check macOS wheel deployment target
+      - name: Check macOS wheel deployment targets
         if: runner.os == 'macOS'
         env:
           RUST_TARGET: ${{ matrix.platform.target }}
@@ -181,66 +223,79 @@ jobs:
           import re
           import subprocess
           import tempfile
+          import tomllib
           from pathlib import Path
           from zipfile import ZipFile
-
-          try:
-              import tomllib
-          except ModuleNotFoundError:
-              import tomli as tomllib
 
           target = os.environ["RUST_TARGET"]
           arch = {"x86_64-apple-darwin": "x86_64", "aarch64-apple-darwin": "arm64"}[target]
           config = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
           minimum = config["tool"]["maturin"]["target"][target]["macos-deployment-target"]
           expected = f"macosx_{minimum.replace('.', '_')}_{arch}"
-          wheel, = Path("dist").glob("*.whl")
-          tag = wheel.stem.rsplit("-", 1)[-1]
-          if tag != expected:
-              raise SystemExit(f"{target} wheel has tag {tag}, expected {expected} from pyproject.toml")
           baseline = (*map(int, minimum.split(".")), 0)
+          for wheel in Path("dist").glob("*.whl"):
+              tag = wheel.stem.rsplit("-", 1)[-1]
+              if tag != expected:
+                  raise SystemExit(f"{wheel} has tag {tag}, expected {expected} from pyproject.toml")
 
-          with ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as tmp:
-              libraries = [p for p in archive.namelist() if p.endswith((".so", ".dylib"))]
-              if not libraries:
-                  raise SystemExit(f"No native libraries in {wheel}")
-              for name in libraries:
-                  path = archive.extract(name, tmp)
-                  headers = subprocess.check_output(["xcrun", "otool", "-l", path], text=True)
-                  # Older Intel targets use LC_VERSION_MIN_MACOSX instead of LC_BUILD_VERSION.
-                  versions = re.findall(
-                      r"cmd LC_(?:BUILD_VERSION|VERSION_MIN_MACOSX)\s+cmdsize \d+\s+"
-                      r"(?:platform \S+\s+)?(?:minos|version)\s+([\d.]+)", headers
-                  )
-                  if not versions:
-                      raise SystemExit(f"Missing macOS deployment target in {name}")
-                  for version in versions:
-                      required = tuple(map(int, version.split(".")))
-                      if required > baseline:
-                          raise SystemExit(f"{name} requires macOS {version}, exceeding {tag}")
-                      print(f"{name} requires macOS {version}, compatible with {tag}")
+              with ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as tmp:
+                  libraries = [p for p in archive.namelist() if p.endswith((".so", ".dylib"))]
+                  if not libraries:
+                      raise SystemExit(f"No native libraries in {wheel}")
+                  for name in libraries:
+                      path = archive.extract(name, tmp)
+                      headers = subprocess.check_output(["xcrun", "otool", "-l", path], text=True)
+                      # Older Intel targets use LC_VERSION_MIN_MACOSX instead of LC_BUILD_VERSION.
+                      versions = re.findall(
+                          r"cmd LC_(?:BUILD_VERSION|VERSION_MIN_MACOSX)\s+cmdsize \d+\s+"
+                          r"(?:platform \S+\s+)?(?:minos|version)\s+([\d.]+)", headers
+                      )
+                      if not versions:
+                          raise SystemExit(f"Missing macOS deployment target in {name}")
+                      for version in versions:
+                          required = tuple(map(int, version.split(".")))
+                          if required > baseline:
+                              raise SystemExit(f"{name} requires macOS {version}, exceeding {tag}")
+                          print(f"{name} requires macOS {version}, compatible with {tag}")
 
-      # Native runners can exercise the wheel they just produced, so these
-      # platforms need no separate download-and-test job.
-      - name: Install wheel
+      - &test-wheels
+        name: Install and test each wheel in a fresh environment
+        env:
+          INTERPRETERS: ${{ steps.interpreters.outputs.paths }}
+        shell: python
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install numpy pytest
-          python -m pip install --no-index --find-links dist --no-deps --force-reinstall copp-py
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
 
-      - name: Run Python tests
-        run: python -m pytest bindings/python/tests
+          interpreters = json.loads(os.environ["INTERPRETERS"])
+          wheels = list(Path("dist").glob("*.whl"))
+          if not interpreters or len(wheels) != len(interpreters):
+              raise SystemExit(f"Unexpected wheel set: {wheels}")
+          for version, exe in interpreters.items():
+              abi = "cp" + version.replace(".", "")
+              wheel, = Path("dist").glob(f"*-{abi}-{abi}-*.whl")
+              print(f"::group::Python {version} / {wheel.name}", flush=True)
+              with tempfile.TemporaryDirectory() as tmp:
+                  subprocess.run([exe, "-m", "venv", tmp], check=True)
+                  python = Path(tmp) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+                  subprocess.run([python, "-m", "pip", "install", "--upgrade", "pip"], check=True)
+                  subprocess.run([python, "-m", "pip", "install", wheel, "numpy", "pytest"], check=True)
+                  subprocess.run([python, "-m", "pytest", "bindings/python/tests"], check=True)
+              print("::endgroup::", flush=True)
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: wheels-${{ matrix.platform.name }}-py${{ matrix.python-version }}
+          name: wheels-${{ matrix.platform.name }}
           path: dist/*.whl
           if-no-files-found: error
 
   test-linux:
-    if: github.repository == 'COPP-PRO/copp'
-    name: test linux-${{ matrix.arch }} / Python ${{ matrix.python-version }}
+    if: github.repository == 'COPP-PRO/copp' && github.event_name != 'release'
+    name: test linux-${{ matrix.arch }}
     needs: build-wheels-linux
     runs-on: ${{ matrix.runner }}
 
@@ -250,18 +305,13 @@ jobs:
         arch:
           - x86_64
           - aarch64
-        python-version:
-          - "3.9"
-          - "3.10"
-          - "3.11"
-          - "3.12"
-          - "3.13"
-          - "3.14"
         include:
           - arch: x86_64
             runner: ubuntu-24.04
+            runner-arch: X64
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            runner-arch: ARM64
 
     steps:
       - name: Checkout
@@ -270,7 +320,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: *linux-versions
 
       - name: Download wheels
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -278,19 +328,20 @@ jobs:
           name: wheels-linux-${{ matrix.arch }}
           path: dist
 
-      - name: Install wheel
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install numpy pytest
-          python -m pip install --no-index --find-links dist --no-deps --force-reinstall copp-py
+      - name: Locate CPython interpreters
+        id: interpreters
+        env:
+          VERSIONS: *linux-versions
+          EXPECTED_ARCH: ${{ matrix.runner-arch }}
+        shell: python
+        run: *locate-interpreters
 
-      - name: Run Python tests
-        run: python -m pytest bindings/python/tests
+      - *test-wheels
 
   # The other test jobs install only numpy and pytest, so they skip the tests of
   # paths built with JAX, autograd or CasADi. This job runs them and the examples.
   test-optional:
-    if: github.repository == 'COPP-PRO/copp'
+    if: github.repository == 'COPP-PRO/copp' && github.event_name != 'release'
     name: test linux-x86_64 / optional packages and examples
     needs: build-wheels-linux
     runs-on: ubuntu-24.04
@@ -390,7 +441,54 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          path: release-assets
+          path: dist
+          merge-multiple: true
+
+      # The published release must contain exactly the distributions tested
+      # for this tag, including all five targets for every supported CPython.
+      - &check-distributions
+        name: Check distribution set and published asset hashes
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          files = list(Path("dist").iterdir())
+          sdists = [p for p in files if p.name.endswith(".tar.gz")]
+          if len(sdists) != 1 or sdists[0].name.replace("-", "_") != f"copp_py_{version}.tar.gz":
+              raise SystemExit(f"Unexpected source distribution for {version}: {sdists}")
+          platforms = ("win_amd64", "macosx_*_x86_64", "macosx_*_arm64",
+                       "manylinux*_x86_64", "manylinux*_aarch64")
+          expected = set(sdists)
+          for py in os.environ["PYTHONS"].split():
+              abi = "cp" + py.replace(".", "")
+              for platform in platforms:
+                  pattern = f"copp_py-{version}-{abi}-{abi}-{platform}.whl"
+                  matches = list(Path("dist").glob(pattern))
+                  if len(matches) != 1:
+                      raise SystemExit(f"Expected one {pattern}, found {matches}")
+                  expected.add(matches[0])
+          if expected != set(files):
+              raise SystemExit(f"Unexpected distributions: {set(files) - expected}")
+
+          if os.environ["GITHUB_EVENT_NAME"] == "release":
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+              release_id = event["release"]["id"]
+              pages = json.loads(subprocess.check_output([
+                  "gh", "api", "--paginate", "--slurp",
+                  f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/{release_id}/assets?per_page=100"
+              ]))
+              published = {a["name"]: a["digest"] for page in pages for a in page
+                           if a["name"].endswith((".whl", ".tar.gz"))}
+              tested = {p.name: "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+              if published != tested:
+                  raise SystemExit("Release distributions differ from the tested tag artifacts")
 
       - name: Wait for draft release and upload Python distributions
         shell: pwsh
@@ -401,7 +499,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $assetPaths = @(
-            Get-ChildItem release-assets -Recurse -File |
+            Get-ChildItem dist -File |
               Where-Object { $_.Name -like "*.whl" -or $_.Name -like "*.tar.gz" } |
               Sort-Object Name |
               ForEach-Object { $_.FullName }
@@ -444,27 +542,42 @@ jobs:
           }
 
   publish-pypi:
-    name: Publish to PyPI
-    needs:
-      - check-version
-      - build-sdist
-      - build-wheels-linux
-      - build-wheels-native
-      - test-linux
-      - test-optional
-    if: github.repository == 'COPP-PRO/copp' && (github.event_name == 'release' && github.event.action == 'published')
+    name: Publish tested tag distributions to PyPI
+    needs: check-version
+    if: github.repository == 'COPP-PRO/copp' && github.event_name == 'release' && github.event.action == 'published'
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
+      actions: read
       contents: read
       id-token: write
 
     steps:
-      - name: Download distribution artifacts
+      - name: Find the successful Python tag build for this exact commit
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/python.yml/runs?event=push&head_sha=$GITHUB_SHA&status=success&per_page=100" |
+            jq -er --arg tag "$RELEASE_TAG" --arg sha "$GITHUB_SHA" '
+              [.workflow_runs[] | select(.head_branch == $tag and .head_sha == $sha
+                and .event == "push" and .conclusion == "success")]
+              | max_by(.id).id // error("No successful Python build for this tag and commit")')
+          echo "run-id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - name: Download the tested wheels and sdist from the tag build
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.build.outputs.run-id }}
           path: dist
           merge-multiple: true
+
+      - *check-distributions
 
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
