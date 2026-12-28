@@ -6,6 +6,8 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Breaking
 
 - [All languages] Redesigned the robot API around three objects: a `Robot` model, a `PathInstance` that puts a path on stations, and a `LimitSet` that `generate_constraints` turns into `Constraints`. The old robot methods for stations, path derivatives, and axial limits are removed.
